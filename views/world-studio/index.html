@@ -1,0 +1,1370 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>给TA的世界 · 动态世界工坊</title>
+<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+<!-- 260×260px 舞台级开屏接管遮罩（第 1 毫秒读取缓存世界风格接管加载态） -->
+<div id="lwLoadingOverlay" class="lw-loading-overlay" data-style="modern">
+  <div class="lw-loading-inner">
+    <div id="lwLoadingStage" class="lw-loading-stage" aria-hidden="true"></div>
+    <div id="lwLoadingTitle" class="lw-loading-title">少女祈祷中 · · ·</div>
+    <div id="lwLoadingSub" class="lw-loading-sub">正在同步世界风貌与今日天候…</div>
+  </div>
+</div>
+<script>
+(function () {
+  try {
+    var cachedTheme = localStorage.getItem("lw_local_theme") || localStorage.getItem("lw_theme");
+    if (cachedTheme === "dark" || cachedTheme === "light") {
+      document.documentElement.setAttribute("data-theme", cachedTheme);
+    }
+    var rawMeta = localStorage.getItem("lw_loader_cache_v1") || localStorage.getItem("lw_loader_cache");
+    var ov = document.getElementById("lwLoadingOverlay");
+    if (rawMeta && ov) {
+      var info = JSON.parse(rawMeta);
+      var st = info && (info.world_style || info.style);
+      if (st) ov.setAttribute("data-style", String(st));
+      var subText = info && (info.subtitle || (info.world_name ? "正在同步「" + info.world_name + "」的今日风貌与天候…" : ""));
+      if (subText) {
+        var sub = document.getElementById("lwLoadingSub");
+        if (sub) sub.textContent = String(subText);
+      }
+    }
+  } catch (_) {}
+})();
+</script>
+
+<!-- 9 步新手建世界向导弹窗（单卡一问一答，只建空间骨架） -->
+<div id="lwWizardModal" class="lw-modal-backdrop" style="display:none;">
+  <div id="lwWizardCard" class="lw-wizard-card">
+    <div class="lw-wizard-head">
+      <div>
+        <div class="lw-wizard-title">新建专属世界向导</div>
+        <div class="hint" id="lwWizardStepLabel">第 1 / 9 步 · 仅构建空间骨架与背景简介，世界书保持纯净手动管理</div>
+      </div>
+      <div class="toolbar">
+        <button type="button" id="lwWizardDemoBtn" onclick="window.LivingWorldWizard && window.LivingWorldWizard.useModernDemo()">用现代日常体验</button>
+        <button type="button" id="lwWizardSkipBtn" onclick="window.LivingWorldWizard && window.LivingWorldWizard.skip()">跳过</button>
+      </div>
+    </div>
+    <div class="lw-progress-track"><div id="lwWizardProgress" class="lw-progress-fill" style="width:11%;"></div></div>
+    <div id="lwWizardBody" class="lw-wizard-body"></div>
+    <div class="lw-wizard-foot">
+      <button type="button" id="lwWizardPrevBtn" onclick="window.LivingWorldWizard && window.LivingWorldWizard.prev()">← 上一题</button>
+      <div class="toolbar">
+        <button type="button" id="lwWizardGenBtn" class="warn-btn" onclick="window.LivingWorldWizard && window.LivingWorldWizard.generateNow()">立即按当前进度生成</button>
+        <button type="button" id="lwWizardNextBtn" class="primary" onclick="window.LivingWorldWizard && window.LivingWorldWizard.next()">下一题 →</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 瘦身后的顶部栏 -->
+<div class="studio-top">
+<header class="lw-header">
+  <div class="lw-brand">
+    <h1>给TA的世界 <span class="lw-brand-sub">动态世界工坊</span></h1>
+    <span id="connBadge" class="mode-badge">连接中…</span>
+    <span id="dirtyBadge" class="mode-badge warn-badge" style="display:none;">草稿未保存</span>
+  </div>
+  <div class="toolbar" style="margin-left:auto;">
+    <input type="file" id="fileInput" accept=".json" style="display:none" />
+    <button type="button" onclick="window.LivingWorldWizard && window.LivingWorldWizard.open()" title="启动 9 步向导搭建新世界">向导建世界</button>
+    <button type="button" onclick="reloadFromServer()">刷新</button>
+    <button type="button" class="success" id="btnSaveServer" onclick="savePackToServer(false)">保存世界包</button>
+    <button type="button" id="btnThemeToggle" onclick="toggleThemePicker()" title="选择界面主题">主题</button>
+    <details class="studio-more">
+      <summary>⚙ 更多工具 ▾</summary>
+      <div class="studio-more-panel">
+        <button type="button" onclick="document.getElementById('fileInput').click()">载入 JSON</button>
+        <button type="button" onclick="exportPack()">导出世界包</button>
+        <button type="button" onclick="validateWorld()">连通校验</button>
+      </div>
+    </details>
+  </div>
+</header>
+
+<nav class="tabs" aria-label="工坊主导航">
+  <div class="tab active" onclick="switchTab(0)">✦ 今日总览</div>
+  <div class="tab" onclick="switchTab(1)">🗺️ 地图与航线</div>
+  <div class="tab" onclick="switchTab(2)">🏠 住所拼合与事件</div>
+  <div class="tab" onclick="switchTab(3)">🍵 饮食与气候</div>
+  <div class="tab" onclick="switchTab(4)">👥 人物与字典</div>
+  <div class="tab" onclick="switchTab(5)">📖 世界书与分流</div>
+  <div class="tab" onclick="switchTab(6)">⚙️ 全局配置与诊断</div>
+</nav>
+</div>
+
+<!-- 主题选择器背景遮罩（独立于 picker 避免 stacking context 问题） -->
+<div id="lwThemeBackdrop" onclick="closeThemePicker()"></div>
+
+<!-- 主题选择器弹出层 -->
+<div id="lwThemePicker" class="lw-theme-picker">
+  <div class="lw-theme-picker-panel">
+    <div class="lw-theme-picker-title">界面主题</div>
+    <button type="button" class="lw-theme-opt" data-theme="host" onclick="selectTheme('host')">跟随宿主</button>
+    <div class="lw-theme-opt" data-theme="parchment" onclick="selectTheme('parchment')">
+      <span class="lw-theme-swatch" style="background:#f6f3ec;border-color:#c8bfa8;"></span>暖纸白
+    </div>
+    <div class="lw-theme-opt" data-theme="nightblue" onclick="selectTheme('nightblue')">
+      <span class="lw-theme-swatch" style="background:#0b1120;border-color:#2a3c5a;"></span>星夜蓝
+    </div>
+    <div class="lw-theme-opt" data-theme="foggy" onclick="selectTheme('foggy')">
+      <span class="lw-theme-swatch" style="background:#f0f0f2;border-color:#b8b8c8;"></span>雾灰
+    </div>
+    <div class="lw-theme-opt" data-theme="forest" onclick="selectTheme('forest')">
+      <span class="lw-theme-swatch" style="background:#f0f4ee;border-color:#a0c0a0;"></span>松林绿
+    </div>
+    <div class="lw-theme-opt" data-theme="dusk" onclick="selectTheme('dusk')">
+      <span class="lw-theme-swatch" style="background:#f2f0f7;border-color:#c0b0d8;"></span>暮紫
+    </div>
+  </div>
+</div>
+
+
+<main>
+  <!-- TAB 0: 今日总览（黄金三栏：左常驻角色HUD + 中三日简介与分时段日程 + 右天候与人物） -->
+  <div class="panel active">
+    <div class="t0-hud-layout">
+      <!-- 左栏：常驻角色与物资 HUD -->
+      <aside class="hud-col">
+        <div class="card" style="margin-bottom:0;">
+          <div class="portrait-stage" id="hudPortraitStage">
+            <button type="button" class="portrait-edit-btn" onclick="editHudPortraitRef()" title="设置角色立绘与地图头像">🖼️ 立绘</button>
+            <svg id="hudSilhouetteSvg" viewBox="0 0 220 165" width="190" height="150" aria-hidden="true">
+              <defs>
+                <linearGradient id="lwSilGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                  <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.72"/>
+                  <stop offset="100%" stop-color="var(--muted)" stop-opacity="0.22"/>
+                </linearGradient>
+              </defs>
+              <circle cx="110" cy="70" r="50" fill="none" stroke="var(--primary)" stroke-opacity="0.24" stroke-dasharray="4 6"/>
+              <path d="M110,20 C92,20 80,34 80,50 C80,62 84,72 78,86 C71,92 54,106 48,132 L44,165 L176,165 L172,132 C166,106 149,92 142,86 C136,72 140,62 140,50 C140,34 128,20 110,20 Z" fill="url(#lwSilGrad)"/>
+            </svg>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:6px;">
+            <strong id="hudCharName" style="font-size:16px;">TA</strong>
+            <span class="hint" id="hudLocSub" style="margin:0;">-</span>
+          </div>
+          <div class="hud-bar-row" style="margin-bottom:4px;">
+            <div class="hud-bar-label"><span>精力</span><strong id="hudEnergyVal">78 / 100</strong></div>
+            <div class="hud-bar-track tall"><div class="hud-bar-fill" id="hudEnergyBar" style="width:78%;"></div></div>
+          </div>
+          <div class="hud-outfit-box" id="hudOutfitBox">
+            <div id="hudOutfitLine">👗 今日着装：常规日常穿着</div>
+            <div class="hint" id="hudCarryLine" style="margin:0;">🎒 随身小物：-</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <h3 style="margin-bottom:8px;"><span>人物属性</span></h3>
+            <span id="overviewMoodHome" hidden></span><div id="hudMoodBars"></div>
+          <div class="hud-aff-grid" id="hudAffGrid"></div>
+          <div class="hud-body-line" id="hudBodyCondLine">今日体况 · 心境安稳恬静</div>
+        </div>
+
+        <div id="statusSlotsCard" class="card" style="display:none; margin-bottom:0;">
+          <h3 style="margin-bottom:8px;"><span>物资与结余</span></h3>
+          <div id="statusSlotsBar"></div>
+        </div>
+      </aside>
+
+      <!-- 中栏：世界历法时钟与滑动拨片 + 三日行程简介一排 + 下方详细分时段日程 -->
+      <section class="card" style="margin-bottom:0;">
+        <div class="era-clock-bar">
+          <div class="clock-group">
+            <span class="era-date-main" id="t0EraDate">-</span>
+            <span class="era-clock-big" id="t0EraClock">--:--</span>
+            <div class="seg-pill" id="t0TimeNotationPill" onclick="toggleTimeNotation()" title="点击滑动切换计时写法">
+              <div class="seg-thumb"></div>
+              <span class="seg-opt">数字</span>
+              <span class="seg-opt" id="t0TradLabel">时段</span>
+            </div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="primary" onclick="rerollRosterOnly()">重置人物</button>
+            <button type="button" onclick="rerollWorld(false)">重抽今日</button>
+            <button type="button" class="warn-btn" onclick="rerollWorld(true)">推进路线</button>
+          </div>
+        </div>
+
+        <div class="t0-journey-strip" id="ovTravel">-</div>
+        <div class="hint" id="ovDatePack" style="margin-bottom:8px;">-</div>
+
+        <!-- 保留三日行程简介一排：昨天/今天可点击切换下方详细日程，明天纯展示 -->
+        <div class="grid-3-days" style="margin-top:0;">
+          <div class="day-card yesterday clickable" id="t0DayCardYesterday" onclick="switchScheduleDay('yesterday')">
+            <div class="day-card-head">
+              <span class="day-card-title">昨天 · 已记录</span>
+              <span class="tag" id="ovYesterdayDate">-</span>
+            </div>
+            <div class="day-card-main" id="ovYesterdayTravel">暂无记录</div>
+            <div class="hint" id="ovYesterdayWeather"></div>
+            <div class="day-card-list" id="ovYesterdayActivities"></div>
+          </div>
+
+          <div class="day-card today clickable selected-day" id="t0DayCardToday" onclick="switchScheduleDay('today')">
+            <div class="day-card-head">
+              <span class="day-card-title">今天 · 当前安排</span>
+              <span class="tag city" id="ovTodayDate">-</span>
+            </div>
+            <div class="day-card-main" id="ovTodayTravel">-</div>
+            <div class="hint" id="ovTodaySubjectNote"></div>
+            <div class="day-card-list" id="ovTodayActivities"></div>
+          </div>
+
+          <div class="day-card tomorrow" id="t0DayCardTomorrow">
+            <div class="day-card-head">
+              <span class="day-card-title">明天 · 预计</span>
+              <span class="tag departing" id="ovTomorrowDate">-</span>
+            </div>
+            <div class="day-card-main" id="ovTomorrowTravel">-</div>
+            <div class="hint" id="ovTomorrowNote">具体时段安排将于明日刷新后生成</div>
+          </div>
+        </div>
+
+        <!-- 详细分时段日程紧跟在简介一排下面 -->
+        <div class="t0-timeline-head">
+          <div id="t0TimelineHead"></div>
+          <div class="toolbar">
+            <button type="button" id="t0ScheduleSourceButton" hidden>查看世界日程</button>
+            <button type="button" id="t0TimelineToggle" aria-controls="t0TimelineViewport" aria-expanded="false" hidden>展开全部</button>
+          </div>
+        </div>
+        <div class="t0-timeline-viewport" id="t0TimelineViewport" tabindex="0" role="region" aria-label="详细行程">
+          <div class="t0-timeline" id="t0TimelineList"></div>
+        </div>
+        <div class="hint" id="t0IntegrationHint" style="margin-top:10px;" hidden></div>
+        <div class="hint" id="ovSaveHint" style="margin-top:10px;"></div>
+      </section>
+
+      <!-- 右栏：详细天候温度预报 + 今日三餐 + 同伴轨迹 + 干净人物名单 -->
+      <aside class="t0-right-col">
+        <div class="card" style="margin-bottom:0;">
+          <h3>
+            <span>今日天候与气象预报</span>
+            <button type="button" onclick="toggleCustomWeatherPop()">✏️ 自定天气</button>
+          </h3>
+          <div class="t0-weather-hero">
+            <span class="t0-temp-big" id="t0TempNow">-</span>
+            <span class="hint" id="t0TempRange"></span>
+          </div>
+          <div id="ovWeather" style="font-weight:600; margin-bottom:4px;">-</div>
+          <div class="hint" id="t0WeatherPrecursor"></div>
+          <div class="t0-forecast-box" id="t0ForecastBox" style="display:none;"></div>
+
+          <div id="t0CustomWeatherPop" class="t0-cw-pop">
+            <label style="margin-top:0;">手动设定或新增今日天气</label>
+            <input id="cwInput" placeholder="例如：傍晚忽然飘起细碎雪花" />
+            <div class="row" style="margin-top:6px;">
+              <div>
+                <label style="margin-top:0;">天气分类</label>
+                <select id="cwCat">
+                  <option value="clear">晴朗微风</option>
+                  <option value="rain_storm">阴雨雷暴</option>
+                  <option value="snow_cold">寒潮霜雪</option>
+                  <option value="wind_dust_fog_hot">风沙浓雾闷热</option>
+                </select>
+              </div>
+              <div>
+                <label style="margin-top:0;">温差微调</label>
+                <select id="cwTempDelta">
+                  <option value="0">不变</option>
+                  <option value="-5">降温 5°C</option>
+                  <option value="4">升温 4°C</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
+              <label class="lw-switch"><input type="checkbox" id="cwSavePool" checked /><span>存入天气池</span></label>
+              <button type="button" class="primary" onclick="submitCustomWeather()">立即应用</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <h3><span>今日三餐</span></h3>
+          <div class="hint" id="ovMeals" style="margin:0;">-</div>
+        </div>
+
+        <!-- 无追踪对象时自动隐藏本卡片 -->
+        <div class="card" id="awayTrackCard" style="margin-bottom:0;">
+          <h3><span id="ovAwayTitle">同伴外出轨迹</span><span class="hint" id="ovAwayCount"></span></h3>
+          <div id="awayTrackList" class="resizable-list" data-pref-key="awayTrackList" data-default-h="150"></div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <h3><span>今日出场人物</span><span class="toolbar"><span class="hint" id="ovCharCount"></span><select id="overviewCastSize" aria-label="出场人数显示上限" title="出场人数显示上限" onchange="changeOverviewCast(this.value)"><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option selected>8</option><option>9</option><option>10</option><option>11</option><option>12</option></select></span></h3>
+          <div id="charLocList" class="resizable-list" data-pref-key="charLocList" data-default-h="260"></div>
+        </div>
+      </aside>
+    </div>
+    <section class="overview-workbench" aria-label="关系、群友印象与语气快捷台">
+      <span id="overviewMemberHome" hidden></span>
+      <article class="card overview-paper" id="overviewMemberDesk">
+        <h3>群友印象与称呼 <span id="overviewMemberCount" class="hint" aria-live="polite"></span></h3>
+        <div class="toolbar overview-tools">
+          <select id="overviewGroup" aria-label="按所属群聊筛选" onchange="renderOverviewMembers()"><option value="">全部群聊</option></select>
+          <input id="overviewMemberSearch" type="search" aria-label="搜索群友" placeholder="昵称 / 账号 / 称呼 / 备注" oninput="renderOverviewMembers()" />
+          <select id="overviewMemberSort" aria-label="群友排序" onchange="renderOverviewMembers()">
+            <option value="last_seen_at">最近互动</option><option value="familiarity">熟稔</option>
+            <option value="warmth">善意</option><option value="tease_guard">警报</option>
+          </select>
+          <button type="button" onclick="openOverviewMember()">新增群友</button>
+          <button type="button" onclick="loadOverviewDesk('members')">刷新</button>
+        </div>
+        <div id="overviewMemberGrid" class="overview-member-grid"></div>
+        <button type="button" id="overviewMemberMore" hidden onclick="toggleOverviewMembers()">展开全部</button>
+      </article>
+      <article class="card overview-paper">
+        <h3>核心关系与分场景语气</h3>
+        <details open>
+          <summary>关系与心境微调</summary>
+          <form id="overviewRelationForm" onsubmit="saveOverviewRelation(event)">
+            <div id="overviewRelationFields" class="overview-fields"></div>
+            <button type="submit" class="primary" disabled>保存关系修改</button>
+            <button type="button" onclick="loadOverviewDesk('relation')">刷新数值</button>
+          </form>
+        </details>
+        <details>
+          <summary>分场景语气</summary>
+          <label>💬 公开群聊<textarea id="overviewToneGroup" oninput="syncOverviewTone('group_chat', this.value)"></textarea></label>
+          <label>🌙 深夜私聊<textarea id="overviewToneLate" oninput="syncOverviewTone('private_primary_late_night', this.value)"></textarea></label>
+          <label>✉️ 普通私聊<textarea id="overviewTonePrivate" oninput="syncOverviewTone('private_general', this.value)"></textarea></label>
+          <button type="button" class="primary" onclick="saveOverviewTone(this)">保存分场景语气</button>
+        </details>
+      </article>
+    </section>
+    <section class="card overview-paper" aria-label="活世界联动生态矩阵">
+      <h3>生态与联动检查 <span id="overviewEcoCount" class="hint" aria-live="polite"></span>
+        <button type="button" onclick="loadOverviewDesk('ecosystem')">重新检测</button>
+      </h3>
+      <div id="overviewEcoGrid" class="overview-eco-grid"></div>
+    </section>
+    <span id="overviewDialogHome" hidden></span>
+    <dialog id="overviewMemberDialog" class="overview-dialog" aria-labelledby="overviewMemberTitle">
+      <form id="overviewMemberForm" onsubmit="saveOverviewMember(event)">
+        <h3 id="overviewMemberTitle">群友资料</h3>
+        <div class="overview-fields">
+          <label>账号<input name="user_id" required maxlength="160" /></label>
+          <label>昵称<input name="nickname" maxlength="100" /></label>
+          <label>BOT 称呼对方（选填）<input name="bot_address_as" maxlength="80" /></label>
+          <label>熟稔<input name="familiarity" type="number" min="0" max="100" required /></label>
+          <label>善意<input name="warmth" type="number" min="0" max="100" required /></label>
+          <label>捉弄警报<input name="tease_guard" type="number" min="0" max="100" required /></label>
+        </div>
+        <button type="button" onclick="this.form.elements.tease_guard.value = 0">清零警报</button>
+        <label>所属群聊（每行一个：群号 | 群名或备注）<textarea name="groups"></textarea></label>
+        <label>人物备注<textarea name="remark" maxlength="400"></textarea></label>
+        <p id="overviewMemberError" class="hint" role="status"></p>
+        <div class="toolbar">
+          <button type="button" id="overviewMemberDelete" onclick="saveOverviewMember(event, true)">删除记录</button>
+          <button type="button" onclick="this.closest('dialog').close()">取消</button>
+          <button type="submit" class="primary">保存群友资料</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+
+  <!-- TAB 1: 世界地图与航线 -->
+  <div class="panel map-page">
+    <div class="card world-basics">
+      <h3>
+        <span>世界基础设置 <span class="hint" style="font-weight:400;">开屏舞台效果与气象预报风格将随世界题材自动适配</span></span>
+        <div class="toolbar">
+          <button type="button" onclick="window.LivingWorldWizard && window.LivingWorldWizard.open()">向导重设</button>
+          <button type="button" onclick="resetEmpty(false)">空白新建</button>
+          <button type="button" class="success" onclick="savePackToServer(false)">保存并保留行程</button>
+          <button type="button" class="warn-btn" onclick="savePackToServer(true)">保存并重置行程</button>
+        </div>
+      </h3>
+      <input type="hidden" id="packWorldStyle" value="modern" />
+      <div class="row">
+        <div><label>世界名称</label><input id="packName" oninput="syncMeta()" /></div>
+        <div><label>出行节奏</label>
+          <select id="packTravelMode" onchange="syncMeta(); validateWorld();">
+            <option value="cruise">跨城长途旅途</option>
+            <option value="local_daily">当日往返日常</option>
+          </select>
+        </div>
+        <div><label>住所类型</label>
+          <select id="packTravelSubject" onchange="onTravelSubjectChange()">
+            <option value="mobile_base">移动住所 · 随航线移动</option>
+            <option value="character_solo">固定住所 · 留在初始城市</option>
+          </select>
+        </div>
+        <div><label>住所载体形态</label>
+          <select id="packCarrierType"></select>
+        </div>
+        <div id="packHomeCityWrap" style="display:none;"><label>初始落户城市</label>
+          <select id="packHomeCity" onchange="syncMeta()"></select>
+        </div>
+        <div><label>住所名称</label><input id="packBaseName" placeholder="例如：晴窗公寓、微风号" oninput="syncMeta()" /></div>
+      </div>
+
+      <details class="lw-fold" id="worldMoreSettingsDrawer">
+          <summary>历法纪年、时区与更多世界设置</summary>
+        <div class="row">
+          <div><label>历法纪年方式</label>
+            <select id="packCalendarMode" onchange="syncMeta()">
+              <option value="real">同步现实公历年月日</option>
+              <option value="era">世界观独立纪年 · 只同步时钟</option>
+            </select>
+          </div>
+          <div><label>自定义年号或纪元前缀</label><input id="packEraLabel" placeholder="例如：贞观八年 / 新纪元074年" oninput="syncMeta()" /></div>
+          <div><label>起始月与日</label>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <input id="packEraMonth" type="number" min="1" max="12" placeholder="10" onchange="syncMeta()" />
+              <span class="hint">月</span>
+              <input id="packEraDay" type="number" min="1" max="30" placeholder="1" onchange="syncMeta()" />
+              <span class="hint">日</span>
+            </div>
+          </div>
+          <div><label>时钟与时区设置</label>
+            <select id="packTimezoneMode" onchange="syncMeta()">
+              <option value="sync">同步当前本地设备时区</option>
+              <option value="fixed">固定 UTC 偏移时区</option>
+              <option value="offset">手动加减时差小时</option>
+            </select>
+          </div>
+          <div><label>时区或时差小时数</label><input id="packTimezoneOffset" type="number" min="-12" max="14" step="0.5" value="8" onchange="syncMeta()" /></div>
+          <div><label>默认计时写法</label>
+            <select id="packDefaultTimeNotation" onchange="syncMeta()">
+              <option value="numeric">数字时钟</option>
+              <option value="traditional">世界观传统计时</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <div><label>主角名称</label><input id="packCharacterName" placeholder="留空不加多余前缀" oninput="syncMeta()" /></div>
+          <div><label>外出行为称谓</label><input id="packAwayVerb" placeholder="外出 / 游历 / 历练 / 远航" oninput="syncMeta()" /></div>
+          <div><label>作者</label><input id="packAuthor" oninput="syncMeta()" /></div>
+          <div><label>版本</label><input id="packVersion" oninput="syncMeta()" /></div>
+          <div><label>主角交通偏好</label><input id="packCharacterTags" placeholder="例如：rail,ferry,airship" oninput="syncMeta()" /></div>
+          <div><label>大地图画布宽高</label>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <input id="packMapWidth" type="number" min="1600" max="6400" step="100" placeholder="2400" onchange="syncMeta()" />
+              <span class="hint">×</span>
+              <input id="packMapHeight" type="number" min="1000" max="4200" step="100" placeholder="1500" onchange="syncMeta()" />
+            </div>
+          </div>
+          <div><label>世界底图引用</label><input id="packWorldMapImageRef" placeholder="可选相对文件名" oninput="syncMeta()" /></div>
+        </div>
+      </details>
+
+      <label>世界背景介绍</label>
+      <textarea id="packDesc" rows="2" placeholder="描述这个世界的地理版图、生活氛围、季节规律或注意事项…" oninput="syncMeta()"></textarea>
+    </div>
+
+    <!-- 视图 A：世界大地图 -->
+    <div id="worldMapView" class="world-sidebar-collapsed">
+      <div class="grid-2">
+        <div class="card" id="worldMapCard">
+          <h3>
+            <span>世界大地图</span>
+            <span id="linkStatus" class="hint"></span>
+          </h3>
+          <div class="map-toolbar">
+            <div class="toolbar">
+              <button type="button" onclick="zoomMapBy(1.25)">放大</button>
+              <button type="button" onclick="zoomMapBy(0.8)">缩小</button>
+              <button type="button" onclick="fitAllCitiesInView()">适应全图</button>
+              <button type="button" onclick="focusCurrentTravelOnMap()">定位当前</button>
+              <button type="button" id="btnToggleAllRoutes" onclick="toggleShowAllRoutes()">显示全部航线</button>
+              <button type="button" id="btnToggleFogView" class="primary" onclick="toggleMapPerspective()">👁️ 角色感知视角</button>
+              <button type="button" id="btnBorderMode" onclick="cycleWorldBorderMode()" title="切换国家疆域显示模式">🗺️ 国界：虚线</button>
+              <button type="button" id="btnMapEditLock" class="warn-btn" onclick="toggleMapEditLock()">城市位置已锁定</button>
+              <button type="button" id="btnExpandWorldMap" onclick="toggleWorldMapExpanded()">放大编辑</button>
+              <button type="button" id="btnToggleWorldSidebar" aria-controls="worldMapSidebar" aria-expanded="false" onclick="toggleWorldSidebarCollapsed()">展开下方属性</button>
+              <div class="terrain-toggle-slot" data-terrain-toggle="world"></div>
+            </div>
+            <div class="map-search-box">
+              <select id="seasonPreviewSelect" style="width:auto;" onchange="onSeasonPreviewChange(this.value)" title="预览四季地图换色">
+                <option value="auto">四季 · 跟随真实月份</option>
+                <option value="spring">春 · 嫩绿新芽</option>
+                <option value="summer">夏 · 苍翠繁茂</option>
+                <option value="autumn">秋 · 金红枫林</option>
+                <option value="winter">冬 · 霜雪覆峰</option>
+              </select>
+              <div class="mobile-preview-inline" id="mobilePreviewBar" title="预览可移动城市未来 N 天位置与橡皮筋航线">
+                <label class="hint" for="mobilePreviewDaysInput">🛰️ 未来预测</label>
+                <input id="mobilePreviewDaysInput" type="range" min="0" max="60" value="0" step="1" oninput="onMobilePreviewDaysChange(this.value)" />
+                <span id="mobilePreviewDaysBadge" class="tag">第 0 天</span>
+                <button type="button" id="btnResetMobilePreview" onclick="onMobilePreviewDaysChange(0)" style="padding:3px 7px; font-size:11.5px; display:none;">回当前</button>
+              </div>
+              <input id="mapSearchInput" list="mapCityDatalist" placeholder="搜索城市定位…" oninput="onMapSearchInput(this.value)" />
+              <datalist id="mapCityDatalist"></datalist>
+              <label class="studio-people-toggle"><input type="checkbox" data-studio-people checked onchange="setStudioPeople(this.checked)" /> 显示 NPC</label>
+              <span id="mapSizeBadge" class="tag" hidden></span>
+              <span id="zoomLevelBadge" class="tag">100%</span>
+            </div>
+            <details class="studio-more">
+              <summary>⚙ 更多工具 ▾</summary>
+              <div class="studio-more-panel">
+                <button type="button" class="warn-btn" onclick="startRegionRelayoutPreview()">分区排布预览</button>
+                <div id="worldTerrainMore" class="terrain-toolbar"></div>
+                <div id="worldMapFileControls"></div>
+                <div id="worldProceduralTerrainControls"></div>
+                <div class="toolbar" aria-label="二维地图底图">
+                  <button type="button" onclick="document.getElementById('worldBackdropFile').click()">上传自定义底图</button>
+                  <button type="button" onclick="changeWorldBackdrop()">恢复随机生成底图</button>
+                  <input id="worldBackdropFile" type="file" hidden accept=".png,.jpg,.jpeg,.webp" onchange="changeWorldBackdrop(this)" />
+                </div>
+                <div class="page-io-mount" data-page-scope="world_map" data-page-title="世界地图、地形与城市节点"></div>
+              </div>
+            </details>
+          </div>
+
+          <div id="worldTerrainToolbar" class="terrain-toolbar"></div>
+
+          <div id="mapPreviewBanner" class="map-preview-banner" style="display:none;">
+            <span id="mapPreviewInfo">正在预览按地区多行排布，当前尚未修改草稿坐标。</span>
+            <div class="toolbar">
+              <button type="button" class="success" onclick="applyLayoutPreview()">应用到草稿</button>
+              <button type="button" onclick="cancelLayoutPreview()">取消预览</button>
+            </div>
+          </div>
+
+          <div class="world-map-stage">
+            <canvas id="mapTerrainCanvas" aria-hidden="true"></canvas>
+            <svg id="mapSvg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"></svg>
+
+            <div id="cityDetailCard" class="city-detail-card" style="display:none;">
+              <div class="city-detail-head">
+                <div>
+                  <div class="city-detail-title" id="cdTitle">-</div>
+                  <div class="hint" id="cdMeta">-</div>
+                </div>
+                <button type="button" class="city-detail-close" onclick="closeCityDetailCard()" title="关闭详情卡">✕</button>
+              </div>
+              <div class="city-detail-desc" id="cdDesc"></div>
+              <div class="city-detail-section">
+                <div class="city-detail-label">特色地标</div>
+                <div class="detail-chip-list" id="cdLandmarks"></div>
+              </div>
+              <div class="city-detail-section">
+                <div class="city-detail-label">城内核心建筑（点击可直接进入查看）</div>
+                <div class="detail-chip-list" id="cdBuildings"></div>
+              </div>
+              <div class="city-detail-section">
+                <div class="city-detail-label">海陆空直达城市</div>
+                <div class="detail-chip-list" id="cdReachable"></div>
+              </div>
+              <div class="city-detail-actions">
+                <button type="button" class="primary" id="cdEnterCityBtn" onclick="enterDetailCityView()">进入城市街区</button>
+                <button type="button" id="cdEditCityBtn" onclick="editDetailCityInForm()">编辑此城</button>
+                <button type="button" id="cdFocusCityBtn" onclick="focusDetailCityOnMap()">居中定位</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="worldTerrainLegend" class="terrain-legend"></div>
+          <div class="hint" id="validateMsg">提示：山脉采用等高线绘制、水系闭环汇入湖海；点击城市可进入街区，点击航线可配置海陆空类型与封锁状态。</div>
+        </div>
+
+        <div id="worldMapSidebar">
+          <section id="mapSvgPeople" class="card studio-people-panel" hidden aria-live="polite"></section>
+          <section id="studioTravelCard" class="card studio-people-panel" hidden>
+            <h3><span id="studioTravelTitle"></span><button type="button" aria-label="关闭移动住所状态" onclick="this.closest('section').hidden = true; this.closest('.studio-edit-drawer')?.closeEditor()">×</button></h3>
+            <div id="studioTravelStatus" class="hint"></div>
+            <progress id="studioTravelProgress" aria-label="移动住所行程进度"></progress>
+            <div><button type="button" onclick="switchTab(2); document.getElementById('baseFloorEditorHost')?.scrollIntoView({block:'start'})">进入住所平面图</button></div>
+          </section>
+          <!-- 状态 1：世界观与探索感知 -->
+          <div id="sidebarStateWorld" class="sidebar-state-panel active">
+            <div class="card">
+              <h3>世界与探索感知</h3>
+              <div class="stat-box" style="margin-bottom:10px;">
+                <div class="stat-label">当前世界</div>
+                <div class="stat-val" id="sbWorldName">-</div>
+                <div class="hint" id="sbWorldSubject" style="margin-top:3px;">-</div>
+              </div>
+              <div class="stat-box" style="margin-bottom:10px;">
+                <div class="stat-label">开局世界感知度</div>
+                <div class="pill-group" id="sbGlobalKnowGroup">
+                  <span class="pill-opt" data-know="all" onclick="applyGlobalCityKnowledge('all')">大致都熟知</span>
+                  <span class="pill-opt" data-know="semi" onclick="applyGlobalCityKnowledge('semi')">略知与传闻</span>
+                  <span class="pill-opt" data-know="blind" onclick="applyGlobalCityKnowledge('blind')">初来乍到探索</span>
+                </div>
+                <div class="hint" id="sbGlobalKnowHint" style="margin-top:5px;">到站后自动点亮，未知城市聊天中严防剧透</div>
+              </div>
+              <div class="stat-box" style="margin-bottom:10px;">
+                <div class="stat-label">世界背景摘要</div>
+                <div class="hint" id="sbWorldDesc" style="margin-top:4px; line-height:1.6;">暂无介绍，可在上方填写。</div>
+              </div>
+              <button type="button" class="primary" style="width:100%; margin-top:6px;" onclick="switchSidebarState('city'); clearCitySelection(false);">新增 / 编辑城市与航线</button>
+            </div>
+
+            <div class="card" id="sbNationsCard">
+              <h3><span>国家与有机疆域</span><button type="button" onclick="createNewNationFromSidebar()">+ 新建国家</button></h3>
+              <div id="sbNationsList" class="detail-chip-list"></div>
+              <div class="hint" style="margin-top:6px;">点击地图国家水印或上方国名徽章，即可改名、改国色与分配城市归属。</div>
+            </div>
+
+            <div class="card" id="nextDestCard">
+              <h3><span>锁定下一站行程</span></h3>
+              <label style="margin-top:0;">目标城市</label>
+              <select id="destCitySelect"></select>
+              <label>首段交通方式</label>
+              <select id="destModeSelect">
+                <option value="">自动择路</option>
+              </select>
+              <label>启程理由 · 可选</label>
+              <input id="destReasonInput" placeholder="例如：去海港买特产、顺路看老友" />
+              <div class="hint" id="destLockHint" style="margin-top:6px;">设定后将在下次启程时优先前往目标城市。</div>
+              <button type="button" class="primary" style="width:100%; margin-top:8px;" onclick="lockNextDestination()">锁定下一站</button>
+            </div>
+          </div>
+
+          <!-- 状态 2：城市编辑 -->
+            <div id="sidebarStateCity" class="sidebar-state-panel" style="display:none;">
+            <div class="card">
+              <h3>
+                <span id="cityFormTitle">新增城市节点</span>
+                <div class="toolbar">
+                  <button type="button" class="primary" id="btnEnterCity" disabled onclick="enterSelectedCityView()">进入街区</button>
+                  <button type="button" onclick="clearCitySelection()">切回新建</button>
+                  <button type="button" id="linkModeBtn" onclick="toggleLinkMode()">点击连线</button>
+                </div>
+              </h3>
+              <div class="row">
+                <div><label>城市名称</label><input id="cityName" placeholder="例如：海港镇" /></div>
+                <div><label>所属大区/国家</label><input id="cityRegion" placeholder="例如：南区" /></div>
+                <div><label>气候类型</label>
+                  <select id="cityClimate">
+                    <option value="temperate">温带 (temperate)</option>
+                    <option value="alpine_snow">高山雪原 (alpine_snow)</option>
+                    <option value="arid_desert">荒原戈壁 (arid_desert)</option>
+                    <option value="rainy_basin">多雨盆地 (rainy_basin)</option>
+                    <option value="tropical_coastal">热带海滨 (tropical_coastal)</option>
+                    <option value="coastal">沿海 (coastal)</option>
+                  </select>
+                </div>
+              </div>
+              <label>城市介绍（可选）</label>
+              <textarea id="cityDesc" rows="2" placeholder="例如：繁华的枢纽港城，老街与港口并存"></textarea>
+              <label>城内特色地标（逗号分隔）</label>
+              <input id="cityLandmarks" placeholder="例如：老灯塔,海风广场,渔港食摊" />
+              <label>当地特色食物（逗号分隔）</label>
+              <input id="cityFoods" placeholder="例如：炭烤海鱼,冰柠檬茶" />
+              <label>城市专属天气（逗号分隔）</label>
+              <input id="cityWeathers" placeholder="例如：海风微咸阳光正好|clear" />
+              <div class="row">
+                <div><label>停留最短天数</label><input id="cityStayMin" type="number" value="2" min="1" step="1" /></div>
+                <div><label>停留最长天数</label><input id="cityStayMax" type="number" value="4" min="1" step="1" /></div>
+                <div><label>城市图标引用（预留）</label><input id="cityImageRef" placeholder="可选相对文件名" /></div>
+              </div>
+              <div class="row" style="margin-top:6px;">
+                <div>
+                  <label>角色对这座城的感知度</label>
+                  <select id="cityKnowledgeSelect" onchange="onSelectedCityKnowledgeChange(this.value)">
+                    <option value="visited">熟知去过 · 视野明亮</option>
+                    <option value="rumored">只听过传闻 · 薄雾轻笼</option>
+                    <option value="unknown">压根不知道 · 云雾遮蔽</option>
+                  </select>
+                </div>
+                <div class="checks" style="align-items:end; padding-bottom:6px; gap:10px; flex-wrap:wrap;">
+                  <label class="lw-switch"><input type="checkbox" id="cityLocked" /><span>锁定此城坐标</span></label>
+                  <label class="lw-switch"><input type="checkbox" id="cityIsCapital" /><span>设为国家首都</span></label>
+                  <label class="lw-switch"><input type="checkbox" id="cityIsMobile" onchange="onCityMobileToggle(this.checked)" /><span>可移动城市</span></label>
+                </div>
+              </div>
+              <div id="mobileOrbitEditor" class="stat-box" style="display:none; margin-top:8px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px;">
+                  <span class="stat-label" style="margin:0;">🛰️ 移动城市巡航轨迹</span>
+                  <span id="mobileOrbitCountBadge" class="tag">0 个航点</span>
+                </div>
+                <div class="row">
+                  <div>
+                    <label>巡航模式</label>
+                    <select id="cityMobileMode" onchange="onMobileOrbitFieldChange()">
+                      <option value="loop">环形巡航（首尾闭环）</option>
+                      <option value="pingpong">往返巡航（折返往复）</option>
+                    </select>
+                  </div>
+                  <div><label>每站停靠天数</label><input id="cityMobileStayDays" type="number" min="0" max="60" value="3" oninput="onMobileOrbitFieldChange()" /></div>
+                  <div><label>移动速度（像素/天）</label><input id="cityMobileSpeed" type="number" min="10" max="600" value="90" oninput="onMobileOrbitFieldChange()" /></div>
+                </div>
+                <div style="margin-top:8px; display:flex; gap:6px; flex-wrap:wrap;">
+                  <button type="button" id="btnMobileOrbitPick" onclick="toggleMobileOrbitPickMode()">📍 在地图上点击添加路径点</button>
+                  <button type="button" onclick="undoMobileOrbitPoint()">撤回一点</button>
+                  <button type="button" onclick="clearMobileOrbitPoints()">清空轨迹</button>
+                </div>
+                <div class="hint" style="margin-top:5px;">移动城市默认不拉扯固定国家疆域；与其相连航线会随「未来 N 天预览滑块」自动伸展重算。</div>
+              </div>
+              <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" class="primary" onclick="saveCity()">保存/更新城市</button>
+                <button type="button" class="danger" onclick="deleteSelectedCity()">删除选中城市</button>
+              </div>
+            </div>
+
+            </div>
+            <div class="card">
+              <h3><span>海陆空航线表（默认双向互通）</span><span class="hint" id="routeCountLabel"></span></h3>
+              <div class="row">
+                <div><label>起点城市</label><select id="routeFrom"></select></div>
+                <div><label>终点城市</label><select id="routeTo"></select></div>
+                <div><label>航线类型</label>
+                  <select id="routeTypeSelect">
+                    <option value="">自动按沿途地形识别</option>
+                    <option value="land">陆路航线 (land)</option>
+                    <option value="sea">水路/海运 (sea)</option>
+                    <option value="air">空中/星海 (air)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="row">
+                <div><label>最少天数</label><input id="routeMin" type="number" value="2" min="1" step="1" /></div>
+                <div><label>最多天数</label><input id="routeMax" type="number" value="4" min="1" step="1" /></div>
+              </div>
+              <div style="margin-top:8px; display:flex; align-items:center; justify-content:space-between;">
+                <label class="lw-switch"><input type="checkbox" id="routeOneWay" /><span>仅单向通行</span></label>
+                <button type="button" class="primary" onclick="addRoute()">添加航线</button>
+              </div>
+              <div id="routeList" class="resizable-list" data-pref-key="routeList" data-default-h="210" style="margin-top:10px;"></div>
+            </div>
+          <!-- 状态 3：路线详情、服务编辑与三层交通可用性诊断 -->
+          <div id="sidebarStateRoute" class="sidebar-state-panel" style="display:none;">
+            <div class="card">
+              <h3>航线服务与海陆空交通诊断</h3>
+              <div class="stat-box" style="margin-bottom:10px;">
+                <div class="stat-label">当前选中航线</div>
+                <div class="stat-val" id="sbRouteTitle">-</div>
+              </div>
+              <div class="row" style="margin-bottom:10px;">
+                <div><label>基础耗时与类型</label><div id="sbRouteDays" style="font-weight:600; font-size:14px; margin-top:4px;">-</div></div>
+                <div><label>通行方向与地形</label><div id="sbRouteDirection" style="font-weight:600; font-size:14px; margin-top:4px;">-</div></div>
+              </div>
+              <div id="sbRouteServiceEditor" class="city-detail-section"></div>
+              <div class="city-detail-section" style="margin-top:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                  <span class="city-detail-label" style="margin:0;">实时交通诊断</span>
+                  <select id="sbRouteDiagSubject" style="width:auto; padding:3px 8px; font-size:12px;" onchange="refreshRouteDiagPanel()">
+                    <option value="mobile_base">按移动住所判定</option>
+                    <option value="character_solo">按个人出行判定</option>
+                  </select>
+                </div>
+                <div id="sbRouteTransportList" style="display:flex; flex-direction:column; gap:6px; margin-top:8px;"></div>
+              </div>
+              <button type="button" style="width:100%; margin-top:14px;" onclick="closeRouteDetailSidebar()">返回世界观总览</button>
+            </div>
+          </div>
+
+          <!-- 状态 4：自然风物与危险等级详情卡 -->
+          <div id="sidebarStateFeature" class="sidebar-state-panel" style="display:none;">
+            <div class="card" id="featureWorldOverviewCard">
+              <details open>
+                <summary style="cursor:pointer;font-weight:600;color:var(--text);font-size:14px;margin-bottom:6px;user-select:none">🌍 世界概览</summary>
+                <div class="stat-box" style="margin-bottom:8px;">
+                  <div class="stat-label">当前世界</div>
+                  <div class="stat-val" id="featureWorldName">-</div>
+                  <div class="hint" id="featureWorldSubject" style="margin-top:3px;">-</div>
+                </div>
+                <div class="stat-box">
+                  <div class="stat-label">世界背景摘要</div>
+                  <div class="hint" id="featureWorldDesc" style="margin-top:4px; line-height:1.6;">暂无介绍</div>
+                </div>
+              </details>
+            </div>
+            <div class="card">
+              <h3><span>风物与危险等级</span><button type="button" onclick="switchSidebarState('world')">返回总览</button></h3>
+              <div id="sidebarFeatureCardBody"></div>
+            </div>
+          </div>
+
+          <!-- 状态 5：国家疆域管理面板 -->
+          <div id="sidebarStateNation" class="sidebar-state-panel" style="display:none;">
+            <div class="card">
+              <h3><span>国家疆域管理</span><button type="button" onclick="switchSidebarState('world')">返回总览</button></h3>
+              <div id="sidebarNationCardBody"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- 视图 B：1B 城市内部街区 -->
+    <div id="cityInteriorView" style="display:none;">
+      <div class="card">
+        <h3>
+          <div>
+            <button type="button" class="primary" onclick="exitCityInteriorView()">← 返回世界大地图</button>
+            <span id="cityInteriorHeaderTitle" style="margin-left:10px; font-size:16px;">城市内部街区与建筑布局</span>
+          </div>
+          <div class="toolbar">
+            <span id="cityInteriorMetaBadge" class="tag city"></span>
+            <button type="button" onclick="openLandmarkToBuildingPicker()">从地标创建建筑…</button>
+          </div>
+        </h3>
+        <div id="landmarkPickerBar" class="landmark-picker-bar" style="display:none;"></div>
+        <div class="hint">提示：建筑严丝合缝贴路排布；默认普通街屋「有名无标」保持街区清爽，点击任意街屋即可改名、转正为地标、增补事件或解锁自由拖动。</div>
+      </div>
+
+      <div id="cityInteriorWorkspace" class="grid-2 inspector-collapsed">
+        <div class="card" id="cityMapCard">
+          <h3>
+            <span>城市街区网格沙盘（动态规模 · 多样路网 · 2.5D 建筑）</span>
+            <div class="toolbar">
+              <label class="studio-people-toggle"><input type="checkbox" data-studio-people checked onchange="setStudioPeople(this.checked)" /> 显示 NPC</label>
+              <label>画风 <select id="cityMapStyle" onchange="if (window.LivingWorldCityStyles.setChoice(this.value)) renderCityInteriorMap(true)">
+                <option value="auto">跟随世界画风</option>
+                <option value="watercolor">建筑设计院 · 水彩彩平图</option>
+                <option value="pixel">宝可梦复古像素城镇</option>
+                <option value="bricks">乐高立体积木城</option>
+                <option value="fantasy">复古奇幻手绘城镇</option>
+                <option value="deck">科幻 · 星际甲板城</option>
+              </select></label>
+              <label>画质 <select id="citySceneQuality" onchange="window.LivingWorldStudioMapEngine.setQuality(this.value)">
+                <option value="smooth">轻量流畅</option><option value="hd" selected>高清质感</option><option value="3d">3D 立体</option>
+              </select></label>
+              <button type="button" onclick="zoomCityMapBy(1.22)">+</button>
+              <button type="button" onclick="zoomCityMapBy(0.82)">-</button>
+              <button type="button" onclick="resetCityMapView()">适应</button>
+              <span id="cityZoomBadge" class="tag">100%</span>
+              <label class="city-grid-size">网格 <input id="cityGridCols" type="number" min="12" max="28" value="18" onchange="setCityGridSizeFromControls()"> × <input id="cityGridRows" type="number" min="8" max="18" value="12" onchange="setCityGridSizeFromControls()"></label>
+              <button type="button" onclick="autoPlaceCityBuildings(false, false)">自动补摆</button>
+              <button type="button" id="citySandboxGenerate" class="primary" onclick="generateCityFromLandmarks()">一键整城生成</button>
+              <button type="button" onclick="rerollCityLayout()">换一套布局</button>
+              <button type="button" onclick="polishCityWithAI()" title="优先润色地标、交通与景观。专用模型可在全局配置与诊断中选择。">✨ AI 润色城市</button>
+              <button type="button" onclick="switchTab(6); openConfigSection('studio_ai')">工坊 AI 模型</button>
+              <span id="cityPolishStatus" class="hint" role="status"></span>
+              <button type="button" class="primary" id="btnExpandCityEditor" onclick="toggleCityEditorExpanded()">放大编辑</button>
+              <button type="button" id="btnToggleCitySidebar" aria-controls="cityInspectorPane" aria-expanded="false" onclick="toggleCityInspectorCollapsed()">打开建筑编辑</button>
+              <div class="terrain-toggle-slot" data-terrain-toggle="city"></div>
+              <details class="studio-more">
+                <summary>⚙ 更多工具 ▾</summary>
+                <div class="studio-more-panel">
+                  <button type="button" class="warn-btn" onclick="previewCityRelayout()">贴路重排预览</button>
+                  <div id="cityTerrainMore" class="terrain-toolbar"></div>
+                  <div class="page-io-mount" data-page-scope="city_interior" data-page-title="当前城市街区建筑与地形布局"></div>
+                </div>
+              </details>
+            </div>
+          </h3>
+          <div id="cityLayoutPreviewBanner" class="map-preview-banner" style="display:none;">
+            <span id="cityLayoutPreviewInfo">正在预览城内贴路排布</span>
+            <div class="toolbar">
+              <button type="button" class="success" onclick="applyCityRelayoutPreview()">应用到草稿</button>
+              <button type="button" onclick="cancelCityRelayoutPreview()">取消预览</button>
+            </div>
+          </div>
+          <div id="cityTerrainToolbar" class="terrain-toolbar"></div>
+          <div class="studio-city-stage"><svg id="cityMapSvg" viewBox="0 0 720 480"></svg></div>
+          <div id="cityTerrainLegend" class="terrain-legend"></div>
+          <div class="unplaced-pool">
+            <div class="stat-label" style="margin-bottom:6px;">待摆放到街区的建筑：</div>
+            <div id="unplacedBuildingsPool" class="unplaced-chips"></div>
+          </div>
+        </div>
+
+        <div id="cityInspectorPane">
+          <section id="cityMapSvgPeople" class="card studio-people-panel" hidden aria-live="polite"></section>
+          <div class="card">
+            <h3>
+              <span id="buildingFormTitle">新增城内建筑</span>
+              <div class="toolbar">
+                <button type="button" onclick="clearBuildingSelection()">切回新建</button>
+              </div>
+            </h3>
+            <div class="row">
+              <div><label>建筑名称</label><input id="bName" placeholder="例如：街角茶馆、渡口驿站" /></div>
+              <div><label>建筑类型</label>
+                <select id="bType">
+                  <option value="咖啡茶馆">咖啡茶馆</option>
+                  <option value="地标建筑">地标建筑</option>
+                  <option value="医疗站点">医疗站点</option>
+                  <option value="商贸街区">商贸街区</option>
+                  <option value="市政机构">市政机构</option>
+                  <option value="文化场馆">文化场馆</option>
+                  <option value="交通枢纽">交通枢纽</option>
+                  <option value="工坊作坊">工坊作坊</option>
+                  <option value="城市公园">城市公园</option>
+                  <option value="临街住宅">临街住宅</option>
+                  <option value="其他场所">其他场所</option>
+                </select>
+              </div>
+            </div>
+            <label>建筑简介 / 氛围说明</label>
+            <input id="bDesc" placeholder="例如：热闹的早茶老字号，常有街坊歇脚" />
+            <div class="row">
+              <div><label>常出现的人物（逗号分隔）</label><input id="bChars" placeholder="例如：林姐,老周" /></div>
+              <div><label>建筑贴图引用（预留）</label><input id="bImageRef" placeholder="可选相对文件名" /></div>
+            </div>
+            <label>在此建筑可发生的事件（每行一条）</label>
+            <textarea id="bEvents" placeholder="例如：在二楼靠窗位点一笼点心喝早茶"></textarea>
+            <div class="row">
+              <div><label>外接宽（格，1~6）</label><input id="bWidth" type="number" min="1" max="6" value="2" onchange="renderBuildingShapeEditor()" /></div>
+              <div><label>外接高（格，1~5）</label><input id="bHeight" type="number" min="1" max="5" value="2" onchange="renderBuildingShapeEditor()" /></div>
+            </div>
+            <div class="checks">
+              <label class="lw-switch"><input type="checkbox" id="bAmbient" /><span>普通街屋（有名无标；取消勾选即转正为常驻地标）</span></label>
+              <label class="lw-switch"><input type="checkbox" id="bLocked" /><span>锁定位置与形状（取消勾选可自由拖动）</span></label>
+            </div>
+
+            <div style="margin-top:8px;">
+              <label>编辑建筑占地形状（点击格子可涂选/擦除出 L 形、T 形、凹形）</label>
+              <div id="bShapeEditorWrap"></div>
+            </div>
+
+            <div style="margin-top:8px;">
+              <label id="citySandboxFacilities">建筑交通设施能力（可自由添加或停用）</label>
+              <div id="bFacilitiesHost"></div>
+            </div>
+
+            <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="primary" onclick="saveCityBuilding()">保存/更新建筑</button>
+              <button type="button" id="btnToggleBuildingOnMap" onclick="toggleSelectedBuildingPlacement()">摆上/移出地图</button>
+              <button type="button" id="btnEditBuildingFloors" onclick="openSelectedBuildingFloors()" disabled>编辑内部楼层</button>
+              <button type="button" id="btnUpgradeAmbient" onclick="upgradeSelectedAmbient()" hidden>⭐ 升级为命名地标</button>
+              <button type="button" class="danger" onclick="deleteSelectedBuilding()">删除建筑</button>
+            </div>
+          </div>
+
+        </div>
+          <div class="card">
+            <h3><span>本城建筑列表（点击编辑或转正地标）</span><span class="hint" id="cityBuildingCount"></span></h3>
+            <div id="cityBuildingList" class="resizable-list" data-pref-key="cityBuildingList" data-default-h="220"></div>
+          </div>
+      </div>
+
+      <div id="buildingFloorEditorHost" style="display:none;"></div>
+    </div>
+    <!-- 世界模板、海陆空交通方式与动态封锁事件挂载区 -->
+    <div class="page-io-mount" data-page-scope="template_transport" data-page-title="世界模板、交通方式与航线封锁"></div>
+    <div id="templateTransportMount"></div>
+  </div>
+
+  <!-- TAB 2: 住所多载体拼合工坊与事件 -->
+  <div class="panel">
+    <div class="page-io-mount" data-page-scope="residence_layout" data-page-title="住所楼层、房间、走廊与家具布局"></div>
+
+    <!-- 多载体内部空间拼合工坊控制条 -->
+    <div class="card">
+      <h3>
+        <span>多载体空间拼合工坊</span>
+        <div class="toolbar">
+          <select id="carrierCraftType" style="width:auto;"></select>
+          <label>住所画风 <select id="residenceLook" style="width:auto;">
+            <option value="auto">跟随城市／世界</option>
+            <option value="plan">建筑精装彩平户型图</option>
+            <option value="cottage">温馨手绘插画小屋</option>
+            <option value="deck">科幻战术甲板蓝图</option>
+            <option value="pixel">宝可梦复古像素小屋</option>
+            <option value="bricks">乐高立体积木屋</option>
+          </select></label>
+          <label>户外背景 <select id="residenceOutdoor" style="width:auto;">
+            <option value="auto">跟随载体默认</option>
+            <option value="plains">荒原移动陆行</option>
+            <option value="sky">晴空云海</option>
+            <option value="sea">碧波海面</option>
+            <option value="garden">庭院花园</option>
+            <option value="snow">雪原松林</option>
+            <option value="space">星海深空</option>
+            <option value="minimal">极简纯色纸底</option>
+          </select></label>
+          <select id="carrierCraftStyle" style="width:auto;">
+            <option value="grid">方正序格</option>
+            <option value="organic">曲径通廊</option>
+          </select>
+          <button type="button" class="primary page-io-busy-btn" id="btnCraftCarrierLayout" onclick="craftCarrierLayoutServer()">一键生成载体平面</button>
+        </div>
+      </h3>
+      <div class="hint">载体与第 2 页严格同步；一楼自动配置主入户大门连通走廊与楼梯，安静休息区与高噪工坊自动隔开。</div>
+      <div id="floorCraftConfirmPop" class="lw-fold" style="display:none; border-color:var(--primary); background:var(--primary-soft);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <span id="floorCraftConfirmText">确认按当前载体与风格重新拼合所有楼层吗？</span>
+          <div class="toolbar">
+            <button type="button" onclick="cancelCarrierCraftConfirm()">取消</button>
+            <button type="button" class="primary" onclick="confirmCarrierCraftServer()">确认拼合</button>
+          </div>
+        </div>
+      </div>
+      <div id="floorRuleWarnings" style="margin-top:8px;"></div>
+    </div>
+
+      <div class="toolbar"><button type="button" onclick="openStudioAssetDialog(true)">上传住所图标 / 恢复默认</button></div>
+      <div class="hint">滚轮以指针为中心缩放。拖动空白区域或按住鼠标中键平移画布。</div>
+      <div id="baseFloorEditorHost" style="margin-bottom:14px;"></div>
+
+    <div class="grid-2-eq">
+      <div class="card">
+        <h3>住所内部房间</h3>
+        <div class="row">
+          <div><label>房间名</label><input id="zoneName" placeholder="例如：客厅沙发" /></div>
+          <div><label>动静分区</label>
+            <select id="zoneNoiseLevel">
+              <option value="normal">常规生活区</option>
+              <option value="quiet">安静休息区</option>
+              <option value="noisy">高噪动力工坊区</option>
+            </select>
+          </div>
+          <div><label>权重</label><input id="zoneWeight" type="number" value="2" min="0.1" step="0.5" /></div>
+        </div>
+        <label>功能属性</label><input id="zoneAttr" placeholder="例如：大沙发喝茶、看书听雨放空" />
+        <label>性格倾向标签（逗号分隔：quiet / caring / social / scholarly / outdoor / work）</label>
+        <input id="zoneTags" placeholder="quiet,caring" />
+        <div class="row">
+          <div><label>房间贴图引用（预留）</label><input id="zoneImageRef" placeholder="可选相对文件名" /></div>
+          <div class="checks" style="align-items:end; padding-bottom:6px;">
+            <label class="lw-switch"><input type="checkbox" id="zoneLocked" /><span>锁定房间位置</span></label>
+          </div>
+        </div>
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addZone()">保存/更新房间</button>
+        <div id="zoneList" class="resizable-list" data-pref-key="zoneList" data-default-h="340" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>独立事件由头池（与地点交叉组合）</h3>
+        <div class="row">
+          <div><label>事件类型名</label><input id="evName" placeholder="例如：纯坐一会儿" /></div>
+          <div><label>权重</label><input id="evWeight" type="number" value="3" min="0.1" step="0.5" /></div>
+        </div>
+        <label>事件描述引导</label><input id="evDesc" placeholder="例如：没啥正事，只是顺路坐十分钟发呆喝水" />
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addEventSeed()">保存/更新事件类型</button>
+        <div id="eventList" class="resizable-list" data-pref-key="eventList" data-default-h="340" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: 饮食、天气与节日 -->
+  <div class="panel journal-panel">
+    <h2 class="journal-heading">生活风味与节气手账</h2>
+    <div class="journal-chips journal-counts" id="ecologyCounts" aria-label="生态数量速览" aria-live="polite" aria-atomic="true">
+      <span class="tag">常驻菜品 <strong>0</strong></span>
+      <span class="tag">随身小物 <strong>0</strong></span>
+      <span class="tag">备用穿搭 <strong>0</strong></span>
+      <span class="tag">自定义天气 <strong>0</strong></span>
+      <span class="tag">节日纪念日 <strong>0</strong></span>
+    </div>
+    <div class="page-io-mount" data-page-scope="ecology_roster" data-page-title="生态与人物名单配置"></div>
+    <div class="grid-2-eq">
+      <div class="card">
+        <h3>日常饮食、气候与随身配置</h3>
+        <div class="row">
+          <div class="journal-block journal-meals">
+            <label for="mealsArea"><span aria-hidden="true">🍲</span> 常驻基础菜单 · 每行一道</label>
+            <textarea id="mealsArea" rows="5" oninput="syncLineList('base_meals', this.value); renderEcologyCounts()"></textarea>
+          </div>
+          <div class="journal-block journal-carry">
+            <label for="carryArea"><span aria-hidden="true">🧺</span> 随身小物彩蛋 · 每行一条</label>
+            <textarea id="carryArea" rows="5" oninput="syncLineList('carry_items', this.value); renderEcologyCounts()"></textarea>
+          </div>
+        </div>
+        <div class="row" style="margin-top:6px;">
+          <div class="journal-block journal-wardrobe">
+            <label for="wardrobeArea"><span aria-hidden="true">🧣</span> 备用衣柜 · 每行一套</label>
+            <textarea id="wardrobeArea" rows="5" oninput="syncLineList('backup_wardrobe', this.value); renderEcologyCounts()"></textarea>
+          </div>
+          <div class="journal-block journal-weather">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin:8px 0 4px;">
+              <label style="margin:0;"><span aria-hidden="true">🌤️</span> 自定义天气管理器</label>
+              <button type="button" class="primary" style="padding:2px 8px; font-size:11.5px;" onclick="toggleTab3WeatherAdd()">+ 新增天气</button>
+            </div>
+            <div id="t3WeatherAddBox" style="display:none; padding:8px; border-radius:8px; background:var(--card-soft); border:1px solid var(--primary); margin-bottom:6px;">
+              <input id="t3NewWText" placeholder="输入天气描述，如：傍晚飘起细雪" style="margin-bottom:6px;" />
+              <div style="display:flex; gap:6px;">
+                <select id="t3NewWCat" style="flex:1;">
+                  <option value="clear">晴朗微风</option>
+                  <option value="rain_storm">阴雨雷暴</option>
+                  <option value="snow_cold">寒潮霜雪</option>
+                  <option value="wind_dust_fog_hot">风沙浓雾闷热</option>
+                  <option value="catastrophe">极端恶劣天气</option>
+                </select>
+                <button type="button" class="primary" onclick="addTab3WeatherItem()">添加</button>
+              </div>
+            </div>
+            <div id="t3WeatherList" class="resizable-list" data-pref-key="t3WeatherList" data-default-h="130"></div>
+            <textarea id="weathersArea" style="display:none;" oninput="syncLineList('weathers', this.value); renderEcologyCounts()"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>特定节日与纪念日加菜</h3>
+        <div class="row">
+          <div><label>公历月日 如 12-23</label><input id="festDate" placeholder="12-23" /></div>
+          <div><label>节日名称</label><input id="festName" placeholder="特别纪念日" /></div>
+        </div>
+        <label>节日特供食物</label><input id="festFoods" placeholder="手制蛋糕, 热可可" />
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addFestival()">添加节日</button>
+        <div id="festList" class="resizable-list" data-pref-key="festList" data-default-h="300" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: 人物、行程追踪与字典 -->
+  <div class="panel journal-panel journal-people">
+    <h2 class="journal-heading">角色档案与快查字典</h2>
+    <div class="journal-links">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span class="hint" style="margin:0;">提示：人物名单与互斥规则属于「生态与人物名单配置」统一包，人物快查字典属于「世界书与人物快查」包。</span>
+        <div class="toolbar">
+          <button type="button" onclick="switchTab(3)">生态与人物名单 · 导入/导出</button>
+          <button type="button" onclick="switchTab(5)">世界书与字典 · 导入/导出</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>同伴行程追踪总策略（全包 3 选 1）</span>
+      </h3>
+      <div class="row">
+        <div>
+          <label>模拟并追踪同伴跨城外出行程的策略</label>
+          <select id="awayTrackingPolicy" onchange="syncAwayTrackingPolicy(this.value)">
+            <option value="by_character">按人物单独勾选（默认关闭，勾选谁就追踪谁）</option>
+            <option value="self_only">仅看主角自己（彻底隐藏同伴轨迹与行程提示）</option>
+            <option value="all_ensemble">全员群像追踪（追踪所有常驻同伴去向）</option>
+          </select>
+        </div>
+        <div style="display:flex; align-items:end;">
+          <div class="hint" style="margin:0;">当没有任何被追踪的同伴时，Tab 0 会自动隐藏同伴行程卡片，提示词也会同步降噪，不打扰纯两人日常。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2-eq">
+      <div class="card">
+        <h3>
+          <span id="rosterTitle">日程轮换人物池</span>
+          <div class="toolbar">
+            <input id="rosterSearchInput" style="width:140px;" placeholder="🔍 搜索人物…" oninput="filterRosterList(this.value)" />
+            <button type="button" onclick="clearRosterSelection()">切回新建</button>
+          </div>
+        </h3>
+        <div class="row">
+          <div><label>人物名</label><input id="rName" placeholder="名字" /></div>
+          <div><label>所属分组</label><input id="rGroup" placeholder="例如：熟人" /></div>
+          <div><label>权重</label><input id="rWeight" type="number" step="0.5" value="2" min="0.1" /></div>
+        </div>
+        <div class="row">
+          <div><label>限定出现城市（逗号分隔；留空常驻）</label><input id="rOnlyCities" placeholder="例如：海港镇" /></div>
+          <div><label>软偏好交通方式（逗号分隔，如 rail,ferry）</label><input id="rTransportPrefs" placeholder="例如：rail,ferry,airship" /></div>
+          <div><label>能力标签（逗号分隔）</label><input id="rTags" placeholder="可选标签" /></div>
+        </div>
+        <div class="checks">
+          <label class="lw-switch"><input type="checkbox" id="rTrackAway" /><span>模拟并追踪该人物外出行程</span></label>
+        </div>
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addOrUpdateRoster()">保存/更新人物</button>
+        <div id="rosterList" class="resizable-list" data-pref-key="rosterList" data-default-h="220" style="margin-top:10px;"></div>
+
+        <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;">
+        <div class="row">
+          <div><label>目标人物 (target)</label><input id="mTarget" placeholder="例如：人物A" /></div>
+          <div><label>硬互斥对象 (mutex_with，逗号分隔)</label><input id="mMutexWith" placeholder="例如：人物B,人物C" /></div>
+        </div>
+        <label>行为隔离补充说明 (note)</label><input id="mNote" placeholder="例如：不一起聚餐，仅独处时提及" />
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addMutex()">添加互斥规则</button>
+        <div id="mutexList" class="resizable-list" data-pref-key="mutexList" data-default-h="170" style="margin-top:8px;"></div>
+        <label>永不出场名单（逗号分隔）</label>
+        <input id="forbiddenInput" oninput="syncForbidden(this.value)" placeholder="禁止入场角色" />
+      </div>
+
+      <div class="card">
+        <h3>
+          <span id="charDictTitle">人物与外号快查字典</span>
+          <div class="toolbar">
+            <input id="charDictSearchInput" style="width:140px;" placeholder="🔍 搜索词条…" oninput="filterCharDictList(this.value)" />
+            <button type="button" onclick="clearCharDictSelection()">切回新建</button>
+          </div>
+        </h3>
+        <div class="row">
+          <div><label>标准名或代号</label><input id="cName" placeholder="例如：角色A" /></div>
+          <div><label>常见外号</label><input id="cAliases" placeholder="外号1, 外号2" /></div>
+        </div>
+        <label>一句话背景说明</label><input id="cDesc" placeholder="一句话说明阵营、性格与关系" />
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addCharDict()">保存/更新词条</button>
+        <div id="charDictList" class="resizable-list" data-pref-key="charDictList" data-default-h="380" style="margin-top:10px;"></div>
+      </div>
+    </div>
+
+    <span id="dictionaryMemberHome" hidden></span>
+    <span id="dictionaryDialogHome" hidden></span>
+    <section class="card overview-paper">
+      <h3>人物状态</h3>
+      <span id="dictionaryMoodHome" hidden></span>
+    </section>
+  </div>
+
+  <!-- TAB 5: 扩展世界书与动态分流 -->
+  <div class="panel journal-panel">
+    <h2 class="journal-heading">世界典籍索引与情景语气工坊</h2>
+    <div class="page-io-mount" data-page-scope="lore_and_dict" data-page-title="扩展世界书与人物快查（支持标准 YAML / JSON 扩展世界书）"></div>
+
+    <div class="card journal-audit">
+      <h3>
+        <span>世界书来源与权限体检</span>
+        <div class="toolbar">
+          <button type="button" class="primary" onclick="batchActLore('verify_all_global')">一键全部核准</button>
+          <button type="button" class="danger" onclick="batchActLore('disable_all_unverified')">一键全部停用</button>
+          <button type="button" onclick="runLoreAudit()">重新体检</button>
+        </div>
+      </h3>
+      <div id="loreAuditSummary"></div>
+      <div id="loreAuditList" class="resizable-list" data-pref-key="loreAuditList" data-default-h="160" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="grid-2-eq">
+      <div class="card">
+        <h3>
+          <span id="loreTitle">世界书条目</span>
+          <button type="button" onclick="clearLoreSelection()">切回新建</button>
+        </h3>
+        <div id="loreEditMetaHint" class="amber" style="display:none; margin-bottom:8px; font-size:12.5px;"></div>
+        <div class="row">
+          <div><label>条目标题</label><input id="lName" placeholder="条目显示标题" /></div>
+          <div><label>主关键词 · 逗号分隔</label><input id="lKeys" placeholder="关键词1, 关键词2" /></div>
+        </div>
+        <div class="checks">
+          <label class="lw-switch"><input type="checkbox" id="lEnabled" checked /><span>启用条目</span></label>
+          <label class="lw-switch"><input type="checkbox" id="lConst" /><span>常驻激活</span></label>
+        </div>
+
+        <details class="lw-fold">
+          <summary>高级触发条件与权限范围</summary>
+          <div class="row">
+            <div><label>优先级 · 越小越先</label><input id="lPriority" type="number" value="50" step="1" /></div>
+            <div><label>触发概率</label><input id="lProb" type="number" step="0.05" min="0" max="1" value="1" /></div>
+            <div><label>粘性轮数</label><input id="lSticky" type="number" value="3" min="0" step="1" /></div>
+            <div><label>冷却轮数</label><input id="lCooldown" type="number" value="0" min="0" step="1" /></div>
+            <div><label>时效秒数</label><input id="lDurSec" type="number" value="0" min="0" step="1" /></div>
+          </div>
+          <div class="row">
+            <div><label>次级关键词</label><input id="lSecKeys" placeholder="次级词1, 次级词2" /></div>
+            <div><label>双关键词逻辑</label>
+              <select id="lLogic">
+                <option value="AND_ANY">含任一次级词</option>
+                <option value="AND_ALL">含全部次级词</option>
+                <option value="NOT_ANY">不含任一次级词</option>
+                <option value="NOT_ALL">不同时含全部</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <div><label>限定用户账号</label><input id="lScopeUsers" placeholder="留空全部" /></div>
+            <div><label>限定群号</label><input id="lScopeGroups" placeholder="留空全部" /></div>
+            <div><label>会话范围</label>
+              <select id="lChatScope"><option value="all">全部</option><option value="private">仅私聊</option><option value="group">仅群聊</option></select>
+            </div>
+          </div>
+          <div class="row">
+            <div><label>限定精确会话</label><input id="lScopeSessions" placeholder="例如：GroupMessage:123456" /></div>
+            <div><label>或匹配范围</label><input id="lScopeAny" placeholder="支持多目标范围匹配" /></div>
+            <div><label>范围匹配模式</label>
+              <select id="lScopeMatchMode">
+                <option value="all">交集模式</option>
+                <option value="any">任一命中模式</option>
+              </select>
+            </div>
+          </div>
+          <div class="checks">
+            <label class="lw-switch"><input type="checkbox" id="lUseRegex" /><span>启用正则匹配</span></label>
+            <label class="lw-switch"><input type="checkbox" id="lCase" /><span>区分大小写</span></label>
+            <label class="lw-switch"><input type="checkbox" id="lWhole" /><span>全字匹配</span></label>
+            <label class="lw-switch"><input type="checkbox" id="lExclRec" /><span>不可被递归命中</span></label>
+            <label class="lw-switch"><input type="checkbox" id="lPrevRec" /><span>禁止向外递归</span></label>
+          </div>
+        </details>
+
+        <label>注入设定正文</label><textarea id="lContent" placeholder="命中时补充给模型的设定正文"></textarea>
+        <button type="button" class="primary" style="margin-top:8px;" onclick="addLore()">保存/更新条目</button>
+        <div id="loreList" class="resizable-list" data-pref-key="loreList" data-default-h="240" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>分场景微调与随机生活彩蛋</h3>
+        <label for="splitGroup"><span aria-hidden="true">💬</span> 公开群聊微调</label>
+        <textarea id="splitGroup" oninput="syncOverviewTone('group_chat', this.value)"></textarea>
+        <label for="splitLate"><span aria-hidden="true">🌙</span> 核心用户深夜私聊微调</label>
+        <textarea id="splitLate" oninput="syncOverviewTone('private_primary_late_night', this.value)"></textarea>
+        <label for="splitPriv"><span aria-hidden="true">✉️</span> 普通私聊微调</label>
+        <textarea id="splitPriv" oninput="syncOverviewTone('private_general', this.value)"></textarea>
+        <label for="eggsArea"><span aria-hidden="true">✨</span> 聊天低频随机生活彩蛋 · 每行一条</label>
+        <textarea id="eggsArea" oninput="syncRootLines('flavor_eggs', this.value)"></textarea>
+      </div>
+    </div>
+
+    <details class="lw-fold card" style="padding:12px 16px;">
+      <summary>只读测试某句话会不会触发世界书</summary>
+      <label>模拟用户消息</label>
+      <input id="testText" placeholder="输入一句模拟聊天的话…" />
+      <label>模拟近期聊天历史</label>
+      <textarea id="testHistoryText" rows="2" placeholder="可选：粘贴前几轮对话测试扫描深度"></textarea>
+      <div class="row">
+        <div><label>测试用户 ID</label><input id="testUserId" placeholder="留空" /></div>
+        <div><label>测试群号</label><input id="testGroupId" placeholder="留空表示私聊" /></div>
+        <div><label>测试会话 ID</label><input id="testSessionId" placeholder="留空默认 sandbox_test" /></div>
+      </div>
+      <div class="checks">
+        <label class="lw-switch"><input type="checkbox" id="testIsGroup" checked /><span>按群聊范围测试</span></label>
+      </div>
+      <button type="button" class="primary" style="margin-top:8px;" onclick="runSandboxTest()">运行只读测试</button>
+      <div id="testDiagBox" style="margin-top:10px;"></div>
+      <pre id="testResult" class="pre-box" style="margin-top:10px;">尚未运行模拟测试</pre>
+    </details>
+  </div>
+
+  <!-- TAB 6: 插件全局配置与诊断反馈 -->
+  <div class="panel config-workbench">
+    <div class="card config-workbench-header">
+      <h3>
+        <span>配置工作台</span>
+        <div class="toolbar">
+          <button type="button" id="btnReopenWizard" onclick="window.LivingWorldWizard && window.LivingWorldWizard.open()">重开建世界向导</button>
+          <button type="button" onclick="reloadFromServer()">重新拉取</button>
+          <button type="button" class="success" onclick="saveConfigToServer()">保存并热应用配置</button>
+        </div>
+      </h3>
+      <nav class="toolbar config-section-nav" aria-label="配置区域">
+        <button type="button" onclick="openConfigSection('general')">常用设置</button>
+        <button type="button" onclick="openConfigSection('studio_ai')">工坊 AI 模型</button>
+        <button type="button" onclick="openConfigSection('companion_bridge')">陪伴同步</button>
+        <button type="button" onclick="openConfigSection('travel_and_ecology')">世界运行</button>
+        <button type="button" onclick="openConfigSection('config-diagnostics')">诊断与备份</button>
+      </nav>
+    </div>
+    <div id="configContainer"></div>
+    <details class="card config-fold" id="config-diagnostics">
+      <summary>诊断与备份</summary>
+      <div class="toolbar">
+        <button type="button" id="btnCopyDiag" onclick="copyDesensitizedDiagnostics()">复制脱敏诊断摘要</button>
+        <button type="button" id="btnOpenIssues" onclick="openGitHubIssues()">反馈 Issue</button>
+      </div>
+      <div class="page-io-mount" data-page-scope="full_pack" data-page-title="完整世界包整套导入导出"></div>
+    </details>
+  </div>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<dialog id="studioAssetDialog" class="studio-asset-dialog" aria-labelledby="studioAssetTitle">
+  <form method="dialog">
+    <h2 id="studioAssetTitle"></h2>
+    <div id="studioAssetRows"></div>
+    <p id="studioAssetStatus" class="hint" role="status"></p>
+    <button type="submit">关闭</button>
+  </form>
+</dialog>
+
+<script src="/api/plugin/page/bridge-sdk.js"></script>
+<script src="./wizard_presets.js"></script>
+<script src="./loading_wizard.js"></script>
+<script src="./indoor_floor_styles.js"></script>
+<script src="./floor_editor.js"></script>
+<script src="./world_map_styles.js"></script>
+<script src="./city_map_styles.js"></script>
+<script src="./studio_map_engine.js"></script>
+<script src="./studio_3d_view.js" data-three="./vendor/three.min.js" data-orbit="./vendor/OrbitControls.js" data-gltf="./vendor/GLTFLoader.js"></script>
+<script src="./map_terrain.js"></script>
+<script src="./world_map_file.js"></script>
+<script src="./transport_ui.js"></script>
+<script src="./page_io.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>

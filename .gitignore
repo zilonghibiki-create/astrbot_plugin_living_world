@@ -1,0 +1,32 @@
+# Python 缓存与构建产物
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# 本地环境与 IDE
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 运行时存档、临时日志与个人测试包（防止误打包增大体积）
+*.log
+*.tmp
+*.bak
+data/
+imports/
+packs/
+active_pack.json
+world_state.json
+today_schedule_seed.json
+lore_sessions.json
+dynamic_state.json
+relationships.json
