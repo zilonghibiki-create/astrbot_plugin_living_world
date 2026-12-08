@@ -8,15 +8,19 @@ import hashlib
 import heapq
 import math
 import random
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from .lore_service import _safe_bool, _safe_float, _safe_int, _safe_str_list
+from .room_semantics import label_default_rooms, room_function
 from .world_templates import (
     CARRIER_PROFILES,
+    DEFAULT_ROOM_NAMES,
     WORLD_TEMPLATES,
     get_away_verb_for_pack,
     list_world_templates,
+    normalize_carrier,
     resolve_template_id,
 )
 
@@ -31,6 +35,32 @@ _ROUTE_TYPE_LABELS = {
     "sea": "水运/海航",
     "air": "空运/星海",
 }
+
+# 顺序用于消歧：飞空艇不是海船，曲率飞船也不是水运。
+_SPEED_TIERS = (
+    (None, "air", r"传送|空间门|星门|任意门|\b(?:teleport\w*|portal|stargate|warp gate)\b"),
+    (4.2, "air", r"现代航空|航空|飞机|客机|穿梭机|曲率飞船|\b(?:jet|airplane|airliner|aviation|shuttle|spacecraft|spaceship)\b"),
+    (3.0, "air", r"飞空艇|飞艇|骑龙|狮鹫|飞行坐骑|御剑|\b(?:airship|dragon|griffin|flying mount|sword flight)\b"),
+    (2.0, "land", r"铁路|列车|蒸汽干线|磁浮|磁悬浮|\b(?:rail\w*|train|maglev)\b"),
+    (1.45, "sea", r"水路|水运|河船|海运|海船|轮渡|渡轮|海航|\b(?:sea|water|ship|boat|ferry|sailing)\b"),
+    (1.25, "land", r"骑马|轻骑|陆行坐骑|驿马|\b(?:horse\w*|cavalry|land mount)\b"),
+    (0.75, "land", r"移动基地|陆行要塞|移动城|\b(?:carrier|mobile base|land fortress|mobile city|mothership)\b"),
+    (0.6, "land", r"徒步|步行|重载商队|\b(?:walk\w*|foot|heavy caravan)\b"),
+    (1.0, "land", r"陆路|公路|汽车|房车|马车|官道|\b(?:road|car|rv|motorhome|carriage)\b"),
+)
+
+
+def transport_tier(label: str) -> tuple[float | None, str] | None:
+    """从通用名称或标识识别速度和航线类型。
+
+    Args:
+        label: 名称或载体标识。
+
+    Returns:
+        速度与航线类型；瞬达速度为 None，未识别时返回 None。
+    """
+    text = re.sub(r"[_-]", " ", label.lower())
+    return next(((speed, route) for speed, route, pattern in _SPEED_TIERS if re.search(pattern, text)), None)
 
 _LEGACY_FALLBACK_MODES: list[dict[str, Any]] = [
     {
@@ -126,14 +156,23 @@ def normalize_transport_modes(raw_modes: Any) -> list[dict[str, Any]]:
         max_hops = _safe_int(item.get("max_hops_per_day"), 1, 1, 10)
         if subjs == ["mobile_base"]:
             max_hops = 1
-        inferred_rt = normalize_route_type(item.get("route_type") or f"{mid} {name}", "land")
+        tier = transport_tier(f"{mid} {name}")
+        inferred_rt = normalize_route_type(item.get("route_type"), tier[1] if tier else "land")
+        legacy_speed = 1 / _safe_float(item.get("speed_factor"), 1.0, 0.1, 5.0)
+        speed = tier[0] if tier else round(_safe_float(
+            item.get("speed_multiplier"),
+            legacy_speed if item.get("speed_factor") is not None else 1.0,
+            0.1, 10.0,
+        ), 2)
         out.append({
             "id": mid,
             "name": name,
             "route_type": inferred_rt,
             "subjects": list(dict.fromkeys(subjs)),
             "default_days": _safe_days_range(item.get("default_days"), 2, 4),
-            "speed_factor": round(_safe_float(item.get("speed_factor"), 1.0, 0.1, 5.0), 2),
+            "speed_factor": speed if speed is not None else 1.0,
+            "speed_multiplier": speed or 1.0,
+            "instant": speed is None,
             "max_hops_per_day": max_hops,
             "required_origin_facilities": list(dict.fromkeys(_safe_str_list(item.get("required_origin_facilities")))),
             "required_dest_facilities": list(dict.fromkeys(_safe_str_list(item.get("required_dest_facilities")))),
@@ -743,14 +782,14 @@ def evaluate_route_segment(
             score += 6
         return score
 
-    def _check_mode_fit(m: Mapping[str, Any], base_days: list[int], is_legacy: bool, r_type: str) -> None:
+    def _check_mode_fit(m: Mapping[str, Any], base_days: list[int], is_legacy: bool, r_type: str, manual_days=None) -> None:
         reasons: list[str] = []
         if subj not in (m.get("subjects") or []):
             reasons.append("当前住所/主体类型不适用此交通方式")
         m_rt = normalize_route_type(m.get("route_type"), "land")
 
 # --- 替换下面 2 行 ---
-        if not m.get("is_default_legacy") and m_rt != r_type:
+        if not m.get("instant") and not m.get("is_default_legacy") and m_rt != r_type:
             r_lbl = _ROUTE_TYPE_LABELS.get(r_type, r_type)
             m_lbl = _ROUTE_TYPE_LABELS.get(m_rt, m_rt)
             reasons.append(f"{r_lbl}航线无法使用{m_lbl}交通方式")
@@ -771,15 +810,25 @@ def evaluate_route_segment(
         if reasons:
             unavailable.append({"mode_id": m["id"], "mode_name": m["name"], "route_type": m_rt, "reasons": reasons})
             return
-        sf = _safe_float(m.get("speed_factor"), 1.0, 0.1, 5.0)
-        d_min = max(1, int(round(base_days[0] * sf)))
-        d_max = max(d_min, int(round(base_days[-1] * sf)))
+        instant = bool(m.get("instant"))
+        sf = m.get("speed_multiplier", 1.0)
+        if subj == "mobile_base" and not instant:
+            carrier = str(wc.get("cruise_carrier") or "")
+            # 通用船体布局同时用于海船和飞空艇，由航线介质消歧。
+            tier = transport_tier("sea" if carrier == "airship" and r_type == "sea" else carrier)
+            if tier and tier[0] is not None:
+                sf = tier[0]
+        if m.get("is_default_legacy") and subj == "character_solo":
+            sf = {"sea": 1.45, "air": 4.2}.get(r_type, 1.0)
+        effective = manual_days if manual_days is not None else (
+            [1, 1] if instant else [max(1, math.ceil(day / sf)) for day in base_days])
         available.append({
             "mode_id": m["id"],
             "mode_name": m["name"],
             "route_type": m_rt,
             "days": list(base_days),
-            "effective_days": [d_min, d_max],
+            "effective_days": effective,
+            "instant": instant and effective[-1] <= 1,
             "speed_factor": sf,
             "max_hops_per_day": 1 if subj == "mobile_base" else _safe_int(m.get("max_hops_per_day"), 1, 1, 10),
             "preference_score": _pref_score(m),
@@ -831,15 +880,15 @@ def evaluate_route_segment(
             if m is None:
                 unavailable.append({"mode_id": mid, "mode_name": mname, "reasons": [f"未定义交通方式「{mid}」"]})
                 continue
-            use_days = _safe_days_range(s.get("days"), r_days[0], r_days[-1]) if s.get("days") is not None else r_days
-            _check_mode_fit(m, use_days, is_legacy=False, r_type=r_type)
+            _check_mode_fit(m, r_days, is_legacy=False, r_type=r_type, manual_days=s.get("days"))
 
     # 按软偏好高分优先、再按最短天数排序
     available.sort(key=lambda x: (-x["preference_score"], x["effective_days"][0], x["effective_days"][1], -x["max_hops_per_day"]))
     usable = len(available) > 0
     if usable:
         best = available[0]
-        summary = f"可用（推荐：{best['mode_name']} {best['effective_days'][0]}~{best['effective_days'][1]} 天）"
+        duration = "瞬达" if best["instant"] else f"{best['effective_days'][0]}~{best['effective_days'][1]} 天"
+        summary = f"可用（推荐：{best['mode_name']} {duration}）"
     elif all_wrong_dir:
         summary = "不可通行：只有反方向单向路线"
     elif all_suspended:
@@ -905,6 +954,7 @@ def find_adjacent_moves(
                 "mode_name": best["mode_name"],
                 "max_hops_per_day": best["max_hops_per_day"],
                 "speed_factor": best["speed_factor"],
+                "instant": best["instant"],
                 "is_legacy": best["is_legacy"],
                 "available_modes": copy.deepcopy(ev["available_services"]),
             })
@@ -1463,19 +1513,24 @@ def craft_carrier_floorplan(
     style: str = "grid",
     existing_zones: list[dict[str, Any]] | None = None,
     world_style: str = "modern",
+    existing_floors: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """多载体内部空间拼合工坊：保留现有自定义房间与锁定房间、避让挖空中庭、接通入口与对齐楼梯。"""
-    cid = str(carrier_type or "apartment").strip().lower()
+    cid = normalize_carrier(carrier_type)
     profile = CARRIER_PROFILES.get(cid) or CARRIER_PROFILES["apartment"]
     organic = str(style or "grid").strip().lower() in {"organic", "free", "自由", "曲径通廊", "曲径"}
 
     floors: list[dict[str, Any]] = []
     floor_valid_sets: dict[str, set[tuple[int, int]]] = {}
-    for fdef in profile["floors"]:
+    floor_defs = existing_floors if cid == "carrier" and existing_floors else profile["floors"]
+    for fdef in floor_defs:
         cols = int(fdef["grid_cols"])
         rows = int(fdef["grid_rows"])
         lvl = int(fdef["level"])
-        shape_cells = generate_floor_outline_cells(fdef["shape"], cols, rows)
+        outline = fdef.get("shape")
+        shape_cells = fdef.get("shape_cells")
+        if not shape_cells and outline and cid != "carrier":
+            shape_cells = generate_floor_outline_cells(outline, cols, rows)
         valid_set = {(c[0], c[1]) for c in shape_cells} if shape_cells else {(x, y) for y in range(rows) for x in range(cols)}
         floor_valid_sets[fdef["id"]] = valid_set
 
@@ -1502,7 +1557,7 @@ def craft_carrier_floorplan(
                     corridors.append({"id": f"cor_{fdef['id']}_v{r_idx + 1}", "label": "联通支廊", "x": mid_x, "y": ry, "w": 1, "h": rh})
 
         # 若为四合院且中庭截断了主走廊，补上左右两段回廊保证连通
-        if fdef["shape"] == "courtyard" and len(corridors) >= 2:
+        if outline == "courtyard" and len(corridors) >= 2:
             top_ring_y = max(1, rows // 3 - 1)
             bot_ring_y = min(rows - 2, rows - rows // 3)
             for tag_y, y_val in (("n", top_ring_y), ("s", bot_ring_y)):
@@ -1534,7 +1589,7 @@ def craft_carrier_floorplan(
             elif cid in {"airship", "carrier"}:
                 en_x = corridors[0]["x"] if corridors else 2
                 en_y = corridors[0]["y"] if corridors else mid_y
-                fl_obj["entrance"] = {"x": en_x, "y": en_y, "side": "left", "label": "主登船舷梯门" if cid == "airship" else "主登舰舱门"}
+                fl_obj["entrance"] = {"x": en_x, "y": en_y, "side": "left", "label": "主登船舷梯门" if cid == "airship" else "主入口"}
             else:
                 en_x = corridors[0]["x"] if corridors else 1
                 en_y = corridors[0]["y"] if corridors else mid_y
@@ -1550,7 +1605,7 @@ def craft_carrier_floorplan(
             f1 = next((f for f in floors if f["level"] == 1), floors[0])
             f1_cor = {(c["x"] + dx, c["y"] + dy) for c in f1["corridors"] for dy in range(c["h"]) for dx in range(c["w"])}
             hits = sorted(common_cells & f1_cor)
-            anchor_stair = hits[0] if hits else sorted(common_cells)[len(common_cells) // 2]
+            anchor_stair = hits[len(hits) // 2] if hits else sorted(common_cells)[len(common_cells) // 2]
         for f in floors:
             vset = floor_valid_sets[f["id"]]
             if anchor_stair and anchor_stair in vset:
@@ -1568,11 +1623,22 @@ def craft_carrier_floorplan(
     # 单间草稿仍可生成整套载体，保留已有房间和家具。
     if len(zones_in) < 2:
         existing_names = {str(zone["name"]).strip() for zone in zones_in}
+        defaults = _default_rooms_for_carrier(cid, world_style)
+        available = {room_function(room) for room in [*defaults, *zones_in]}
+        defaults.extend({"id": f"z_home_{function}", "name": name, "room_function": function,
+                         "w": 2, "h": 2, "weight": 1}
+                        for function, name in DEFAULT_ROOM_NAMES.items() if function not in available)
         zones_in.extend(
-            zone for zone in _default_rooms_for_carrier(cid, world_style)
+            zone for zone in label_default_rooms(defaults)
             if str(zone.get("name") or "").strip() not in existing_names
         )
 
+    if any(room_function(room) == "entryway" for room in zones_in) and not any(f["level"] == 1 for f in floors):
+        ground, _, _ = craft_carrier_floorplan(carrier_type="apartment")
+        first = next(f for f in ground if f["level"] == 1)
+        first["id"] = next(f"f_entry_{i}" for i in range(len(floors) + 1) if all(f["id"] != f"f_entry_{i}" for f in floors))
+        floors.append(first)
+        floor_valid_sets[first["id"]] = {(x, y) for y in range(first["grid_rows"]) for x in range(first["grid_cols"])}
     sorted_floors = sorted(floors, key=lambda f: f["level"])
     floor_ids = {f["id"] for f in floors}
     basement_fl = next((f for f in sorted_floors if f["level"] < 0), None)
@@ -1589,8 +1655,13 @@ def craft_carrier_floorplan(
         if not z.get("id"):
             z["id"] = f"z_craft_{idx + 1}_{hashlib.sha1(nm.encode('utf-8')).hexdigest()[:6]}"
 
-        # 锁定房间若其原 floor_id 仍在本载体楼层内，保留原楼层与原坐标
-        if _safe_bool(z.get("locked"), False) and str(z.get("floor_id") or "") in floor_ids:
+        if room_function(z) == "entryway":
+            z["floor_id"] = ground_fl["id"]
+            zones_by_floor[ground_fl["id"]].append(z)
+            continue
+
+        # 移动基地重排保留房间所属楼层，锁定房间也保留原坐标。
+        if (_safe_bool(z.get("locked"), False) or (cid == "carrier" and existing_floors)) and str(z.get("floor_id") or "") in floor_ids:
             zones_by_floor[str(z["floor_id"])].append(z)
             continue
 
@@ -1614,6 +1685,14 @@ def craft_carrier_floorplan(
         cols, rows = fl["grid_cols"], fl["grid_rows"]
         valid_set = floor_valid_sets[fid]
         cor_cells: set[tuple[int, int]] = set()
+        fl_rooms = zones_by_floor.get(fid) or []
+        entry_rooms = [rm for rm in fl_rooms if room_function(rm) == "entryway"]
+        if entry_rooms and (fl.get("entrance") or {}).get("side") == "left":
+            width = _safe_int(entry_rooms[0].get("w"), 3 if cols >= 14 else 2, 2, min(6, cols - 2))
+            main = next(iter(fl["corridors"]), None)
+            if main and main["w"] > width + 1:
+                main["x"] += width
+                main["w"] -= width
         for cor in fl["corridors"]:
             for dy in range(cor["h"]):
                 for dx in range(cor["w"]):
@@ -1621,11 +1700,14 @@ def craft_carrier_floorplan(
         occupied = set(cor_cells)
         placed_on_floor: list[dict[str, Any]] = []
 
-        fl_rooms = zones_by_floor.get(fid) or []
+        stair_cells = {(st["x"] + dx, st["y"] + dy) for st in fl.get("stairs", [])
+                       for dx in range(st.get("w", 1)) for dy in range(st.get("h", 1))}
+        exterior = {"left": (-1, 0, "right"), "right": (1, 0, "left"),
+                    "top": (0, -1, "bottom"), "bottom": (0, 1, "top")}
         # 先锁定既有 locked 且不撞走廊/轮廓的房间，绝不移动它
         unlocked_rooms: list[dict[str, Any]] = []
         for rm in fl_rooms:
-            if _safe_bool(rm.get("locked"), False) and isinstance(rm.get("layout"), Mapping):
+            if rm not in entry_rooms and _safe_bool(rm.get("locked"), False) and isinstance(rm.get("layout"), Mapping):
                 l_cells = _room_actual_cells(rm, rm["layout"])
                 if l_cells.issubset(valid_set) and not (l_cells & occupied):
                     occupied.update(l_cells)
@@ -1637,19 +1719,40 @@ def craft_carrier_floorplan(
                     continue
             unlocked_rooms.append(rm)
 
-        unlocked_rooms.sort(key=lambda r: (0 if r["noise_level"] == "noisy" else (1 if r["noise_level"] == "normal" else 2)))
+        unlocked_rooms.sort(key=lambda r: -1 if r in entry_rooms else (0 if r["noise_level"] == "noisy" else (1 if r["noise_level"] == "normal" else 2)))
+        original_entrance = fl.get("entrance") or {}
 
         for rm in unlocked_rooms:
             rw = _safe_int(rm.get("w"), 3 if cols >= 14 else 2, 2, min(6, cols - 2))
             rh = _safe_int(rm.get("h"), 2 if rows <= 6 else 3, 2, min(5, max(2, rows // 2)))
             rm_noise = rm["noise_level"]
             best_slot = None
+            entry = rm in entry_rooms
+            entry_score = math.inf
             x_range = range(cols - rw, -1, -1) if (rm_noise == "quiet" and len(floors) == 1) else range(0, cols - rw + 1)
             for y in range(0, rows - rh + 1):
                 for x in x_range:
                     lay = {"x": x, "y": y, "w": rw, "h": rh}
                     cells = _room_actual_cells(rm, lay)
                     if not cells.issubset(valid_set) or (cells & occupied):
+                        continue
+                    if entry:
+                        if cells & stair_cells:
+                            continue
+                        for side, (dx, dy, inner_side) in exterior.items():
+                            for ox, oy in cells:
+                                if any((ox + dx * step, oy + dy * step) in valid_set for step in range(1, max(cols, rows))):
+                                    continue
+                                ix, iy = ox, oy
+                                while (ix - dx, iy - dy) in cells:
+                                    ix, iy = ix - dx, iy - dy
+                                if (ix - dx, iy - dy) not in cor_cells:
+                                    continue
+                                score = abs(ox - original_entrance.get("x", 0)) + abs(oy - original_entrance.get("y", 0))
+                                if score < entry_score:
+                                    entry_score = score
+                                    best_slot = (lay, {"x": ix, "y": iy, "side": inner_side}, cells)
+                                    outer_door = {"x": ox, "y": oy, "side": side, "label": original_entrance.get("label", "主入户门")}
                         continue
                     conflict_noise = False
                     if rm_noise in {"quiet", "noisy"}:
@@ -1665,10 +1768,12 @@ def craft_carrier_floorplan(
                         break
                     if best_slot is None:
                         best_slot = (lay, None, cells)
-                if best_slot and best_slot[1] is not None:
+                if not entry and best_slot and best_slot[1] is not None:
                     break
             if best_slot:
                 lay, door, cells = best_slot
+                if entry and rm is entry_rooms[0]:
+                    fl["entrance"] = outer_door
                 rm["w"], rm["h"], rm["layout"] = lay["w"], lay["h"], lay
                 if door:
                     rm["door"] = door

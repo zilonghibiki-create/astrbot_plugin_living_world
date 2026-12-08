@@ -36,6 +36,9 @@ def world_weather(state: dict[str, Any]) -> dict[str, Any]:
     return weather
 
 
+NAMED_COMPANION_GUIDANCE = "撰写日常行程提及同处一地偶遇或工作交接的同伴时，优先直接写出上述在场名单中的具体姓名，避免笼统写成‘值班同伴/同事/某人’。"
+
+
 def build_world_context_projection(
     *,
     state: dict[str, Any],
@@ -44,6 +47,7 @@ def build_world_context_projection(
     scope: str,
     world_now: datetime,
     sync_today: bool = False,
+    presence_summary=None,
 ) -> dict[str, Any]:
     travel = state.get("travel")
     travel = travel if isinstance(travel, dict) else {}
@@ -61,6 +65,11 @@ def build_world_context_projection(
             break
     roster = state.get("roster")
     names = roster.get("social_safe_pool") if isinstance(roster, dict) else None
+    if presence_summary is not None:
+        names = presence_summary(area, current_msg="", line_limit=56, group_limit=6)
+        if names:
+            # v1 接收端只保留 8 条、每条 60 字；保留最后一条给写作引导。
+            names = [*names[:7], "同地偶遇或工作交接时，优先使用上述具体姓名，避免写‘值班同伴/同事/某人’。"]
     weather = world_weather(state)
     weather["summary"] = _text(state.get("weather"), 120)
     world = {
@@ -103,20 +112,26 @@ def validate_companion_context(
     *,
     expected_scope: str,
     expected_timezone: str,
+    previous_plan_date: str = "",
+    invalid: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Accept only fresh v1 data from the active Companion persona."""
+    def reject(field: str) -> None:
+        if invalid is not None:
+            invalid.append(field)
+
     if (
         not isinstance(value, dict)
         or type(value.get("schema_version")) is not int
         or value["schema_version"] != SCHEMA_VERSION
     ):
-        return None
+        return reject("schema_version")
     if (value.get("api_family"), value.get("api_version"), value.get("owner")) != (
         API_FAMILY,
         API_VERSION,
         "private_companion",
     ):
-        return None
+        return reject("api_family / api_version / owner")
     scope = value.get("persona_scope_hash")
     revision = value.get("revision")
     zone_name = value.get("timezone")
@@ -125,44 +140,50 @@ def validate_companion_context(
         or re.fullmatch(r"[0-9a-f]{64}", scope) is None
         or scope != expected_scope
     ):
-        return None
+        return reject("persona_scope_hash")
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{16}", revision) is None:
-        return None
+        return reject("revision")
     if (
         not isinstance(zone_name, str)
         or not 0 < len(zone_name) <= 64
         or zone_name != expected_timezone
     ):
-        return None
+        return reject("timezone")
     try:
         zone = ZoneInfo(zone_name)
         captured = datetime.fromisoformat(value["captured_at"])
         expires = datetime.fromisoformat(value["stale_after"])
         if captured.utcoffset() is None or expires.utcoffset() is None:
-            return None
+            return reject("captured_at / stale_after 缺少时区")
         captured = captured.astimezone(timezone.utc)
         expires = expires.astimezone(timezone.utc)
         captured_day = captured.astimezone(zone).date()
     except (KeyError, ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):
-        return None
+        return reject("timezone / captured_at / stale_after 格式")
     now = datetime.now(timezone.utc)
     if (
         not timedelta(0) < expires - captured <= timedelta(seconds=90)
         or not now < expires
         or captured > now + timedelta(seconds=5)
     ):
-        return None
+        return reject("captured_at / stale_after 已失效或超出时间窗口")
     effective_day = now.astimezone(zone).date()
+    today = effective_day.isoformat()
+    yesterday = (effective_day - timedelta(days=1)).isoformat()
+    allowed_dates = {today}
+    if previous_plan_date == yesterday:
+        allowed_dates.add(yesterday)
     if (
-        value.get("effective_date") != effective_day.isoformat()
+        not isinstance(value.get("effective_date"), str)
+        or value["effective_date"] not in allowed_dates
         or captured_day != effective_day
     ):
-        return None
+        return reject("effective_date / captured_at 日期")
 
     result = {
         "owner": "private_companion",
         "schema_version": SCHEMA_VERSION,
-        "effective_date": effective_day.isoformat(),
+        "effective_date": today,
         "timezone": zone_name,
         "persona_scope_hash": scope,
         "revision": revision,
@@ -172,10 +193,12 @@ def validate_companion_context(
     result["sync_today"] = value.get("sync_today") is True
     schedule = value.get("schedule")
     if not isinstance(schedule, dict) or schedule.get("owner") != "private_companion":
-        return None
+        return reject("schedule.owner")
     plan_date = schedule.get("plan_date")
-    if plan_date != effective_day.isoformat():
-        return None
+    if not isinstance(plan_date, str) or plan_date not in allowed_dates:
+        return reject("schedule.plan_date")
+    if value["effective_date"] == yesterday and plan_date != yesterday:
+        return reject("effective_date / schedule.plan_date")
     raw_items = schedule.get("items")
     items = []
     if isinstance(raw_items, list):

@@ -41,7 +41,9 @@ _REDOS_SUSPECT_RE = re.compile(
 )
 _REGEX_TIMEOUT_SEC = 0.05
 _SELF_INJECTED_HEADER_RE = re.compile(
-    r"(?:\A|\r?\n{2,})\[动态世界参考(?:（仅作背景辅助[^）\r\n]*）)?\][ \t]*\r?\n(?=(?:-\s|\[))"
+    r"(?:\A|(?:\r?\n[ \t]*){2,})[ \t]*"
+    r"(?:\[动态世界参考(?:[（(][^\r\n\]]*[）)])?\][ \t]*\r?\n(?=[ \t]*(?:-[ \t]|\[))"
+    r"|【当前发言人身份锁定】[ \t]*\r?\n(?=[ \t]*(?:-[ \t]|当前发言人)))"
 )
 
 _YAML_EXT_STRONG_KEYS = frozenset({
@@ -279,16 +281,10 @@ def _safe_pattern_search(pat: Any, text: str, *, is_regex: bool = False) -> tupl
 
 
 def strip_injected_world_blocks(text: str) -> str:
-    """仅剥离文本末尾由本插件自行注入的 [动态世界参考...] 区块，防止误删用户聊天中字面提及该标签后的正文。"""
+    """仅剥离文本末尾由本插件自行注入的 [动态世界参考...] / 【当前发言人身份锁定】区块，防止误删用户聊天中字面提及该标签后的正文。"""
     s = str(text or "")
-    if not s:
-        return ""
-    if "[动态世界参考" not in s:
-        return s.strip()
-    matches = list(_SELF_INJECTED_HEADER_RE.finditer(s))
-    if matches:
-        last_m = matches[-1]
-        s = s[: last_m.start()]
+    if match := _SELF_INJECTED_HEADER_RE.search(s):
+        s = s[:match.start()]
     return s.strip()
 
 

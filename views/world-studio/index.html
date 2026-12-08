@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>给TA的世界 · 动态世界工坊</title>
-<link rel="stylesheet" href="./style.css" />
+<link rel="stylesheet" href="style.css" />
 </head>
 <body>
 <!-- 260×260px 舞台级开屏接管遮罩（第 1 毫秒读取缓存世界风格接管加载态） -->
@@ -174,7 +174,7 @@
       </aside>
 
       <!-- 中栏：世界历法时钟与滑动拨片 + 三日行程简介一排 + 下方详细分时段日程 -->
-      <section class="card" style="margin-bottom:0;">
+      <section class="card t0-schedule-panel" style="margin-bottom:0;">
         <div class="era-clock-bar">
           <div class="clock-group">
             <span class="era-date-main" id="t0EraDate">-</span>
@@ -187,7 +187,7 @@
           </div>
           <div class="toolbar">
             <button type="button" class="primary" onclick="rerollRosterOnly()">重置人物</button>
-            <button type="button" onclick="rerollWorld(false)">重抽今日</button>
+            <button type="button" id="btnRerollToday" onclick="rerollWorld(false)">重抽今日</button>
             <button type="button" class="warn-btn" onclick="rerollWorld(true)">推进路线</button>
           </div>
         </div>
@@ -298,7 +298,7 @@
         </div>
 
         <div class="card" style="margin-bottom:0;">
-          <h3><span>今日出场人物</span><span class="toolbar"><span class="hint" id="ovCharCount"></span><select id="overviewCastSize" aria-label="出场人数显示上限" title="出场人数显示上限" onchange="changeOverviewCast(this.value)"><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option selected>8</option><option>9</option><option>10</option><option>11</option><option>12</option></select></span></h3>
+                    <h3><span>今日出场人物</span><span class="toolbar"><span class="hint" id="ovCharCount"></span><select id="overviewCastSize" aria-label="出场人数显示上限" title="仅调整显示人数，不改变出场池" onchange="changeOverviewCast(this.value)"><option>10</option><option>20</option><option>50</option><option>100</option><option value="all">全部</option></select></span></h3>
           <div id="charLocList" class="resizable-list" data-pref-key="charLocList" data-default-h="260"></div>
         </div>
       </aside>
@@ -308,17 +308,18 @@
       <article class="card overview-paper" id="overviewMemberDesk">
         <h3>群友印象与称呼 <span id="overviewMemberCount" class="hint" aria-live="polite"></span></h3>
         <div class="toolbar overview-tools">
-          <select id="overviewGroup" aria-label="按所属群聊筛选" onchange="renderOverviewMembers()"><option value="">全部群聊</option></select>
-          <input id="overviewMemberSearch" type="search" aria-label="搜索群友" placeholder="昵称 / 账号 / 称呼 / 备注" oninput="renderOverviewMembers()" />
-          <select id="overviewMemberSort" aria-label="群友排序" onchange="renderOverviewMembers()">
+          <select id="overviewGroup" aria-label="按所属群聊筛选" onchange="renderOverviewMembers(true)"><option value="">全部群聊</option></select>
+          <input id="overviewMemberSearch" type="search" aria-label="搜索群友" placeholder="昵称 / 账号 / 称呼 / 备注" oninput="renderOverviewMembers(true)" />
+          <select id="overviewMemberSort" aria-label="群友排序" onchange="renderOverviewMembers(true)">
             <option value="last_seen_at">最近互动</option><option value="familiarity">熟稔</option>
             <option value="warmth">善意</option><option value="tease_guard">警报</option>
           </select>
-          <button type="button" onclick="openOverviewMember()">新增群友</button>
+          <button type="button" id="overviewMemberAdd" onclick="openOverviewMember()">新增群友</button>
           <button type="button" onclick="loadOverviewDesk('members')">刷新</button>
         </div>
         <div id="overviewMemberGrid" class="overview-member-grid"></div>
-        <button type="button" id="overviewMemberMore" hidden onclick="toggleOverviewMembers()">展开全部</button>
+        <button type="button" id="overviewMemberMore" aria-controls="overviewMemberGrid" hidden onclick="showMoreOverviewMembers()">展开更多</button>
+        <button type="button" id="overviewMemberCollapse" aria-controls="overviewMemberGrid" hidden onclick="renderOverviewMembers(true)">收起</button>
       </article>
       <article class="card overview-paper">
         <h3>核心关系与分场景语气</h3>
@@ -341,7 +342,7 @@
     </section>
     <section class="card overview-paper" aria-label="活世界联动生态矩阵">
       <h3>生态与联动检查 <span id="overviewEcoCount" class="hint" aria-live="polite"></span>
-        <button type="button" onclick="loadOverviewDesk('ecosystem')">重新检测</button>
+        <button type="button" aria-controls="overviewEcoGrid" onclick="loadOverviewDesk('ecosystem')">重新检测</button>
       </h3>
       <div id="overviewEcoGrid" class="overview-eco-grid"></div>
     </section>
@@ -349,20 +350,48 @@
     <dialog id="overviewMemberDialog" class="overview-dialog" aria-labelledby="overviewMemberTitle">
       <form id="overviewMemberForm" onsubmit="saveOverviewMember(event)">
         <h3 id="overviewMemberTitle">群友资料</h3>
-        <div class="overview-fields">
-          <label>账号<input name="user_id" required maxlength="160" /></label>
-          <label>昵称<input name="nickname" maxlength="100" /></label>
-          <label>BOT 称呼对方（选填）<input name="bot_address_as" maxlength="80" /></label>
+        <p id="overviewMemberLegacyTip" class="lw-inline-warn" hidden></p>
+        <div id="overviewMemberCompanion" class="overview-companion-card" hidden>
+          <span class="tag">已从陪伴插件只读同步</span>
+          <dl id="overviewMemberCompanionFacts"></dl>
+        </div>
+        <div id="overviewMemberLocalBasics" class="overview-fields">
+          <label>用户 ID（QQ 号）<input name="user_id" required maxlength="160" placeholder="请输入平台唯一 ID / QQ 号" /></label>
+          <label>最近群名片 / 昵称对照<input name="last_nickname" readonly placeholder="发言后自动捕获" /></label>
           <label>熟稔<input name="familiarity" type="number" min="0" max="100" required /></label>
           <label>善意<input name="warmth" type="number" min="0" max="100" required /></label>
           <label>捉弄警报<input name="tease_guard" type="number" min="0" max="100" required /></label>
         </div>
-        <button type="button" onclick="this.form.elements.tease_guard.value = 0">清零警报</button>
-        <label>所属群聊（每行一个：群号 | 群名或备注）<textarea name="groups"></textarea></label>
-        <label>人物备注<textarea name="remark" maxlength="400"></textarea></label>
+        <label>BOT 称呼备注<input name="bot_address_as" maxlength="80" placeholder="例如：阿明、班长" /></label>
+        <div class="overview-fields overview-fields-2">
+          <label>身份定位
+            <select name="identity_mode" id="overviewMemberIdentityMode" onchange="onOverviewIdentityModeChange(this.value)">
+              <option value="friend">普通群友（防撞名，不认作世界人物）</option>
+              <option value="role_bound">手动绑定为世界人物</option>
+            </select>
+          </label>
+          <label id="overviewMemberBoundRoleWrap" hidden>绑定世界人物（来自人物池）
+            <select name="bound_role_name" id="overviewMemberBoundRoleSelect">
+              <option value="">请选择人物池角色…</option>
+            </select>
+          </label>
+          <label id="overviewMemberLocalNickname">自定义展示备注名（选填）<input name="nickname" maxlength="100" placeholder="留空则跟随最近群名片" /></label>
+        </div>
+        <div id="overviewMemberLocalGroups">
+          <button type="button" onclick="this.form.elements.tease_guard.value = 0">清零警报</button>
+          <label>所属群聊（每行一个：群号 | 群名或备注）<textarea name="groups"></textarea></label>
+        </div>
+        <label>世界侧补充备注<textarea name="world_note" maxlength="400" placeholder="记录世界侧的背景或对话注意事项"></textarea></label>
         <p id="overviewMemberError" class="hint" role="status"></p>
+        <div id="overviewMemberDeleteConfirm" class="lw-inline-confirm" hidden>
+          <span id="overviewMemberDeleteText">确认删除该群友档案？删除后将无法恢复。</span>
+          <div class="toolbar">
+            <button type="button" class="danger" onclick="confirmDeleteOverviewMember()">确认删除</button>
+            <button type="button" onclick="toggleOverviewDeleteConfirm(false)">取消</button>
+          </div>
+        </div>
         <div class="toolbar">
-          <button type="button" id="overviewMemberDelete" onclick="saveOverviewMember(event, true)">删除记录</button>
+          <button type="button" id="overviewMemberDelete" onclick="toggleOverviewDeleteConfirm(true)">删除记录</button>
           <button type="button" onclick="this.closest('dialog').close()">取消</button>
           <button type="submit" class="primary">保存群友资料</button>
         </div>
@@ -451,6 +480,7 @@
               <span class="hint">×</span>
               <input id="packMapHeight" type="number" min="1000" max="4200" step="100" placeholder="1500" onchange="syncMeta()" />
             </div>
+            <button type="button" onclick="setWideWorldMapSize()">宽幅 3200×2000</button>
           </div>
           <div><label>世界底图引用</label><input id="packWorldMapImageRef" placeholder="可选相对文件名" oninput="syncMeta()" /></div>
         </div>
@@ -477,6 +507,7 @@
               <button type="button" id="btnToggleAllRoutes" onclick="toggleShowAllRoutes()">显示全部航线</button>
               <button type="button" id="btnToggleFogView" class="primary" onclick="toggleMapPerspective()">👁️ 角色感知视角</button>
               <button type="button" id="btnBorderMode" onclick="cycleWorldBorderMode()" title="切换国家疆域显示模式">🗺️ 国界：虚线</button>
+              <button type="button" id="btnNationManager" onclick="openNationManager()" title="打开国家 / 势力管理抽屉">🏛️ 国家/势力</button>
               <button type="button" id="btnMapEditLock" class="warn-btn" onclick="toggleMapEditLock()">城市位置已锁定</button>
               <button type="button" id="btnExpandWorldMap" onclick="toggleWorldMapExpanded()">放大编辑</button>
               <button type="button" id="btnToggleWorldSidebar" aria-controls="worldMapSidebar" aria-expanded="false" onclick="toggleWorldSidebarCollapsed()">展开下方属性</button>
@@ -510,9 +541,14 @@
                 <div id="worldMapFileControls"></div>
                 <div id="worldProceduralTerrainControls"></div>
                 <div class="toolbar" aria-label="二维地图底图">
-                  <button type="button" onclick="document.getElementById('worldBackdropFile').click()">上传自定义底图</button>
-                  <button type="button" onclick="changeWorldBackdrop()">恢复随机生成底图</button>
-                  <input id="worldBackdropFile" type="file" hidden accept=".png,.jpg,.jpeg,.webp" onchange="changeWorldBackdrop(this)" />
+                  <button type="button" id="btnUploadWorldBackdrop" onclick="document.getElementById('worldBackdropFile').click()">上传自定义底图</button>
+                  <button type="button" id="btnResetWorldBackdrop" onclick="changeWorldBackdrop()">恢复随机生成底图</button>
+                  <input id="worldBackdropFile" type="file" hidden accept=".png,.jpg,.jpeg,.webp,.gif" onchange="changeWorldBackdrop(this)" aria-describedby="worldBackdropHint" />
+                </div>
+                <div id="worldBackdropHint" class="hint">提示：高分辨率大图在低带宽环境下加载较慢，3D 解析也需要更多时间。建议优先使用 2K～3K 以内的 WebP 或 JPG。</div>
+                <div id="worldBackdropStatus" hidden style="margin-top:6px;display:grid;gap:4px;">
+                  <progress id="worldBackdropProgress" max="100" value="0" style="width:100%;height:8px;"></progress>
+                  <div id="worldBackdropStatusText" class="hint" style="margin:0;"></div>
                 </div>
                 <div class="page-io-mount" data-page-scope="world_map" data-page-title="世界地图、地形与城市节点"></div>
               </div>
@@ -600,9 +636,9 @@
             </div>
 
             <div class="card" id="sbNationsCard">
-              <h3><span>国家与有机疆域</span><button type="button" onclick="createNewNationFromSidebar()">+ 新建国家</button></h3>
+              <h3><span>国家与有机疆域</span><button type="button" onclick="openNationManager(true)">+ 新建国家</button></h3>
               <div id="sbNationsList" class="detail-chip-list"></div>
-              <div class="hint" style="margin-top:6px;">点击地图国家水印或上方国名徽章，即可改名、改国色与分配城市归属。</div>
+              <div class="hint" style="margin-top:6px;">点击地图国家水印、国名徽章或「🏛️ 国家/势力」，即可增删改国家、改国色与分配城市归属。</div>
             </div>
 
             <div class="card" id="nextDestCard">
@@ -633,7 +669,7 @@
               </h3>
               <div class="row">
                 <div><label>城市名称</label><input id="cityName" placeholder="例如：海港镇" /></div>
-                <div><label>所属大区/国家</label><input id="cityRegion" placeholder="例如：南区" /></div>
+                <div><label>所属大区/国家</label><input id="cityRegion" list="nationNamesDatalist" placeholder="例如：南区" /><datalist id="nationNamesDatalist"></datalist></div>
                 <div><label>气候类型</label>
                   <select id="cityClimate">
                     <option value="temperate">温带 (temperate)</option>
@@ -779,7 +815,7 @@
           <!-- 状态 5：国家疆域管理面板 -->
           <div id="sidebarStateNation" class="sidebar-state-panel" style="display:none;">
             <div class="card">
-              <h3><span>国家疆域管理</span><button type="button" onclick="switchSidebarState('world')">返回总览</button></h3>
+              <h3><span>国家 / 势力管理</span><button type="button" onclick="switchSidebarState('world')">关闭</button></h3>
               <div id="sidebarNationCardBody"></div>
             </div>
           </div>
@@ -958,6 +994,7 @@
             <option value="bricks">乐高立体积木屋</option>
           </select></label>
           <label>户外背景 <select id="residenceOutdoor" style="width:auto;">
+            <option value="map_live">🗺️ 跟随当前地图实景</option>
             <option value="auto">跟随载体默认</option>
             <option value="plains">荒原移动陆行</option>
             <option value="sky">晴空云海</option>
@@ -1006,6 +1043,7 @@
           <div><label>权重</label><input id="zoneWeight" type="number" value="2" min="0.1" step="0.5" /></div>
         </div>
         <label>功能属性</label><input id="zoneAttr" placeholder="例如：大沙发喝茶、看书听雨放空" />
+        <div id="zoneRoomSemantics"></div>
         <label>性格倾向标签（逗号分隔：quiet / caring / social / scholarly / outdoor / work）</label>
         <input id="zoneTags" placeholder="quiet,caring" />
         <div class="row">
@@ -1042,7 +1080,7 @@
       <span class="tag">节日纪念日 <strong>0</strong></span>
     </div>
     <div class="page-io-mount" data-page-scope="ecology_roster" data-page-title="生态与人物名单配置"></div>
-    <div class="grid-2-eq">
+    <div class="grid-2-eq diet-climate-grid">
       <div class="card">
         <h3>日常饮食、气候与随身配置</h3>
         <div class="row">
@@ -1078,7 +1116,7 @@
                 <button type="button" class="primary" onclick="addTab3WeatherItem()">添加</button>
               </div>
             </div>
-            <div id="t3WeatherList" class="resizable-list" data-pref-key="t3WeatherList" data-default-h="130"></div>
+            <div id="t3WeatherList" class="resizable-list" data-pref-key="t3WeatherList" data-default-h="210"></div>
             <textarea id="weathersArea" style="display:none;" oninput="syncLineList('weathers', this.value); renderEcologyCounts()"></textarea>
           </div>
         </div>
@@ -1135,6 +1173,7 @@
           <span id="rosterTitle">日程轮换人物池</span>
           <div class="toolbar">
             <input id="rosterSearchInput" style="width:140px;" placeholder="🔍 搜索人物…" oninput="filterRosterList(this.value)" />
+            <button type="button" id="rosterBatchToggle" aria-pressed="false" aria-controls="rosterBatchBar" onclick="toggleRosterBatchMode()">☑️ 批量选择追踪</button>
             <button type="button" onclick="clearRosterSelection()">切回新建</button>
           </div>
         </h3>
@@ -1152,6 +1191,12 @@
           <label class="lw-switch"><input type="checkbox" id="rTrackAway" /><span>模拟并追踪该人物外出行程</span></label>
         </div>
         <button type="button" class="primary" style="margin-top:8px;" onclick="addOrUpdateRoster()">保存/更新人物</button>
+        <div id="rosterBatchBar" class="toolbar" hidden>
+          <span id="rosterBatchCount" class="hint" aria-live="polite"></span>
+          <button type="button" onclick="setFilteredRosterTracking(true)">全选当前筛选</button>
+          <button type="button" onclick="setFilteredRosterTracking(false)">取消当前筛选</button>
+          <button type="button" onclick="toggleRosterBatchMode()">完成批量选择</button>
+        </div>
         <div id="rosterList" class="resizable-list" data-pref-key="rosterList" data-default-h="220" style="margin-top:10px;"></div>
 
         <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;">
@@ -1160,7 +1205,11 @@
           <div><label>硬互斥对象 (mutex_with，逗号分隔)</label><input id="mMutexWith" placeholder="例如：人物B,人物C" /></div>
         </div>
         <label>行为隔离补充说明 (note)</label><input id="mNote" placeholder="例如：不一起聚餐，仅独处时提及" />
-        <button type="button" class="primary" style="margin-top:8px;" onclick="addMutex()">添加互斥规则</button>
+        <div class="toolbar" style="margin-top:8px;">
+          <button type="button" id="mutexSaveButton" class="primary" onclick="addMutex()">添加互斥规则</button>
+          <button type="button" id="mutexCancelButton" hidden onclick="clearMutexForm()">取消编辑 / 切回新建</button>
+        </div>
+        <div id="mutexFormError" class="hint" role="status"></div>
         <div id="mutexList" class="resizable-list" data-pref-key="mutexList" data-default-h="170" style="margin-top:8px;"></div>
         <label>永不出场名单（逗号分隔）</label>
         <input id="forbiddenInput" oninput="syncForbidden(this.value)" placeholder="禁止入场角色" />
@@ -1343,28 +1392,46 @@
 
 <div id="toast" class="toast"></div>
 
+<dialog id="landmarkNameDialog" class="studio-asset-dialog" aria-labelledby="landmarkNameTitle">
+  <h2 id="landmarkNameTitle">升级为命名地标</h2>
+  <label>地标名称 <input id="landmarkNameInput" autofocus></label>
+  <p class="hint" role="status"></p>
+  <div class="toolbar">
+    <button type="button" data-save>确认保存</button>
+    <button type="button" data-cancel>取消</button>
+  </div>
+</dialog>
+
 <dialog id="studioAssetDialog" class="studio-asset-dialog" aria-labelledby="studioAssetTitle">
   <form method="dialog">
     <h2 id="studioAssetTitle"></h2>
     <div id="studioAssetRows"></div>
+    <progress id="studioAssetProgress" max="100" value="0" hidden style="width:100%;height:8px;margin:6px 0;"></progress>
     <p id="studioAssetStatus" class="hint" role="status"></p>
     <button type="submit">关闭</button>
   </form>
 </dialog>
 
+<script src="studio_dialogs.js"></script>
 <script src="/api/plugin/page/bridge-sdk.js"></script>
-<script src="./wizard_presets.js"></script>
-<script src="./loading_wizard.js"></script>
-<script src="./indoor_floor_styles.js"></script>
-<script src="./floor_editor.js"></script>
-<script src="./world_map_styles.js"></script>
-<script src="./city_map_styles.js"></script>
-<script src="./studio_map_engine.js"></script>
-<script src="./studio_3d_view.js" data-three="./vendor/three.min.js" data-orbit="./vendor/OrbitControls.js" data-gltf="./vendor/GLTFLoader.js"></script>
-<script src="./map_terrain.js"></script>
-<script src="./world_map_file.js"></script>
-<script src="./transport_ui.js"></script>
-<script src="./page_io.js"></script>
-<script src="./app.js"></script>
+<template id="roomSemanticsFields">
+  <label>房间功能<select></select></label>
+  <label>专属归属<select><option value="public">公共空间</option><option value="protagonist">主角专属</option><option value="roster">指定常驻人物</option></select></label>
+  <label hidden>专属人物<select><option value="">选择常驻人物</option></select></label>
+</template>
+<script src="room_semantics.js"></script>
+<script src="wizard_presets.js"></script>
+<script src="loading_wizard.js"></script>
+<script src="indoor_floor_styles.js"></script>
+<script src="floor_editor.js"></script>
+<script src="world_map_styles.js"></script>
+<script src="city_map_styles.js"></script>
+<script src="studio_map_engine.js"></script>
+<script src="studio_3d_view.js" data-three="vendor/three.min.js" data-orbit="vendor/OrbitControls.js" data-gltf="vendor/GLTFLoader.js"></script>
+<script src="map_terrain.js"></script>
+<script src="world_map_file.js"></script>
+<script src="transport_ui.js"></script>
+<script src="page_io.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

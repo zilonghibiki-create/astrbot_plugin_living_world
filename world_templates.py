@@ -5,6 +5,16 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+RESIDENCE_LAYOUT_GUIDANCE = (
+    "玄关或门厅（含气闸门厅）必须位于首层外墙边缘，外侧直接连通入户门，内侧设门连接主走廊或客厅。"
+    "保留通行净空，并避免楼梯、家具和房门互相阻挡。"
+)
+
+DEFAULT_ROOM_NAMES = {
+    "entryway": "玄关", "bedroom": "主卧", "living": "起居室", "study": "书房",
+    "dining": "餐厨", "bathroom": "洗漱间", "workshop": "工坊",
+}
+
 # 兼容旧世界包可能保存过的模板 ID
 TEMPLATE_ALIASES: dict[str, str] = {
     "modern_daily": "modern",
@@ -271,6 +281,14 @@ WORLD_TEMPLATES: dict[str, dict[str, Any]] = {
 }
 
 # 6 大多载体内部空间规格
+def normalize_carrier(value: Any) -> str:
+    """将旧版移动基地名称归并到原有载体标识。"""
+    carrier = str(value or "apartment").strip().lower()
+    if carrier in {"四层移动母舰", "4层移动母舰基地", "移动母舰基地", "移动基地", "mobile_base", "mothership"}:
+        return "carrier"
+    return carrier
+
+
 CARRIER_PROFILES: dict[str, dict[str, Any]] = {
     "apartment": {
         "id": "apartment",
@@ -335,8 +353,8 @@ CARRIER_PROFILES: dict[str, dict[str, Any]] = {
     },
     "carrier": {
         "id": "carrier",
-        "name": "移动母舰基地",
-        "desc": "4 层立体移动堡垒：B1 动力与重工隔离层、1层大厅车库食堂、2层静谧卧室医疗、3层顶层露天停机坪与瞭望台。",
+        "name": "移动基地",
+        "desc": "可按需要配置地上与地下楼层的移动住所。",
         "default_subject": "mobile_base",
         "floors": [
             {"id": "f_b1", "name": "B1 · 动力与仓储层", "level": -1, "grid_cols": 26, "grid_rows": 12, "shape": "carrier"},
@@ -462,7 +480,7 @@ WIZARD_CATALOG: dict[str, Any] = {
         {"id": "rv", "label": "旅行房车 14×5（移动住所）", "subject": "mobile_base"},
         {"id": "train", "label": "长途列车 32×5（移动住所）", "subject": "mobile_base"},
         {"id": "airship", "label": "梭形飞空艇 / 海船（移动住所）", "subject": "mobile_base"},
-        {"id": "carrier", "label": "4层移动母舰基地（移动住所）", "subject": "mobile_base"},
+        {"id": "carrier", "label": "移动基地", "subject": "mobile_base"},
     ],
     "q7_scope": [
         {"id": "local_daily", "label": "同城与近郊日常（当日往返，悠闲生活）", "city_count": 3},

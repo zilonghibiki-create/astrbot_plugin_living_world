@@ -540,9 +540,9 @@
     }
 
     if (window.packDirty || (typeof window.hasUnsavedFormInput === "function" && window.hasUnsavedFormInput()) || Boolean(window.layoutPreviewPos) || Boolean(window.cityLayoutPreviewMap)) {
-      const dirtyForms = (typeof window.getDirtyFormNames === "function") ? window.getDirtyFormNames() : [];
+      const dirtyForms = async (typeof window.getDirtyFormNames === "function") ? window.getDirtyFormNames() : [];
       const extra = dirtyForms.length ? `（未提交表单：${dirtyForms.join("、")}）` : "";
-      alert(
+      await window.studioAlert(
         `检测到当前画布或表单有尚未保存的本地修改${extra}。\n\n` +
         `请先点击顶部「保存并应用完整世界包」保存当前修改（或点「刷新状态」放弃草稿），然后再执行导入。`
       );
@@ -551,16 +551,16 @@
 
     let resetTravel = false;
     if (scope === "full_pack") {
-      const okFull = confirm(
+      const okFull = await window.studioConfirm(
         `高危操作二次确认：即将导入完整世界包\n\n` +
         `文件：${snap.filename}\n` +
         `将会完整替换当前的全部世界地图、航线、房间、人物与世界书！\n\n` +
         `是否继续替换整套世界包？`
       );
       if (!okFull) return;
-      resetTravel = confirm("完整世界包已确认替换。是否同时重置当前行程进度？\n（确定 = 重置行程；取消 = 尽量保留当前行程）");
+      resetTravel = await window.studioConfirm("完整世界包已确认替换。是否同时重置当前行程进度？\n（确定 = 重置行程；取消 = 尽量保留当前行程）");
     } else {
-      const okSlice = confirm(
+      const okSlice = await window.studioConfirm(
         `确认将文件【${snap.filename}】直接合并并保存到服务器吗？\n` +
         `（只合并本页对应数据，绝不删除未列出项目，不改动其他页面与当天日程。）`
       );
@@ -632,7 +632,7 @@
     const def = SCOPE_DEFS[scope];
     if (!def) return;
     if (window.packDirty) {
-      if (!confirm("当前画布有尚未保存到服务器的本地草稿；导出将读取服务器上已保存的数据（若需导出本地草稿请先点顶部保存）。是否继续导出？")) {
+      if (!await await window.studioConfirm("当前画布有尚未保存到服务器的本地草稿；导出将读取服务器上已保存的数据（若需导出本地草稿请先点顶部保存）。是否继续导出？")) {
         return;
       }
     }

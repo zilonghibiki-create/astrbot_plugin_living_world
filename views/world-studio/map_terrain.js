@@ -611,15 +611,17 @@
       for (let y = 220; y < dims.h; y += 300) {
         bgLayer.appendChild(createSvgEl("line", { x1: 24, y1: y, x2: dims.w - 24, y2: y, stroke: latCol, "stroke-width": 0.9, "stroke-dasharray": "6 8" }));
       }
-      // 柔和自然草甸起伏色块
-      for (let i = 0; i < 8; i += 1) {
-        const rx = dims.w * (0.12 + ((i * 0.23) % 0.78));
-        const ry = dims.h * (0.16 + ((i * 0.31) % 0.70));
-        bgLayer.appendChild(createSvgEl("ellipse", {
-          cx: rx, cy: ry, rx: 220 + (i % 3) * 70, ry: 130 + (i % 2) * 55,
-          fill: i % 2 === 0 ? pal.meadow : pal.hillFill,
-          "fill-opacity": isDark ? 0.18 : 0.34
-        }));
+      // 柔和自然草甸起伏色块（若已挂载自定义底图则跳过，保持高清底图干净完整）
+    if (!window.LivingWorldStudioMapEngine?.activeBackdropRef()) {
+        for (let i = 0; i < 8; i += 1) {
+          const rx = dims.w * (0.12 + ((i * 0.23) % 0.78));
+          const ry = dims.h * (0.16 + ((i * 0.31) % 0.70));
+          bgLayer.appendChild(createSvgEl("ellipse", {
+            cx: rx, cy: ry, rx: 220 + (i % 3) * 70, ry: 130 + (i % 2) * 55,
+            fill: i % 2 === 0 ? pal.meadow : pal.hillFill,
+            "fill-opacity": isDark ? 0.18 : 0.34
+          }));
+        }
       }
     }
     // 复古海图双线边框与罗盘玫瑰
@@ -1200,7 +1202,7 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     return null;
   }
 
-  function renderWorldFeature(layer, t, { selected, interactive, visualsOnly, hasProceduralBase, paintedBrush }) {
+  function renderWorldFeature(layer, t, { selected, interactive, editMode, visualsOnly, hasProceduralBase, paintedBrush }) {
     const points = t.points;
     const def = WORLD_TERRAIN_DEFS[t.kind];
     const area = (t.shape || def?.shape) === "polygon" && points.length >= 3;
@@ -1231,13 +1233,20 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
           fill: star ? "url(#lwStarHalo)" : "url(#lwNebulaCyan)", "pointer-events": "none"
         }));
         layer.appendChild(createSvgEl("circle", { cx, cy, r: radius, fill: `url(#${surface})`, "pointer-events": "none" }));
-      } else {
+      } else if (editMode) {
         layer.appendChild(createSvgEl("path", {
           d: path, fill: area ? tint : "none", stroke: area ? "none" : tint, "stroke-width": width, class: "world-terrain-wash",
           "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#lwWorldTerrainFeather)",
-          opacity: visualsOnly ? 0.62 : area ? 0.82 : 0.93, "pointer-events": "none"
+          opacity: visualsOnly ? 0.35 : area ? 0.45 : 0.72, "pointer-events": "none"
         }));
       }
+    }
+    if (!editMode && !visualsOnly) {
+      layer.appendChild(createSvgEl("path", {
+        d: path, fill: area ? "transparent" : "none", stroke: "transparent",
+        "stroke-width": area ? 2 : Math.max(width, 12), "stroke-linecap": "round", "stroke-linejoin": "round",
+        opacity: 0, "pointer-events": area ? "fill" : "stroke"
+      }));
     }
     if (interactive && !visualsOnly) {
       const hit = createSvgEl("path", {
@@ -1314,11 +1323,12 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     const pal = getPalette();
     const engine = scope === "world" ? window.LivingWorldStudioMapEngine : null;
     const hasProceduralBase = Boolean(engine?.isProceduralBaseActive());
+    const customBackdrop = Boolean(engine?.activeBackdropRef());
     const dims = scope === "world" ? window.getActiveMapWorldSize?.() || { w: 2400, h: 1500 } : null;
     const biome = scope === "world" ? getActiveWorldBiomeStyle() : "normal";
 
     if (scope === "world") {
-      if (!hasProceduralBase) {
+      if (!customBackdrop && !hasProceduralBase) {
         renderWorldBiomeBackdrop(svg, dims);
       }
       const defs = svg.querySelector("defs");
@@ -1347,13 +1357,13 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     const layer = createSvgEl("g", { class: `terrain-layer terrain-layer-${scope}` });
     const interactive = Boolean(st.active);
     const rawList = Array.isArray(terrains) ? terrains.filter(item => scope !== "city" || !st.previewRoads?.length || !st.previewDrop?.includes(item)) : [];
-    const previewExtras = scope === "world"
+    const previewExtras = customBackdrop ? [] : scope === "world"
       ? (Array.isArray(st.previewTerrains) ? st.previewTerrains : [])
       : (Array.isArray(st.previewRoads) ? st.previewRoads : []);
-    let autoVisualBackdrop = (scope === "world" && biome === "normal" && !hasProceduralBase && rawList.length < 2 && previewExtras.length === 0)
+    let autoVisualBackdrop = (scope === "world" && !customBackdrop && biome === "normal" && !hasProceduralBase && rawList.length < 2 && previewExtras.length === 0)
       ? buildAutoWorldTerrainsList(rawList)
       : [];
-    if (dims && biome === "deep_space") {
+    if (dims && !customBackdrop && biome === "deep_space") {
       autoVisualBackdrop = buildSpecialWorldBackdrop(biome, dims, [...rawList, ...previewExtras]);
     }
     const allList = [...autoVisualBackdrop, ...rawList, ...previewExtras];
@@ -1436,6 +1446,7 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
           renderWorldFeature(layer, { ...t, ...info, kind: info.kind || t.kind }, {
             selected: committed && st.selectedId === t.id,
             interactive: committed && interactive && !st.brush,
+            editMode: interactive,
             visualsOnly: autoVisualBackdrop.includes(t),
             hasProceduralBase,
             paintedBrush: Boolean(committed && info.brush && hasProceduralBase && engine?.isBrushRendered?.(t.id))
@@ -1549,6 +1560,8 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     // 上帝视角：彻底退去迷雾方便编辑全图
     if (opts && opts.perspective === "god") return;
 
+    const backdrop = window.LivingWorldStudioMapEngine?.getBackdrop();
+    const hasCustomBackdrop = backdrop?.status === "ready";
     const cities = (window.pack && window.pack.world_config && window.pack.world_config.cities) || [];
     if (!cities.length) return;
     if (!defs) {
@@ -1592,6 +1605,7 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
         fill: "url(#lwVisionGrad)"
       }));
     });
+    if (hasCustomBackdrop && !unknownSpots.length) return;
     defs.appendChild(mask);
     if (unknownSpots.length) {
       const fogSoftEdge = createSvgEl("filter", { id: "lwFogSoftEdge", x: "-35%", y: "-35%", width: "170%", height: "170%" });
@@ -1615,10 +1629,12 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
       fill: fogColor
     }));
 
-    // 边缘柔和云层 + 对未知城市覆盖多层蓬松云雾（严禁写入任何文字）
+    // 边缘柔和云层 + 对未知城市覆盖多层蓬松云雾（有自定义底图时隐藏边缘装饰白云圆斑）
     const cloudCenters = [
-      [140, 120, 1.0], [dims.w - 140, 130, 1.05],
-      [160, dims.h - 110, 1.0], [dims.w - 160, dims.h - 120, 1.08],
+      ...(hasCustomBackdrop ? [] : [
+        [140, 120, 1.0], [dims.w - 140, 130, 1.05],
+        [160, dims.h - 110, 1.0], [dims.w - 160, dims.h - 120, 1.08],
+      ]),
       ...unknownSpots.map(p => [p.x, p.y, 0.92])
     ];
     cloudCenters.forEach(([cx, cy, sc]) => {
@@ -2116,10 +2132,10 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     const toWorld = points => points.map(([x, y]) => [x * dims.w, y * dims.h]);
     (terrain.islandRims || []).forEach((rim, i) => add("sky_island", i, "polygon", rim, 24));
     (terrain.riverLines || []).forEach((river, i) => add("river", i, "polyline", toWorld(river.points), 12));
-    (terrain.lakes || []).forEach((lake, i) => {
-      const pts = Array.isArray(lake) ? lake : lake?.points;
-      if (!Array.isArray(pts) || pts.length < 3) return;
-      const center = !Array.isArray(lake) && Array.isArray(lake?.center)
+    (Array.isArray(terrain.lakes) ? terrain.lakes : []).forEach((lake, i) => {
+      const pts = window.LivingWorldTerrain.lakePolygonPoints(lake);
+      if (!pts.length) return;
+      const center = Array.isArray(lake?.center) && Number.isFinite(lake.center[0]) && Number.isFinite(lake.center[1])
         ? [Math.round(lake.center[0] * dims.w * 10) / 10, Math.round(lake.center[1] * dims.h * 10) / 10]
         : undefined;
       add("lake", i, "polygon", toWorld(pts), 15, true, center ? { lakeCenter: center } : null);
@@ -2256,6 +2272,9 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
   }
 
   function previewAutoWorldTerrains() {
+    if (window.LivingWorldStudioMapEngine?.activeBackdropRef?.()) {
+      return window.showToast("自定义底图不使用随机地貌，可手动绘制真实地形区。", "info");
+    }
     const current = getTerrainsArray("world", false);
     const existing = new Set(current.map(t => t?.id));
     const terrain = window.LivingWorldStudioMapEngine?.getState()?.terrain;
@@ -3038,6 +3057,7 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
   function hideHoverTooltip() {
     const tip = document.getElementById("worldFeatureHoverTip");
     if (tip) tip.style.display = "none";
+    document.getElementById("lwWorldHoverOutline")?.remove();
   }
 
   function inspectWorldPoint(wx, wy) {
@@ -3048,7 +3068,8 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     const savedList = getTerrainsArray("world", false).filter(t => t && Array.isArray(t.points) && t.points.length >= 2);
     const engine = window.LivingWorldStudioMapEngine;
     const biome = getActiveWorldBiomeStyle();
-    const terrainState = engine?.isProceduralBaseActive?.() ? engine.getState()?.terrain : null;
+    const customBackdrop = Boolean(engine?.activeBackdropRef?.());
+    const terrainState = !customBackdrop && engine?.isProceduralBaseActive?.() ? engine.getState()?.terrain : null;
     const sampled = terrainState ? sampleWorldLandmarks(terrainState, biome) : [];
     const savedIds = new Set(savedList.map(t => t.id));
     const candidates = [
@@ -3071,13 +3092,14 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
       const feat = entry.feature;
       const info = readFeatureNote(feat);
       const effKind = info.kind || feat.kind;
-      if (biome === "cloud_sea" && baseHit && (baseHit.isWater
+      if (!customBackdrop && biome === "cloud_sea" && baseHit && (baseHit.isWater
         ? effKind !== "cloud_sea" : effKind === "cloud_sea" || effKind === "ocean" || effKind === "sky_island")) continue;
       if (isPointInTerrain(wx, wy, { ...feat, kind: effKind })) {
         return { fogStatus, saved: entry.saved, feature: feat, info, kind: effKind, ownerNation, wx, wy };
       }
     }
 
+    if (customBackdrop && !baseHit) return null;
     const baseKind = baseHit?.kind || "grassland";
     return { fogStatus, unregistered: true, kind: baseKind, ownerNation, wx, wy };
   }
@@ -3090,11 +3112,13 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
       if (!tip) return;
       if (editState.world.active || (typeof window.isMapBusyInteracting === "function" && window.isMapBusyInteracting())) {
         tip.style.display = "none";
+        document.getElementById("lwWorldHoverOutline")?.remove();
         return;
       }
       const target = ev.target;
       if (target && target.closest && (target.closest(".city-node-group") || target.closest(".route-hit-area") || target.closest(".nation-watermark-hit") || target.closest(".mobile-waypoint-hit"))) {
         tip.style.display = "none";
+        document.getElementById("lwWorldHoverOutline")?.remove();
         return;
       }
       const now = performance.now();
@@ -3109,12 +3133,38 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
       const dims = typeof window.getActiveMapWorldSize === "function" ? window.getActiveMapWorldSize() : { w: 2400, h: 1500 };
       if (worldPt.x < 0 || worldPt.y < 0 || worldPt.x > dims.w || worldPt.y > dims.h) {
         tip.style.display = "none";
+        document.getElementById("lwWorldHoverOutline")?.remove();
         return;
       }
       const hit = inspectWorldPoint(worldPt.x, worldPt.y);
       if (!hit) {
         tip.style.display = "none";
+        document.getElementById("lwWorldHoverOutline")?.remove();
         return;
+      }
+      const prevOutline = document.getElementById("lwWorldHoverOutline");
+      if (hit.fogStatus !== "unknown" && !hit.unregistered && hit.feature && Array.isArray(hit.feature.points) && hit.feature.points.length >= 2) {
+        const feat = hit.feature;
+        const def = WORLD_TERRAIN_DEFS[hit.kind];
+        const isArea = (feat.shape || def?.shape) === "polygon" && feat.points.length >= 3;
+        const outlineD = isArea ? smoothClosedPath(feat.points) : (hit.kind === "river" ? straightPath(feat.points) : smoothOpenPath(feat.points));
+        const outlineNode = prevOutline || createSvgEl("path", { id: "lwWorldHoverOutline", "pointer-events": "none" });
+        outlineNode.setAttribute("d", outlineD);
+        outlineNode.setAttribute("fill", isArea ? "rgba(255, 242, 189, 0.08)" : "none");
+        outlineNode.setAttribute("stroke", "#fff2bd");
+        outlineNode.setAttribute("stroke-width", isArea ? "2" : String(Math.max(4, Math.min(24, Number(feat.width) || def?.width || 10))));
+        outlineNode.setAttribute("stroke-opacity", isArea ? "0.85" : "0.45");
+        outlineNode.setAttribute("stroke-dasharray", "6 5");
+        outlineNode.setAttribute("stroke-linecap", "round");
+        outlineNode.setAttribute("stroke-linejoin", "round");
+        outlineNode.setAttribute("vector-effect", "non-scaling-stroke");
+        if (!outlineNode.parentNode) {
+          const terrainLayer = svg.querySelector(".terrain-layer-world");
+          if (terrainLayer) terrainLayer.appendChild(outlineNode);
+          else svg.appendChild(outlineNode);
+        }
+      } else if (prevOutline) {
+        prevOutline.remove();
       }
       if (hit.fogStatus === "unknown") {
         tip.textContent = "🌫️ 迷雾笼罩的未知领域（探索后可见风物）";
@@ -3396,6 +3446,12 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
   }
 
   window.LivingWorldTerrain = {
+    customBackdropLabel(geography, theme) {
+      const form = geography || theme;
+      if (["sky_islands", "cloud_sea", "cloud_sky_islands"].includes(form)) return "自定义（空岛）";
+      if (["deep_space", "stellaris_stars", "galaxy", "galactic"].includes(form)) return "自定义（星系）";
+      return "自定义（地图）";
+    },
     init,
     cityFeatureAt(city, x, y) {
       return (city?.city_terrains || []).findLast(feature => {
@@ -3436,6 +3492,19 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     getRouteTerrainHints,
     getRoutePreviewTerrainHints,
     sampleWorldLandmarks,
+    lakePolygonPoints(lake) {
+      const rings = Array.isArray(lake) ? [lake] : [lake?.points, lake?.polygon, lake?.ring];
+      for (const points of rings) {
+        if (Array.isArray(points) && points.length >= 3 && points.findIndex(point =>
+          !Array.isArray(point) || !Number.isFinite(point[0]) || !Number.isFinite(point[1])) === -1) return points;
+      }
+      const { cx, cy, r } = lake || {};
+      if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(r) || r <= 0) return [];
+      return Array.from({ length: 24 }, (_, index) => {
+        const angle = index * Math.PI * 2 / 24;
+        return [cx + r * Math.cos(angle), cy + r * Math.sin(angle)];
+      });
+    },
     shapeSkyLand,
     riverSpacing,
     getSeason: getEffectiveSeason,

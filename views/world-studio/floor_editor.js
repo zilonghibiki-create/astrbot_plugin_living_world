@@ -1,9 +1,12 @@
-// ---------- views/world-studio/floor_editor.js ----------
+﻿// ---------- views/world-studio/floor_editor.js ----------
 (function () {
   "use strict";
 
   const CELL = 34;
-  const DEF_COLS = 16, DEF_ROWS = 12, MIN_COLS = 6, MAX_COLS = 40, MIN_ROWS = 4, MAX_ROWS = 28;
+  const DEF_COLS = 16, DEF_ROWS = 12, MIN_COLS = 6, MAX_COLS = 64, MIN_ROWS = 4, MAX_ROWS = 48;
+  let layoutLocked = true;
+  let lastEditableRoomClick = null;
+  let floorInteractionBinding;
   const ROOM_DEF_COLS = 12, ROOM_DEF_ROWS = 10;
 
   const TILE_PATTERNS = {
@@ -673,7 +676,7 @@
   function roomDoorCells(door) {
     if (!door) return [];
     const horizontal = door.side === "top" || door.side === "bottom";
-    const span = clampInt(horizontal ? door.w : door.h, 1, 1, 4);
+    const span = clampInt(door.span ?? (horizontal ? door.w : door.h), 1, 1, 8);
     return Array.from({ length: span }, (_, i) => [Number(door.x) + (horizontal ? i : 0), Number(door.y) + (horizontal ? 0 : i)]);
   }
 
@@ -922,6 +925,10 @@
   }
 
   function inferRoomFunctionProfile(room) {
+    const functionId = window.LivingWorldRooms.roomFunction(room);
+    if (functionId === "entryway") {
+      return { role: "entry", targetW: 2, targetH: 2, levelHint: 1, floorKey: "ground" };
+    }
     const txt = `${room?.name || ""} ${room?.attr || ""}`.toLowerCase();
     if (/舰桥|指挥|驾驶|停机坪|甲板|露天|观景|泳池/.test(txt)) {
       return { role: "deck", targetW: 4, targetH: 3, levelHint: 99, floorKey: "top" };
@@ -937,9 +944,6 @@
     }
     if (/大厅|客厅|起居|会客|正房|沙龙|议事/.test(txt)) {
       return { role: "living", targetW: 4, targetH: 3, levelHint: 1, floorKey: "ground" };
-    }
-    if (/玄关|门厅|过道|入户/.test(txt)) {
-      return { role: "entry", targetW: 2, targetH: 2, levelHint: 1, floorKey: "ground" };
     }
     if (/食堂|餐厅|餐厨|厨房|餐车|料理/.test(txt)) {
       return { role: "dining", targetW: 3, targetH: 2, levelHint: 1, floorKey: "ground" };
@@ -960,13 +964,18 @@
   }
 
   function inferExplicitRoomFloorLevel(room) {
+    if (window.LivingWorldRooms.roomFunction(room) === "entryway") return 1;
     const txt = `${room?.name || ""} ${room?.attr || ""}`;
-    if (/地下|地窖|底舱|负一|b1|b2/i.test(txt)) return -1;
-    if (/一层|一楼|首层|1f|1层|底层/i.test(txt)) return 1;
-    if (/二层|二楼|2f|2层/i.test(txt)) return 2;
-    if (/三层|三楼|3f|3层/i.test(txt)) return 3;
-    if (/四层|四楼|4f|4层/i.test(txt)) return 4;
-    if (/顶层|屋顶|露天|停机坪|甲板|舰桥|星象台|观景台|树冠露台/.test(txt)) return 99;
+    const underground = txt.match(/(?:\bB\s*|地下\s*|负\s*)(\d+|[一二三四五六七八九])(?!\d)/i);
+    const above = txt.match(/(?:\b(\d+)F\b|(\d+|[一二三四五六七八九])(?:层|楼))/i);
+    const label = underground?.[1] || above?.[1] || above?.[2];
+    if (label) {
+      const level = Number(label) || "一二三四五六七八九".indexOf(label) + 1;
+      if (level > 0) return underground ? -Math.min(level, 10) : Math.min(level, 99);
+    }
+    if (/地下|地窖|底舱/.test(txt)) return -1;
+    if (/首层|底层/.test(txt)) return 1;
+    if (/顶层|屋顶|露天|停机坪|甲板|舰桥|星象台|观景台|树冠露台/.test(txt)) return Infinity;
     return null;
   }
 
@@ -1054,8 +1063,8 @@
       const exp = inferExplicitRoomFloorLevel(r);
       return (exp !== null && exp < 0) || inferRoomFunctionProfile(r).levelHint < 0;
     }) || floors.some(f => clampInt(f.level, 1, -10, 99) < 0);
-    const maxExplicitLevel = Math.max(1, ...explicitLevels.filter(v => v < 90));
-    const hasTopOutdoor = explicitLevels.includes(99) || allZones.some(r => inferRoomFunctionProfile(r).role === "deck");
+    const maxExplicitLevel = Math.max(1, ...explicitLevels.filter(Number.isFinite));
+    const hasTopOutdoor = explicitLevels.includes(Infinity) || allZones.some(r => inferRoomFunctionProfile(r).role === "deck");
     const avgCap = Math.max(4, Math.floor((cols * rows * 0.52) / 6));
     let desiredAboveCount = Math.max(
       floors.filter(f => clampInt(f.level, 1, -10, 99) >= 1).length,
@@ -1063,7 +1072,7 @@
       Math.ceil(allZones.length / avgCap)
     );
     if (hasTopOutdoor && desiredAboveCount < 2 && allZones.length >= 5) desiredAboveCount = 2;
-    desiredAboveCount = Math.min(5, Math.max(1, desiredAboveCount));
+    desiredAboveCount = Math.min(carrierType === "carrier" ? 99 : 5, desiredAboveCount);
 
     const existingByLevel = new Map();
     floors.forEach(f => existingByLevel.set(clampInt(f.level, 1, -10, 99), f));
@@ -1071,25 +1080,45 @@
       const ex = existingByLevel.get(lvl);
       const shapeKey = getCarrierOutlineShapeKey(carrierType);
       const outlineFn = window.LivingWorldStudioResidenceEnhanced?.generateOutlineCells;
-      const shapeCells = ex?.shape_cells || (typeof outlineFn === "function" ? outlineFn(shapeKey, cols, rows, state.outlineVariant || 0) : null);
+      const shapeCells = ex?.shape_cells || (carrierType !== "carrier" && typeof outlineFn === "function" ? outlineFn(shapeKey, cols, rows, state.outlineVariant || 0) : null);
       const baseF = ex ? JSON.parse(JSON.stringify(ex)) : {
         id: `f_auto_${lvl < 0 ? "b" + Math.abs(lvl) : lvl}_${Date.now().toString(36)}`,
         name: lvl < 0 ? `B${Math.abs(lvl)} · 动力仓储层` : (lvl === 1 ? "1层 · 起居大厅" : (lvl === desiredAboveCount && hasTopOutdoor ? `${lvl}层 · 顶层甲板露台` : `${lvl}层 · 静谧起居层`)),
         level: lvl, grid_cols: cols, grid_rows: rows,
         ...(shapeCells ? { shape_cells: shapeCells } : {}), corridors: [], stairs: []
       };
-      const lockedOnThis = allZones.filter(z => z.locked && z.layout && z.floor_id === baseF.id);
+      const lockedOnThis = allZones.filter(z => z.locked && z.layout && z.floor_id === baseF.id && window.LivingWorldRooms.roomFunction(z) !== "entryway");
       const lockSet = new Set();
       lockedOnThis.forEach(r => getRoomOccupiedCells(r).forEach(([x, y]) => lockSet.add(`${x},${y}`)));
       const cCor = buildCarrierCorridors(baseF, carrierType, lockSet);
       const pCor = (cCor && cCor.length) ? cCor : buildPlannedCorridors(baseF, organic, lockSet);
       baseF.corridors = pCor.length ? pCor : (baseF.corridors || []);
+      if (lvl === 1 && (baseF.entrance?.side || "left") === "left") {
+        const entry = allZones.find(room => window.LivingWorldRooms.roomFunction(room) === "entryway");
+        const width = entry && (allowResize ? 2 : clampInt(entry.layout?.w || entry.w, 3, 1, 8));
+        const main = baseF.corridors.find(c => c.x < width && c.w > width + 1);
+        if (main) { main.w -= width - main.x; main.x = width; }
+      }
       return { floor: baseF, isNew: !ex, lockedRooms: lockedOnThis };
     };
 
-    const virtualFloors = [];
-    if (needsBasement) virtualFloors.push(makeVirtualFloor(-1));
-    for (let lvl = 1; lvl <= desiredAboveCount; lvl += 1) virtualFloors.push(makeVirtualFloor(lvl));
+    const levels = new Set(carrierType === "carrier" ? existingByLevel.keys() : []);
+    if (needsBasement && (carrierType !== "carrier" || ![...levels].some(level => level < 0))) levels.add(-1);
+    if (carrierType === "carrier") {
+      explicitLevels.filter(Number.isFinite).forEach(level => levels.add(level));
+      const aboveCount = Math.max(1, Math.ceil(allZones.length / avgCap), hasTopOutdoor && allZones.length >= 5 ? 2 : 1);
+      let remaining = aboveCount - [...levels].filter(level => level > 0).length;
+      for (let lvl = 1; remaining > 0 && lvl <= 99; lvl += 1) {
+        if (levels.has(lvl)) continue;
+        levels.add(lvl);
+        remaining -= 1;
+      }
+      desiredAboveCount = Math.max(...levels);
+    } else {
+      for (let lvl = 1; lvl <= desiredAboveCount; lvl += 1) levels.add(lvl);
+    }
+    if (allZones.some(room => window.LivingWorldRooms.roomFunction(room) === "entryway")) levels.add(1);
+    const virtualFloors = [...levels].map(makeVirtualFloor);
     virtualFloors.sort((a, b) => a.floor.level - b.floor.level);
     return { virtualFloors, makeVirtualFloor, desiredAboveCount };
   }
@@ -1098,8 +1127,56 @@
     const placements = new Map();
     const simRooms = lockedRooms.map(r => JSON.parse(JSON.stringify(r)));
     const overflow = [];
+    let entrancePlaced = false;
     targetRooms.forEach(r => {
-      const slot = findFreeSlot(virtualFloor, simRooms, r, r.id, [], true) || findFreeSlot(virtualFloor, simRooms, r, r.id, [], false);
+      const entry = window.LivingWorldRooms.roomFunction(r) === "entryway" && Number(virtualFloor.level) === 1;
+      let slot;
+      if (entry) {
+        const cols = Number(virtualFloor.grid_cols) || DEF_COLS;
+        const rows = Number(virtualFloor.grid_rows) || DEF_ROWS;
+        const outline = getFloorValidCellSet(virtualFloor);
+        const corridor = getValidCorridorCellSet(virtualFloor);
+        const original = entranceList(virtualFloor)[0] || { x: 0, y: Math.floor(rows / 2) };
+        const sides = [[-1, 0, "left", "right"], [1, 0, "right", "left"], [0, -1, "top", "bottom"], [0, 1, "bottom", "top"]];
+        const valid = (x, y) => x >= 0 && y >= 0 && x < cols && y < rows && (!outline || outline.has(`${x},${y}`));
+        const { w, h } = r.layout || r;
+        let best = Infinity, exteriorDoor;
+        for (let y = 0; y <= rows - h; y += 1) {
+          for (let x = 0; x <= cols - w; x += 1) {
+            const layout = { x, y, w, h };
+            const cells = getRoomOccupiedCells(r, layout);
+            if (!isCellsFree(virtualFloor, simRooms, cells, r.id)) continue;
+            const shape = new Set(cells.map(cell => cell.join(",")));
+            for (const [ox, oy] of cells) {
+              for (const [dx, dy, side, innerSide] of sides) {
+                let outside = true;
+                for (let step = 1; step <= Math.max(cols, rows); step += 1) {
+                  if (valid(ox + dx * step, oy + dy * step)) { outside = false; break; }
+                }
+                if (!outside) continue;
+                let ix = ox, iy = oy;
+                while (shape.has(`${ix - dx},${iy - dy}`)) { ix -= dx; iy -= dy; }
+                if (!corridor.has(`${ix - dx},${iy - dy}`)) continue;
+                const score = Math.abs(ox - original.x) + Math.abs(oy - original.y);
+                if (score >= best) continue;
+                best = score;
+                slot = { ...layout, interiorDoor: { x: ix, y: iy, side: innerSide } };
+                exteriorDoor = { ...original, x: ox, y: oy, side, w: 1, h: 1, span: 1, orientation: side === "left" || side === "right" ? "vertical" : "horizontal", label: original.label || "主入户门" };
+              }
+            }
+          }
+        }
+        if (slot && !entrancePlaced) {
+          const existing = entranceList(virtualFloor);
+          if (existing.length <= 1 && roomDoorCells(original).length <= 1) {
+            virtualFloor.entrances = [exteriorDoor];
+          } else virtualFloor.entrances = existing.map(p => ({ ...p }));
+          virtualFloor.entrance = virtualFloor.entrances[0];
+          entrancePlaced = true;
+        }
+      } else {
+        slot = findFreeSlot(virtualFloor, simRooms, r, r.id, [], true) || findFreeSlot(virtualFloor, simRooms, r, r.id, [], false);
+      }
       if (slot) {
         placements.set(r.id, slot);
         const copyR = JSON.parse(JSON.stringify(r));
@@ -1174,7 +1251,7 @@
     const buckets = new Map(virtualFloors.map(vf => [vf.floor.id, []]));
     const resizedSizes = new Map();
     allZones.forEach(z => {
-      if (z.locked && z.layout) {
+      if (z.locked && z.layout && window.LivingWorldRooms.roomFunction(z) !== "entryway") {
         const hostVf = virtualFloors.find(vf => vf.floor.id === z.floor_id) || groundVf;
         buckets.get(hostVf.floor.id).push(z);
         return;
@@ -1190,7 +1267,7 @@
       const expLvl = inferExplicitRoomFloorLevel(z);
       let chosenVf = groundVf;
       if (expLvl !== null) {
-        chosenVf = expLvl === 99 ? topVf : (expLvl < 0 ? (basementVf || virtualFloors[0]) : (floorByLevel.get(expLvl) || (expLvl > desiredAboveCount ? topVf : groundVf)));
+        chosenVf = floorByLevel.get(expLvl) || (expLvl > desiredAboveCount ? topVf : expLvl < 0 ? (basementVf || groundVf) : groundVf);
       } else if (prof.levelHint === 99) chosenVf = topVf;
       else if (prof.levelHint < 0 || inferNoiseLevel(z) === "noisy") chosenVf = basementVf || groundVf;
       else if (prof.floorKey === "ground") chosenVf = groundVf;
@@ -1211,13 +1288,15 @@
     const roomTargetFloor = new Map();
     const overflowPool = [];
     virtualFloors.forEach(vf => {
-      const sizedList = buckets.get(vf.floor.id).filter(r => !(r.locked && r.layout)).map(r => {
+      const sizedList = buckets.get(vf.floor.id).filter(r => !vf.lockedRooms.includes(r)).map(r => {
         const sz = resizedSizes.get(r.id) || { w: r.w || 3, h: r.h || 2 };
         const copyR = JSON.parse(JSON.stringify(r));
         copyR.w = sz.w; copyR.h = sz.h; copyR.layout = { x: 0, y: 0, w: sz.w, h: sz.h };
         return copyR;
       });
       sizedList.sort((a, b) => {
+        const entryOrder = Number(window.LivingWorldRooms.roomFunction(b) === "entryway") - Number(window.LivingWorldRooms.roomFunction(a) === "entryway");
+        if (entryOrder) return entryOrder;
         const na = inferNoiseLevel(a), nb = inferNoiseLevel(b);
         if (na !== nb) return na === "noisy" ? -1 : (nb === "noisy" ? 1 : (na === "quiet" ? 1 : -1));
         return ((b.w || 3) * (b.h || 2)) - ((a.w || 3) * (a.h || 2));
@@ -1235,6 +1314,7 @@
 
     const stillOverflow = [];
     overflowPool.forEach(r => {
+      if (window.LivingWorldRooms.roomFunction(r) === "entryway") { stillOverflow.push(r); return; }
       let placed = false;
       for (const vf of virtualFloors) {
         const entry = placementsByFloor.get(vf.floor.id);
@@ -1245,8 +1325,8 @@
           roomTargetFloor.set(r.id, vf.floor.id); placed = true; break;
         }
       }
-      if (!placed && virtualFloors.length < 6) {
-        const nextLvl = Math.max(...virtualFloors.map(v => v.floor.level)) + 1;
+      const nextLvl = Math.max(...virtualFloors.map(v => v.floor.level)) + 1;
+      if (!placed && (carrierType === "carrier" ? nextLvl <= 99 : virtualFloors.length < 6)) {
         const extraVf = makeVirtualFloor(nextLvl);
         extraVf.floor.name = `${nextLvl}层 · 扩展生活区`;
         virtualFloors.push(extraVf);
@@ -1286,7 +1366,7 @@
         suggestedCorridor: curVf ? curVf.floor.corridors : [], replaceCorridors: true,
         allowResize, resizedSizes,
         multiFloorPlan: { virtualFloors, placementsByFloor, roomTargetFloor, sharedStairPos, carrierType },
-        unplacedNames
+        unplacedNames, entryBlocked: stillOverflow.some(r => window.LivingWorldRooms.roomFunction(r) === "entryway")
       },
       message: `跨楼层智能重排预览已生成（共 ${virtualFloors.length} 层${newFloorCount ? `，含新建 ${newFloorCount} 层` : ""}，${allowResize ? "已按功能优化尺寸" : "保持原尺寸"}），请点「应用重排到草稿」生效。`
     };
@@ -1296,6 +1376,7 @@
     const readonlyCtx = getFloorsAndRooms(false);
     const pre = state.relayoutPreview;
     if (!pre || !readonlyCtx.floor || pre.floorId !== readonlyCtx.floor.id) return;
+    if (pre.entryBlocked) return toast("首层外缘没有同时连通室外与走廊的玄关位置。请调整楼层轮廓或房间尺寸后重试。", "err");
     if (calcFloorSnapshot(readonlyCtx.floor, readonlyCtx.rooms) !== pre.snapshotBefore) {
       state.relayoutPreview = null;
       renderAll();
@@ -1318,11 +1399,12 @@
           existingMap.set(targetFl.id, targetFl);
         } else {
           targetFl.corridors = vf.floor.corridors.map((c, ci) => ({ ...c, id: `cor_auto_${Date.now().toString(36)}_${idx}_${ci + 1}` }));
+          targetFl.entrances = entranceList(vf.floor).map(p => ({ ...p }));
           if (vf.floor.shape_cells) targetFl.shape_cells = JSON.parse(JSON.stringify(vf.floor.shape_cells));
           else delete targetFl.shape_cells;
         }
         delete targetFl.rooms;
-        if (mfp.virtualFloors.length > 1 && mfp.sharedStairPos) {
+        if (mfp.virtualFloors.length > 1 && mfp.sharedStairPos && (targetFl.stairs || []).length <= 1) {
           const validSet = getFloorValidCellSet(targetFl);
           let sx = mfp.sharedStairPos.x, sy = mfp.sharedStairPos.y;
           if (validSet && !validSet.has(`${sx},${sy}`)) {
@@ -1340,28 +1422,31 @@
             label: mfp.carrierType === "carrier" ? "升降梯" : "主楼梯"
           }];
         }
-        if (clampInt(targetFl.level, 1, -10, 99) === 1 && !targetFl.entrance) {
+        if (clampInt(targetFl.level, 1, -10, 99) === 1 && !Array.isArray(targetFl.entrances) && !targetFl.entrance) {
           const c0 = (targetFl.corridors && targetFl.corridors[0]) || { x: 0, y: Math.floor((targetFl.grid_rows || DEF_ROWS) / 2) };
           targetFl.entrance = { x: c0.x, y: c0.y, side: "left", w: 1, h: 1, label: "主入户大门" };
         }
+        targetFl.entrances = entranceList(targetFl).map(p => ({ ...p }));
+        if (targetFl.entrances.length) targetFl.entrance = targetFl.entrances[0];
+        else delete targetFl.entrance;
       });
       floors.sort((a, b) => (Number(a.level) || 1) - (Number(b.level) || 1));
 
       const flObjMap = new Map(floors.map(f => [f.id, f]));
       (wc.indoor_zones || []).forEach(rm => {
-        if (rm.locked && rm.layout) return;
+        if (rm.locked && rm.layout && window.LivingWorldRooms.roomFunction(rm) !== "entryway") return;
         const tgtFid = mfp.roomTargetFloor.get(rm.id);
         const entry = tgtFid ? mfp.placementsByFloor.get(tgtFid) : null;
         const lay = entry ? entry.res.placements.get(rm.id) : null;
         if (tgtFid && lay) {
           rm.floor_id = tgtFid;
-          rm.layout = { ...lay };
+          rm.layout = { x: lay.x, y: lay.y, w: lay.w, h: lay.h };
           rm.w = lay.w; rm.h = lay.h;
           if (pre.allowResize && Array.isArray(rm.furniture) && rm.furniture.length) {
             rm.furniture = makeSafeResizedFurniture(rm, lay.w, lay.h);
           }
           const targetFl = flObjMap.get(tgtFid);
-          const door = targetFl ? computeDoorTowardCorridor(targetFl, lay, [], rm) : null;
+          const door = lay.interiorDoor || (targetFl ? computeDoorTowardCorridor(targetFl, lay, [], rm) : null);
           if (door) rm.door = door; else delete rm.door;
         }
       });
@@ -1408,7 +1493,7 @@
 
   async function runServerCraftCarrier(arg1 = "", styleOverride = "") {
     if (state.mode !== "base") return toast("载体一键拼合仅适用于主住所平面图。", "info");
-    const opts = (arg1 && typeof arg1 === "object") ? arg1 : { carrier: arg1, style: styleOverride };
+    const opts = async (arg1 && typeof arg1 === "object") ? arg1 : { carrier: arg1, style: styleOverride };
     const carrierType = String(
       opts.carrier ||
       (el("carrierCraftType") && el("carrierCraftType").value) ||
@@ -1424,7 +1509,7 @@
     ).trim().toLowerCase();
     state.craftStyle = style === "organic" ? "organic" : "grid";
 
-    // 若未经过网页内确认层，先打开网页内确认层，彻底告别原生阻塞 confirm()
+    // 若未经过网页内确认层，先打开网页内确认层，彻底告别原生阻塞 await window.studioConfirm()
     if (!opts.skipConfirm && typeof window.craftCarrierLayoutServer === "function" && el("floorCraftConfirmPop")) {
       return window.craftCarrierLayoutServer();
     }
@@ -1642,15 +1727,15 @@
         boxes.push({ x1: dx - 2, y1: dy - 2, x2: dx + CELL + 2, y2: dy + CELL + 2 });
       }
     });
-    if (floor.entrance) {
-      const ex = Number(floor.entrance.x) * CELL, ey = Number(floor.entrance.y) * CELL;
-      boxes.push({ x1: ex - 2, y1: ey - 2, x2: ex + CELL + 2, y2: ey + CELL + 2 });
+    for (const en of entranceList(floor)) {
+      const ex = Number(en.x) * CELL, ey = Number(en.y) * CELL;
+      boxes.push({ x1: ex - 2, y1: ey - 2, x2: ex + CELL * (en.w || 1) + 2, y2: ey + CELL * (en.h || 1) + 2 });
     }
     if (Array.isArray(floor.stairs)) {
       floor.stairs.forEach(st => {
         if (!st) return;
         const sx = Number(st.x) * CELL, sy = Number(st.y) * CELL;
-        boxes.push({ x1: sx - 2, y1: sy - 2, x2: sx + CELL + 2, y2: sy + CELL + 2 });
+        boxes.push({ x1: sx - 2, y1: sy - 2, x2: sx + CELL * (st.w || 1) + 2, y2: sy + CELL * (st.h || 1) + 2 });
       });
     }
     return boxes;
@@ -1677,7 +1762,7 @@
 
     const blockedCellSet = new Set();
     if (door && door.x !== undefined && door.y !== undefined) blockedCellSet.add(`${Number(door.x)},${Number(door.y)}`);
-    if (floor && floor.entrance) blockedCellSet.add(`${Number(floor.entrance.x)},${Number(floor.entrance.y)}`);
+    for (const en of entranceList(floor)) for (const [x, y] of roomDoorCells(en)) blockedCellSet.add(`${x},${y}`);
     if (floor && Array.isArray(floor.stairs)) {
       floor.stairs.forEach(st => { if (st) blockedCellSet.add(`${Number(st.x)},${Number(st.y)}`); });
     }
@@ -1995,8 +2080,7 @@
   }
 
   function renderEntranceArchitectureSvg(svg, floor, cols, rows, validOutline, envTheme) {
-    if (!floor.entrance) return;
-    const en = floor.entrance;
+    for (const en of entranceList(floor)) {
     const cw = Math.max(1, Number(en.w) || 1), ch = Math.max(1, Number(en.h) || 1);
     const x = Number(en.x) * CELL, y = Number(en.y) * CELL;
     const w = cw * CELL, h = ch * CELL;
@@ -2011,12 +2095,21 @@
     gEn.appendChild(svgEl("rect", {
       x, y, width: w, height: h, rx: 3,
       fill: "rgba(14,165,233,0.12)",
-      stroke: state.selectedPortal?.kind === "entrance" ? "#0284c7" : "#0ea5e9",
-      "stroke-width": state.selectedPortal?.kind === "entrance" ? 2.2 : 1.1,
+      stroke: state.selectedPortal?.kind === "entrance" && state.selectedPortal.id === en.id ? "#0284c7" : "#0ea5e9",
+      "stroke-width": state.selectedPortal?.kind === "entrance" && state.selectedPortal.id === en.id ? 2.2 : 1.1,
       "stroke-dasharray": "3,2"
     }));
     const thick = 5;
-    if (side === "left" || side === "right") {
+    if (Math.max(cw, ch) >= 3) {
+      const vertical = side === "left" || side === "right";
+      const edge = vertical ? (side === "left" ? x : x + w) : (side === "top" ? y : y + h);
+      const dir = ["left", "top"].includes(side) ? -1 : 1;
+      for (let i = 0; i <= Math.max(cw, ch); i++) {
+        const pos = (vertical ? y : x) + i * CELL;
+        gEn.appendChild(svgEl("path", { d: vertical ? `M${edge} ${pos}h${dir * 12}` : `M${pos} ${edge}v${dir * 12}`, stroke: "#64748b", "stroke-width": 1.4 }));
+      }
+      gEn.appendChild(svgEl("rect", { x: vertical ? edge - 3 : x, y: vertical ? y : edge - 3, width: vertical ? 6 : w, height: vertical ? h : 6, fill: "#64748b", rx: 2 }));
+    } else if (side === "left" || side === "right") {
       const mx = side === "left" ? x : x + w - thick;
       gEn.appendChild(svgEl("rect", { x: mx, y: y + 2, width: thick, height: h - 4, fill: isScifi ? "#38bdf8" : "#92400e", rx: 1 }));
       const r = Math.min(w - 4, (h - 6) / (ch >= 2 ? 2 : 1));
@@ -2049,20 +2142,30 @@
       x: x + w / 2, y: y + h / 2 + 3.5, "font-size": 9, "font-weight": "700",
       fill: isScifi ? "#0369a1" : "#78350f", "text-anchor": "middle", "pointer-events": "none"
     });
-    lbl.textContent = cw >= 2 || ch >= 2 ? "主大门" : "入户";
+    lbl.textContent = en.label || (cw >= 2 || ch >= 2 ? "主大门" : "入户");
     gEn.appendChild(lbl);
 
+    gEn.dataset.floorPortal = "entrance";
     gEn.onpointerdown = (ev) => {
       if (ev.button !== 0 || state.relayoutPreview) return;
       ev.stopPropagation();
       const pt = clientToSvg(svg, ev.clientX, ev.clientY, state.vb);
-      state.selectedPortal = { kind: "entrance" };
+      state.selectedPortal = { kind: "entrance", id: en.id };
       state.selectedRoomId = null;
       state.selectedCorridorId = null;
-      state.drag = { type: "portal", portalKind: "entrance", startX: ev.clientX, startY: ev.clientY, offX: pt.x - Number(en.x) * CELL, offY: pt.y - Number(en.y) * CELL, moved: false };
+      if (layoutLocked) {
+        const inv = captureSvgInv(svg);
+        state.pan = { sx: ev.clientX, sy: ev.clientY, ox: state.vb.x, oy: state.vb.y, inv, startSvgPt: pt, moved: false };
+      } else state.drag = { type: "portal", portalKind: "entrance", portalId: en.id, startX: ev.clientX, startY: ev.clientY, offX: pt.x - Number(en.x) * CELL, offY: pt.y - Number(en.y) * CELL, moved: false };
       renderAll();
     };
     svg.appendChild(gEn);
+    }
+  }
+
+  function entranceList(floor) {
+    if (!floor) return [];
+    return Array.isArray(floor.entrances) ? floor.entrances : floor.entrance ? [floor.entrance] : [];
   }
 
   function renderStairsArchitectureSvg(svg, floor, floors, skin) {
@@ -2136,6 +2239,8 @@
         }
       }
 
+      gSt.dataset.floorPortal = "stairs";
+      gSt.dataset.portalId = st.id;
       gSt.onpointerdown = (ev) => {
         if (ev.button !== 0 || state.relayoutPreview) return;
         ev.stopPropagation();
@@ -2143,7 +2248,10 @@
         state.selectedPortal = { kind: "stairs", id: st.id };
         state.selectedRoomId = null;
         state.selectedCorridorId = null;
-        state.drag = { type: "portal", portalKind: "stairs", portalId: st.id, startX: ev.clientX, startY: ev.clientY, offX: pt.x - Number(st.x) * CELL, offY: pt.y - Number(st.y) * CELL, moved: false };
+        if (layoutLocked) {
+          const inv = captureSvgInv(svg);
+          state.pan = { sx: ev.clientX, sy: ev.clientY, ox: state.vb.x, oy: state.vb.y, inv, startSvgPt: pt, moved: false };
+        } else state.drag = { type: "portal", portalKind: "stairs", portalId: st.id, startX: ev.clientX, startY: ev.clientY, offX: pt.x - Number(st.x) * CELL, offY: pt.y - Number(st.y) * CELL, moved: false };
         renderAll();
       };
       svg.appendChild(gSt);
@@ -2182,7 +2290,7 @@
     });
   }
 
-  function renderRoomArchitectureBlock(svg, defs, doorsLayer, labelsLayer, floor, rooms, room, rIdx, previewPlacements, previewCor, envTheme, onlySelectedLabel, hideDimBadge) {
+  function renderRoomArchitectureBlock(svg, defs, doorsLayer, labelsLayer, floor, rooms, room, rIdx, previewPlacements, door, envTheme, onlySelectedLabel, hideDimBadge) {
     const previewLay = previewPlacements ? previewPlacements.get(room.id) : null;
     const lay = previewLay || room.layout;
     if (!lay) return;
@@ -2204,7 +2312,7 @@
     g.appendChild(titleTip);
 
     const skin = envTheme.skin;
-    let roomFill = skin.surface(room.appearance?.tilePattern || rStyle.pat, room.appearance?.tileBase || room.appearance?.color, room.appearance?.tileLine);
+    let roomFill = skin.material(room.floor_material, room.appearance?.tilePattern || rStyle.pat, room.appearance?.tileBase || room.appearance?.color, room.appearance?.tileLine);
     if (conflict) roomFill = "rgba(220,38,38,0.22)";
     else if (previewLay) roomFill = "rgba(22,163,74,0.20)";
 
@@ -2216,7 +2324,7 @@
         g.appendChild(svgEl("rect", { x: cx * CELL, y: cy * CELL, width: CELL, height: CELL, fill: "rgba(37,99,235,0.12)", "pointer-events": "none" }));
       });
     }
-    if (room.image_ref) {
+    if (room.image_ref && window.LivingWorldIndoorStyles.normalizeMaterial(room.floor_material) === "auto") {
       const imgEl = svgEl("image", {
         href: room.image_ref, x: lay.x * CELL, y: lay.y * CELL,
         width: (lay.w || room.w || 2) * CELL, height: (lay.h || room.h || 2) * CELL,
@@ -2226,20 +2334,19 @@
       g.appendChild(imgEl);
     }
 
-    const door = previewLay
-      ? computeDoorTowardCorridor(floor, previewLay, previewCor, room)
-      : (isStoredDoorStillValid(floor, room, lay) ? room.door : computeDoorTowardCorridor(floor, lay, [], room));
     const wallCol = conflict ? "#dc2626" : (isSel ? "#2563eb" : (room.locked ? "#d97706" : skin.look.wall));
     drawRoomWallsAndDoor(g, cells, cellSet, door, wallCol, (isSel || conflict) ? 4.8 : 4.2);
     skin.finishRoom(g, cells, CELL, true, door);
 
     if (door) {
-      const hit = svgEl("g", { style: "cursor:grab" });
+      const hit = svgEl("g", { style: "cursor:grab", "data-room-id": room.id });
       for (const [x, y] of roomDoorCells(door)) {
         renderDoorArcSvg(hit, { ...door, x, y }, skin.look.wall);
         const vertical = door.side === "left" || door.side === "right";
         hit.appendChild(svgEl("rect", { x: x * CELL + (door.side === "right" ? CELL - 12 : 0), y: y * CELL + (door.side === "bottom" ? CELL - 12 : 0), width: vertical ? 12 : CELL, height: vertical ? CELL : 12, fill: "transparent", "pointer-events": "all" }));
       }
+      hit.dataset.floorPortal = "roomDoor";
+      hit.dataset.portalId = room.id;
       hit.onpointerdown = ev => {
         if (ev.button !== 0 || state.drawCorridorMode || state.relayoutPreview) return;
         ev.stopPropagation();
@@ -2259,6 +2366,14 @@
       state.selectedRoomId = room.id;
       state.selectedCorridorId = null;
       state.selectedPortal = null;
+      const previous = lastEditableRoomClick;
+      lastEditableRoomClick = { room, time: ev.timeStamp, x: ev.clientX, y: ev.clientY };
+      if (previous?.room === room && ev.timeStamp - previous.time < 450
+        && Math.hypot(ev.clientX - previous.x, ev.clientY - previous.y) < 8) {
+        lastEditableRoomClick = null;
+        window.LivingWorldFloorEditor._enterRoom();
+        return;
+      }
       if (!room.locked && !state.relayoutPreview) {
         const pt = clientToSvg(svg, ev.clientX, ev.clientY, state.vb);
         state.drag = { type: "room", roomId: room.id, startX: ev.clientX, startY: ev.clientY, origX: lay.x, origY: lay.y, offX: pt.x - lay.x * CELL, offY: pt.y - lay.y * CELL, moved: false };
@@ -2268,29 +2383,33 @@
     svg.appendChild(g);
 
     if (!onlySelectedLabel || isSel) {
-      const avgX = cells.reduce((s, c) => s + c[0] + 0.5, 0) / cells.length;
-      const avgY = cells.reduce((s, c) => s + c[1] + 0.5, 0) / cells.length;
-      const cx = avgX * CELL, cy = avgY * CELL;
+      const top = Math.min(...cells.map(([, y]) => y));
+      const xs = cells.filter(([, y]) => y === top).map(([x]) => x).sort((a, b) => a - b);
+      let first = xs[0], last = xs[0], run = first;
+      for (let i = 1; i < xs.length; i++) {
+        if (xs[i] !== xs[i - 1] + 1) run = xs[i];
+        if (xs[i] - run > last - first) { first = run; last = xs[i]; }
+      }
+      const cx = (first + last + 1) * CELL / 2;
+      const cy = top * CELL + ([door, ...entranceList(floor)].some(p => p?.side === "top" && roomDoorCells(p).some(([x, y]) => y === top && cellSet.has(`${x},${y}`))) ? 14 : 0);
+      const spanW = (last - first + 1) * CELL;
       const textCol = envTheme.isDarkTheme ? "#e2e8f0" : "#1e293b";
-      const subCol = envTheme.isDarkTheme ? "#94a3b8" : "#64748b";
-      const spanW = (Math.max(...cells.map(c => c[0])) - Math.min(...cells.map(c => c[0])) + 1) * CELL;
-      const fontSize = spanW <= CELL * 1.4 ? 8.8 : 10.5;
-      if (spanW >= CELL * 1.8) appendRoomFunctionIcon(labelsLayer, rStyle.icon, cx, cy - 8, subCol);
+      const fontSize = spanW === CELL ? 8.8 : 10.5;
       const lines = wrapTwoLines(room.name || "房间", Math.max(24, spanW - 10), fontSize);
       lines.forEach((line, li) => {
         const t = svgEl("text", {
-          x: cx, y: cy + (spanW >= CELL * 1.8 ? 8 : 3) + li * 12,
+          x: cx, y: cy + 14 + li * 10,
           "font-size": fontSize, "font-weight": "700", fill: isSel ? "#2563eb" : textCol,
           "text-anchor": "middle", class: "fe-room-label-txt"
         });
         t.textContent = line;
         labelsLayer.appendChild(t);
       });
-      if (!hideDimBadge && (room.locked || noise !== "normal")) {
+      if (!hideDimBadge && lines.length === 1 && (room.locked || noise !== "normal")) {
         const tagStr = `${room.locked ? "定" : ""}${noise === "quiet" ? "静" : (noise === "noisy" ? "噪" : "")}`;
         if (tagStr) {
           const stxt = svgEl("text", {
-            x: cx, y: cy + (spanW >= CELL * 1.8 ? 20 : 14), "font-size": 8, "font-weight": "600",
+            x: cx, y: cy + 24, "font-size": 8, "font-weight": "600",
             fill: noise === "noisy" ? "#b45309" : (noise === "quiet" ? "#0369a1" : "#64748b"), "text-anchor": "middle"
           });
           stxt.textContent = `[${tagStr}]`;
@@ -2323,10 +2442,172 @@
     }));
   }
 
+  function layoutTarget(floor, rooms) {
+    const room = rooms.find(item => item.id === state.selectedRoomId);
+    if (room) return { item: room, kind: "room", rect: room.layout };
+    const corridor = floor?.corridors?.find(item => item.id === state.selectedCorridorId);
+    if (corridor) return { item: corridor, kind: "corridor", rect: corridor };
+    return { item: floor, kind: "floor" };
+  }
+
+  function renderLayoutInspector(floor, rooms) {
+    const panel = el("feLayoutInspector");
+    if (!panel) return;
+    const lock = el("feLayoutLockBtn");
+    lock.hidden = state.inRoomInterior;
+    lock.className = layoutLocked ? "warn-btn" : "primary";
+    lock.textContent = layoutLocked ? "🔒 锁定布局" : "🔓 编辑布局";
+    lock.setAttribute("aria-pressed", String(layoutLocked));
+    panel.hidden = !floor;
+    if (!floor) return;
+    const { item, kind, rect } = layoutTarget(floor, rooms);
+    el("feLayoutHeading").textContent = kind === "floor" ? "本层画幅" : kind === "room" ? "房间地板与尺寸" : "走廊地板与尺寸";
+    const select = el("feFloorMaterial");
+    const styles = window.LivingWorldIndoorStyles;
+    if (!select.options.length) {
+      for (const [value, [label]] of Object.entries(styles.materials)) select.add(new Option(label, value));
+    }
+    select.value = styles.normalizeMaterial(item.floor_material);
+    el("feLayoutSize").hidden = state.inRoomInterior;
+    const width = el("feLayoutWidth"), height = el("feLayoutHeight");
+    width.min = kind === "floor" ? MIN_COLS : kind === "room" ? 2 : 1;
+    height.min = kind === "floor" ? MIN_ROWS : kind === "room" ? 2 : 1;
+    width.max = kind === "floor" ? MAX_COLS : floor.grid_cols || DEF_COLS;
+    height.max = kind === "floor" ? MAX_ROWS : floor.grid_rows || DEF_ROWS;
+    width.value = kind === "floor" ? floor.grid_cols || DEF_COLS : rect?.w || item.w || 3;
+    height.value = kind === "floor" ? floor.grid_rows || DEF_ROWS : rect?.h || item.h || 3;
+    width.disabled = height.disabled = kind === "room" && Boolean(item.locked);
+  }
+
+  function planLayoutResize(floor, rooms, target, rect) {
+    const { kind, item } = target;
+    const { x, y, w, h } = rect;
+    if (item.locked || w < 1 || h < 1 || (kind === "room" ? w < 2 || h < 2 : w * h < 2)) return null;
+    if (x < 0 || y < 0 || x + w > (floor.grid_cols || DEF_COLS) || y + h > (floor.grid_rows || DEF_ROWS)) return null;
+    const outline = getFloorValidCellSet(floor);
+    const shape = kind === "room" ? normalizeShapeCells(item.shape_cells, w, h) : null;
+    const candidate = { ...item, w, h, shape_cells: shape, layout: rect };
+    if (kind === "room") {
+      const previous = getRoomInteriorMetrics(floor, item);
+      candidate.room_cols = clampInt(Math.round(previous.rc * w / previous.gw), ROOM_DEF_COLS, 6, 40);
+      candidate.room_rows = clampInt(Math.round(previous.rr * h / previous.gh), ROOM_DEF_ROWS, 6, 30);
+    }
+    if (kind === "room" && !target.rect) {
+      const metrics = getRoomInteriorMetrics(floor, { ...candidate, layout: null });
+      const furniture = fitFurnitureAfterResize(metrics, item.furniture || []);
+      return furniture && (() => {
+        Object.assign(item, { w, h, furniture, room_cols: candidate.room_cols, room_rows: candidate.room_rows });
+        if (shape) item.shape_cells = shape; else delete item.shape_cells;
+        delete item.door;
+      });
+    }
+    const occupied = new Set();
+    for (const room of rooms) {
+      if (room !== item && room.layout) for (const [cx, cy] of getRoomOccupiedCells(room)) occupied.add(`${cx},${cy}`);
+    }
+    for (const other of kind === "room" ? floor.corridors || [] : []) {
+      if (other === item) continue;
+      for (let cy = other.y; cy < other.y + other.h; cy++) {
+        for (let cx = other.x; cx < other.x + other.w; cx++) occupied.add(`${cx},${cy}`);
+      }
+    }
+    const cells = kind === "room" ? getRoomOccupiedCells(candidate) : null;
+    const invalid = (cx, cy) => {
+      const cell = `${cx},${cy}`;
+      return occupied.has(cell) || (outline && !outline.has(cell));
+    };
+    if (cells) {
+      if (cells.some(([cx, cy]) => invalid(cx, cy)) || hasNoiseConflict(candidate, rect, rooms)) return null;
+    } else {
+      for (let cy = y; cy < y + h; cy++) for (let cx = x; cx < x + w; cx++) if (invalid(cx, cy)) return null;
+      const nextFloor = { ...floor, corridors: floor.corridors.map(corridor => corridor === item ? { ...item, ...rect } : corridor) };
+      const doorUpdates = [];
+      for (const room of rooms) {
+        if (!room.layout || isStoredDoorStillValid(nextFloor, room, room.layout)) continue;
+        const door = computeDoorTowardCorridor(nextFloor, room.layout, [], room);
+        if (!door && !room.door) continue;
+        const metrics = getRoomInteriorMetrics(nextFloor, { ...room, door });
+        const furniture = fitFurnitureAfterResize(metrics, room.furniture || []);
+        if (!furniture) return null;
+        doorUpdates.push({ room, door, furniture });
+      }
+      return () => {
+        Object.assign(item, rect);
+        for (const { room, door, furniture } of doorUpdates) {
+          if (door) room.door = door; else delete room.door;
+          room.furniture = furniture;
+        }
+      };
+    }
+    if (!isStoredDoorStillValid(floor, candidate, rect)) {
+      candidate.door = computeDoorTowardCorridor(floor, rect, [], candidate);
+    }
+    const furniture = fitFurnitureAfterResize(getRoomInteriorMetrics(floor, candidate), item.furniture || []);
+    if (!furniture) return null;
+    return () => {
+      Object.assign(item, { w, h, layout: rect, furniture, room_cols: candidate.room_cols, room_rows: candidate.room_rows });
+      if (shape) item.shape_cells = shape; else delete item.shape_cells;
+      if (candidate.door) item.door = candidate.door; else delete item.door;
+    };
+  }
+
+  function fitFurnitureAfterResize(metrics, furniture) {
+    const result = [];
+    for (const item of furniture) {
+      const { ew, eh } = getFurnEffSize(item);
+      const x = Math.max(0, Math.min(metrics.rc - ew, Math.round(Number(item.x) || 0)));
+      const y = Math.max(0, Math.min(metrics.rr - eh, Math.round(Number(item.y) || 0)));
+      const fits = (cx, cy) => canPlaceFurniture(metrics, result, item, cx, cy, item.rot ?? item.rotation ?? 0, null).ok;
+      let position = fits(x, y) ? { x, y } : null;
+      if (!position) {
+        let distance = Infinity;
+        for (let cy = 0; cy <= metrics.rr - eh; cy++) for (let cx = 0; cx <= metrics.rc - ew; cx++) {
+          const steps = Math.abs(cx - x) + Math.abs(cy - y);
+          if (steps < distance && fits(cx, cy)) { position = { x: cx, y: cy }; distance = steps; }
+        }
+      }
+      if (!position) return null;
+      result.push({ ...item, ...position });
+    }
+    return result;
+  }
+
+  function applyLayoutSize() {
+    const { floor, rooms } = getFloorsAndRooms(true);
+    if (!floor || state.inRoomInterior) return;
+    const target = layoutTarget(floor, rooms);
+    const width = el("feLayoutWidth"), height = el("feLayoutHeight");
+    if (!Number.isFinite(width.valueAsNumber) || !Number.isFinite(height.valueAsNumber)) return;
+    const w = clampInt(width.valueAsNumber, DEF_COLS, Number(width.min), Number(width.max));
+    const h = clampInt(height.valueAsNumber, DEF_ROWS, Number(height.min), Number(height.max));
+    if (target.kind === "floor") {
+      const objects = [...rooms.map(room => room.layout), ...(floor.corridors || []), ...entranceList(floor), floor.awning, ...(floor.stairs || [])].filter(Boolean);
+      if (objects.some(item => item.x + (item.w || 1) > w || item.y + (item.h || 1) > h)) {
+        return toast("画幅太小，无法容纳本层已有布局。", "err");
+      }
+      const shape = normalizeShapeCells(floor.shape_cells, w, h);
+      if (shape) floor.shape_cells = shape; else delete floor.shape_cells;
+      floor.grid_cols = w;
+      floor.grid_rows = h;
+      fitFloorViewBox();
+    } else {
+      const x = target.rect?.x ?? 0, y = target.rect?.y ?? 0;
+      const commit = planLayoutResize(floor, rooms, target, {
+        x, y, w: Math.min(w, (floor.grid_cols || DEF_COLS) - x), h: Math.min(h, (floor.grid_rows || DEF_ROWS) - y)
+      });
+      if (!commit) return toast("此尺寸会重叠、越界或无法安全容纳家具。", "err");
+      commit();
+    }
+    markDirty();
+    renderAll();
+  }
+
   function renderSvg() {
     const svg = el("feSvg");
     if (!svg) return;
+    bindLayoutGestures(svg);
     svg.innerHTML = "";
+    svg.style.removeProperty("background-image");
     svg.setAttribute("data-residence-blueprint", "1");
     svg.toggleAttribute("data-room-interior", state.inRoomInterior);
     const { floors, floor, rooms, isBase } = getFloorsAndRooms();
@@ -2346,21 +2627,52 @@
 
     const previewFloor = state.relayoutPreview?.multiFloorPlan?.virtualFloors.find(item => item.floor.id === floor.id)?.floor;
     let validOutline = getFloorValidCellSet(previewFloor || floor);
+    const editOutline = validOutline;
     const showGuides = Boolean(state.drag) || Boolean(state.drawCorridorMode);
     const envTheme = getFloorEnvironmentTheme();
     envTheme.skin = window.LivingWorldIndoorStyles.create(svg, defs, isBase ? envTheme.carrier : "", window.LivingWorldStudioMapEngine.getVisualState());
+    const outdoorMode = isBase ? window.pack?.pack_meta?.residence_outdoor : null;
 
+    const activePrev = (state.relayoutPreview && state.relayoutPreview.floorId === floor.id) ? state.relayoutPreview : null;
+    const previewPlacements = activePrev ? activePrev.placements : null;
+    const previewCor = activePrev ? (activePrev.suggestedCorridor || []) : [];
+    const renderCorridors = (activePrev && activePrev.replaceCorridors && previewCor.length)
+      ? previewCor
+      : [...(floor.corridors || []), ...previewCor];
     if (isBase) {
-      if (!validOutline && !previewFloor && !rooms.some(room => room.layout)) {
+      if (envTheme.carrier === "carrier" && !validOutline) {
+        const objects = [...rooms.map(room => previewPlacements?.get(room.id) || room.layout),
+          ...renderCorridors, ...entranceList(floor), ...(floor.stairs || [])].filter(Boolean);
+        if (objects.length) {
+          const left = Math.max(0, Math.min(...objects.map(item => Number(item.x))) - 1);
+          const top = Math.max(0, Math.min(...objects.map(item => Number(item.y))) - 1);
+          const right = Math.min(cols, Math.max(...objects.map(item => Number(item.x) + (Number(item.w) || 1))) + 1);
+          const bottom = Math.min(rows, Math.max(...objects.map(item => Number(item.y) + (Number(item.h) || 1))) + 1);
+          validOutline = new Set();
+          for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) validOutline.add(`${x},${y}`);
+        }
+      } else if (!validOutline && !previewFloor && !rooms.some(room => room.layout)) {
         const outline = window.LivingWorldStudioResidenceEnhanced.generateOutlineCells(getCarrierOutlineShapeKey(envTheme.carrier), cols, rows, envTheme.carrier === "villa" ? 1 : 0);
         if (outline) {
           validOutline = new Set(outline.map(([x, y]) => `${x},${y}`));
-          for (const item of [floor.entrance, ...(floor.stairs || []), ...(floor.corridors || [])].filter(Boolean)) {
+          for (const item of [...entranceList(floor), ...(floor.stairs || []), ...(floor.corridors || [])].filter(Boolean)) {
             for (let y = item.y; y < Number(item.y) + (Number(item.h) || 1); y++) for (let x = item.x; x < Number(item.x) + (Number(item.w) || 1); x++) validOutline.add(`${x},${y}`);
           }
         }
       }
-      envTheme.skin.outdoor(cols * CELL, rows * CELL, CELL, validOutline, window.pack?.pack_meta?.residence_outdoor);
+      let footprint;
+      if (outdoorMode === "map_live" && validOutline?.size) {
+        let left = cols, top = rows, right = 0, bottom = 0;
+        for (const cell of validOutline) {
+          const [x, y] = cell.split(",").map(Number);
+          left = Math.min(left, x);
+          top = Math.min(top, y);
+          right = Math.max(right, x + 1);
+          bottom = Math.max(bottom, y + 1);
+        }
+        footprint = { x: left * CELL, y: top * CELL, w: (right - left) * CELL, h: (bottom - top) * CELL };
+      }
+      envTheme.skin.outdoor(cols * CELL, rows * CELL, CELL, validOutline, outdoorMode, footprint);
     }
 
     const floorAppearance = floor.appearance || {};
@@ -2369,7 +2681,7 @@
     const tileBase = floorAppearance.tileBase || floorColor;
     const tileLine = floorAppearance.tileLine || "rgba(0,0,0,0.06)";
 
-    const floorFill = envTheme.skin.surface(tilePattern, tileBase, tileLine);
+    const floorFill = envTheme.skin.material(floor.floor_material, tilePattern, tileBase, tileLine);
 
     const outlineGroup = svgEl("g", { class: "fe-floor-footprint", "pointer-events": "none" });
     const wallOuterCol = envTheme.skin.look.wall;
@@ -2398,13 +2710,13 @@
     const dotLayer = svgEl("g", { "pointer-events": "none" });
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
-        if (validOutline && !validOutline.has(`${x},${y}`)) continue;
         if (showGuides) {
+          if (editOutline && !editOutline.has(`${x},${y}`)) continue;
           dotLayer.appendChild(svgEl("rect", {
             x: x * CELL, y: y * CELL, width: CELL, height: CELL,
             fill: "none", stroke: "var(--border)", "stroke-width": 0.65, "stroke-opacity": 0.42, "stroke-dasharray": "2,3"
           }));
-        } else if (x > 0 && y > 0) {
+        } else if (x > 0 && y > 0 && (!validOutline || validOutline.has(`${x},${y}`))) {
           dotLayer.appendChild(svgEl("circle", { cx: x * CELL, cy: y * CELL, r: 0.75, fill: envTheme.isDarkTheme ? "rgba(148,163,184,0.22)" : "rgba(100,116,139,0.20)" }));
         }
       }
@@ -2426,16 +2738,10 @@
       svg.appendChild(awTxt);
     }
 
-    const activePrev = (state.relayoutPreview && state.relayoutPreview.floorId === floor.id) ? state.relayoutPreview : null;
-    const previewPlacements = activePrev ? activePrev.placements : null;
-    const previewCor = activePrev ? (activePrev.suggestedCorridor || []) : [];
-    const renderCorridors = (activePrev && activePrev.replaceCorridors && previewCor.length)
-      ? previewCor
-      : [...(floor.corridors || []), ...previewCor];
-
     // 相连走廊无缝拼合渲染（内部消除接缝，仅沿合并外轮廓描边）
     const corCellSet = new Set();
     const prevCellSet = new Set();
+    const corridorMaterials = new Map();
     renderCorridors.forEach(cor => {
       const isPrev = String(cor.id || "").startsWith("_preview_");
       for (let y = cor.y; y < cor.y + cor.h; y++) {
@@ -2443,36 +2749,51 @@
           if (validOutline && !validOutline.has(`${x},${y}`)) continue;
           const k = `${x},${y}`;
           corCellSet.add(k);
+          corridorMaterials.set(k, cor.floor_material);
           if (isPrev) prevCellSet.add(k);
         }
       }
     });
 
     const corVisualLayer = svgEl("g", { class: "fe-corridor-merged", "pointer-events": "none" });
+    const corridorFloor = { ...(previewFloor || floor), corridors: renderCorridors };
+    const doors = new Map();
+    const openings = new Set();
+    const directions = { top: [0, -1, "bottom"], bottom: [0, 1, "top"], left: [-1, 0, "right"], right: [1, 0, "left"] };
+    for (const room of rooms) {
+      const layout = previewPlacements?.get(room.id) || room.layout;
+      const door = isStoredDoorStillValid(corridorFloor, room, layout) ? room.door : computeDoorTowardCorridor(corridorFloor, layout, [], room);
+      if (!door) continue;
+      doors.set(room.id, door);
+      const [dx, dy, side] = directions[door.side];
+      for (const [x, y] of roomDoorCells(door)) openings.add(`${x + dx},${y + dy},${side}`);
+    }
+    let corridorEdge = "";
     corCellSet.forEach(k => {
       const [cx, cy] = k.split(",").map(Number);
       const isPrevCell = prevCellSet.has(k);
       corVisualLayer.appendChild(svgEl("rect", {
         x: cx * CELL - 0.35, y: cy * CELL - 0.35, width: CELL + 0.7, height: CELL + 0.7,
-        fill: isPrevCell ? "rgba(217,119,6,0.16)" : (envTheme.isDarkTheme ? "rgba(71,85,105,0.34)" : "#e5e2dc")
+        fill: isPrevCell ? "rgba(217,119,6,0.16)" : envTheme.skin.material(corridorMaterials.get(k), "grid",
+          envTheme.isDarkTheme ? "rgba(71,85,105,0.34)" : "#e5e2dc")
       }));
-      if (!isPrevCell) {
-        corVisualLayer.appendChild(svgEl("rect", {
-          x: cx * CELL + 1, y: cy * CELL + 1, width: CELL - 2, height: CELL - 2,
-          fill: "none", stroke: envTheme.isDarkTheme ? "rgba(148,163,184,0.12)" : "rgba(120,113,108,0.14)", "stroke-width": 0.7
-        }));
-      }
+      const x = cx * CELL, y = cy * CELL;
+      if (!corCellSet.has(`${cx},${cy - 1}`) && !openings.has(`${cx},${cy},top`)) corridorEdge += `M${x} ${y}h${CELL}`;
+      if (!corCellSet.has(`${cx},${cy + 1}`) && !openings.has(`${cx},${cy},bottom`)) corridorEdge += `M${x} ${y + CELL}h${CELL}`;
+      if (!corCellSet.has(`${cx - 1},${cy}`) && !openings.has(`${cx},${cy},left`)) corridorEdge += `M${x} ${y}v${CELL}`;
+      if (!corCellSet.has(`${cx + 1},${cy}`) && !openings.has(`${cx},${cy},right`)) corridorEdge += `M${x + CELL} ${y}v${CELL}`;
     });
+    corVisualLayer.appendChild(svgEl("path", { d: corridorEdge, fill: "none", stroke: envTheme.skin.look.wall, "stroke-opacity": 0.38, "stroke-width": 1.1 }));
     svg.appendChild(corVisualLayer);
 
     // 走廊交互热区（支持点击选中属性与按住拖动）
     renderCorridors.forEach(cor => {
       const isPrev = String(cor.id || "").startsWith("_preview_");
       const isSel = state.selectedCorridorId === cor.id;
-      const g = svgEl("g", { style: isPrev ? "" : "cursor:grab" });
+      const g = svgEl("g", { style: isPrev ? "" : "cursor:grab", "data-corridor-id": isPrev ? "" : cor.id });
       g.appendChild(svgEl("rect", {
-        x: cor.x * CELL + 1, y: cor.y * CELL + 1,
-        width: Math.max(12, cor.w * CELL - 2), height: Math.max(12, cor.h * CELL - 2),
+        x: cor.x * CELL, y: cor.y * CELL,
+        width: cor.w * CELL, height: cor.h * CELL,
         rx: 2,
         fill: isSel ? "rgba(37,99,235,0.12)" : "transparent",
         stroke: isSel ? "#2563eb" : "none",
@@ -2521,7 +2842,7 @@
     rooms.forEach((room, rIdx) => {
       renderRoomArchitectureBlock(
         svg, defs, doorsLayer, labelsLayer, floor, rooms, room, rIdx,
-        previewPlacements, previewCor, envTheme, onlySelectedLabel, hideDimBadge
+        previewPlacements, doors.get(room.id), envTheme, onlySelectedLabel, hideDimBadge
       );
     });
 
@@ -2530,7 +2851,7 @@
     renderStairsArchitectureSvg(svg, floor, floors, envTheme.skin);
     svg.appendChild(labelsLayer);
 
-    if (isBase && envTheme.night > 0.15) {
+    if (isBase && outdoorMode !== "map_live" && envTheme.night > 0.15) {
       const overlayAlpha = Math.min(0.26, envTheme.night * 0.26);
       svg.appendChild(svgEl("rect", {
         x: -200, y: -200, width: cols * CELL + 400, height: rows * CELL + 400,
@@ -2539,35 +2860,60 @@
     }
 
     // 在房间、装饰及绘图预览之后追加在场标记。
-    renderCorridorDraft(svg, cols, rows, validOutline);
+    renderCorridorDraft(svg, cols, rows, editOutline);
     renderFloorPresence(svg, isBase, rooms, previewPlacements);
+    renderLayoutHandles(svg, floor, rooms);
+    if (isBase && outdoorMode === "map_live") {
+      // 保留根 SVG 的 viewBox 手势；户外与建筑作为同一世界组的子节点。
+      const world = svgEl("g", { class: "fe-floor-world" });
+      while (defs.nextSibling) world.appendChild(defs.nextSibling);
+      svg.appendChild(world);
+    }
   }
 
   function renderFloorPresence(svg, isBase, rooms, previewPlacements) {
-    const presence = isBase ? window.studioPresence?.() : null;
-    if (presence) {
-      const roomPoint = room => {
-        if (!room || !rooms.includes(room)) return null;
-        const cells = getRoomOccupiedCells(room, previewPlacements?.get(room.id));
-        if (!cells.length) return room === presence.room ? [CELL * 0.65, CELL * 0.65] : null;
-        const midX = cells.reduce((sum, [x]) => sum + x, 0) / cells.length;
-        const midY = cells.reduce((sum, [, y]) => sum + y, 0) / cells.length;
-        const [x, y] = cells.reduce((best, cell) => Math.hypot(cell[0] - midX, cell[1] - midY) < Math.hypot(best[0] - midX, best[1] - midY) ? cell : best);
-        return [(x + 0.5) * CELL, (y + 0.5) * CELL];
-      };
-      const occupiedRoom = rooms.includes(presence.room) ? presence.room : null;
-      const point = roomPoint(occupiedRoom);
-      const radius = Math.min(12, CELL * 0.37);
-      if (point) window.studioBadge?.(svg, ...point, radius, `${occupiedRoom.name}${occupiedRoom.layout ? "" : "（未布置）"} · ${presence.status}`, false, svg, "", occupiedRoom.id);
-      else if (presence.indoors && !presence.room && state.floorIdx === 0) {
-        window.studioBadge?.(svg, CELL * 0.65, CELL * 0.65, radius, `住所 · ${presence.status}`);
-      }
-      const zones = window.pack.world_config.indoor_zones || [];
-      window.drawStudioPeople?.(svg, radius * 0.75, row => {
-        if (row.location_type !== "indoor" && !row.zone_id) return null;
-        const zone = window.studioPlace?.(zones, row.spot, row.zone_id);
-        const anchor = roomPoint(zone && rooms.find(room => room.id === zone.id));
-        return anchor && [...anchor, zone.id];
+    if (!isBase) return;
+    const presence = window.studioPresence?.();
+    const groups = new Map();
+    const add = (id, person) => {
+      if (!groups.has(id)) groups.set(id, []);
+      const people = groups.get(id);
+      if (!people.some(row => row.name === person.name)) people.push(person);
+    };
+    if (presence?.room || (presence?.indoors && state.floorIdx === 0)) {
+      add(presence.room?.id, { name: window.getSubjectDisplayInfo?.().charName || "TA",
+        ref: window.studioImageRef?.("character_avatar_ref"), lead: true, status: presence.status, desc: presence.desc });
+    }
+    const zones = window.pack.world_config.indoor_zones || [];
+    if (showStudioPeople) for (const row of window.studioPeople?.() || []) {
+      if (!row.zone_id && row.location_type !== "indoor") continue;
+      const zone = window.studioPlace?.(zones, row.spot, row.zone_id);
+      if (zone) add(zone.id, { ...row, ref: row.ref || window.studioPersonRef?.(row.name) });
+    }
+    for (const [id, people] of groups) {
+      const room = rooms.find(row => row.id === id);
+      if (id && !room) continue;
+      const cells = room ? getRoomOccupiedCells(room, previewPlacements?.get(id)) : [[0, 0]];
+      if (!cells.length) continue;
+      const top = Math.min(...cells.map(([, y]) => y));
+      const bottom = Math.max(...cells.map(([, y]) => y));
+      const lower = cells.filter(([, y]) => y >= Math.ceil((top + bottom) / 2));
+      const columns = Math.ceil(Math.sqrt(Math.ceil(people.length / lower.length)));
+      const narrow = room && top === bottom;
+      const pitch = (narrow ? 7 : CELL - 6) / columns;
+      people.forEach((person, index) => {
+        const [x, y] = lower[index % lower.length];
+        const slot = Math.floor(index / lower.length);
+        const cx = x * CELL + (CELL - pitch * columns) / 2 + (slot % columns + .5) * pitch;
+        const cy = y * CELL + (narrow ? 25 : 3) + (Math.floor(slot / columns) + .5) * pitch;
+        window.drawFloorPerson?.(svg, cx, cy, Math.min(10, pitch * .35), person, () => {
+          const panel = el("feSvgPeople");
+          if (!panel) return;
+          panel.replaceChildren();
+          panel.hidden = false;
+          window.appendStudioPersonDetail?.(panel, { ...person, spot: room?.name, floor: room?.floor_id });
+          window.showStudioDrawer?.(svg.parentElement, [panel], "人物互动详情", () => { panel.hidden = true; });
+        });
       });
     }
   }
@@ -2653,14 +2999,23 @@
     else if (side === "top") { addClear(doorX - 1, doorY); addClear(doorX, doorY + 1); }
     else if (side === "left") { addClear(doorX, doorY - 1); addClear(doorX + 1, doorY); }
     else { addClear(doorX, doorY - 1); addClear(doorX - 1, doorY); }
-    if (door && lay) {
+    const openings = [];
+    for (const entry of [door, ...entranceList(floor)].filter(Boolean)) {
+      if (!lay) continue;
+      const side = entry.side || "left";
       const horizontal = side === "top" || side === "bottom";
-      const depth = clampInt(horizontal ? door.h : door.w, 1, 1, 4) + 1;
-      for (const [x, y] of roomDoorCells(door)) {
+      const depth = clampInt(horizontal ? entry.h : entry.w, 1, 1, 4) + 1;
+      const roomCells = new Set(getRoomOccupiedCells(room).map(c => c.join(",")));
+      for (const [x, y] of roomDoorCells(entry)) {
+        if (!roomCells.has(`${x},${y}`)) continue;
         const from = horizontal ? Math.floor((x - lay.x) * rc / gw) : Math.floor((y - lay.y) * rr / gh);
         const to = horizontal ? Math.ceil((x - lay.x + 1) * rc / gw) : Math.ceil((y - lay.y + 1) * rr / gh);
         const edge = horizontal ? (side === "top" ? Math.ceil((y - lay.y) * rr / gh) : Math.ceil((y - lay.y + 1) * rr / gh) - 1)
           : (side === "left" ? Math.ceil((x - lay.x) * rc / gw) : Math.ceil((x - lay.x + 1) * rc / gw) - 1);
+        for (let i = from; i < to; i++) {
+          const ox = horizontal ? i : edge, oy = horizontal ? edge : i;
+          if (isValidCell(ox, oy)) openings.push({ x: ox, y: oy, side });
+        }
         for (let i = from; i < to; i++) for (let d = 0; d < depth; d++) {
           const inward = edge + (side === "top" || side === "left" ? d : -d);
           addClear(horizontal ? i : inward, horizontal ? inward : i);
@@ -2668,7 +3023,8 @@
       }
     }
 
-    return { rc, rr, gw, gh, isValidCell, doorInfo: { x: doorX, y: doorY, side, clearanceSet } };
+    if (!openings.length) openings.push({ x: doorX, y: doorY, side });
+    return { rc, rr, gw, gh, isValidCell, doorInfo: { x: doorX, y: doorY, side, clearanceSet, openings } };
   }
 
   function getFurnEffSize(f, rotOverride = null) {
@@ -2913,7 +3269,7 @@
     const envTheme = getFloorEnvironmentTheme();
     envTheme.skin = window.LivingWorldIndoorStyles.create(svg, defs, envTheme.carrier, window.LivingWorldStudioMapEngine.getVisualState());
     const rStyle = getRoomFloorStyleByFunc(room, envTheme);
-    const roomFill = envTheme.skin.surface(tilePattern === "solid" && !roomAppearance.tilePattern && !floorAppearance.tilePattern ? rStyle.pat : tilePattern,
+    const roomFill = envTheme.skin.material(room.floor_material, tilePattern === "solid" && !roomAppearance.tilePattern && !floorAppearance.tilePattern ? rStyle.pat : tilePattern,
       roomAppearance.tileBase || roomAppearance.color || floorAppearance.tileBase || floorAppearance.color, roomAppearance.tileLine || floorAppearance.tileLine);
 
     // 温馨室内地板底板（读取 room.appearance，回退到楼层外观）
@@ -2963,7 +3319,7 @@
         fill: "rgba(37,99,235,0.09)", stroke: "#3b82f6", "stroke-width": 1, "stroke-dasharray": "3,3"
       }));
     });
-    renderDoorArcSvg(doorLayer, { x: doorInfo.x, y: doorInfo.y, side: doorInfo.side }, envTheme.skin.look.wall);
+    for (const opening of doorInfo.openings) renderDoorArcSvg(doorLayer, opening, envTheme.skin.look.wall);
     const dTxt = svgEl("text", {
       x: (doorInfo.x + 0.5) * CELL, y: (doorInfo.y + 0.5) * CELL + 3.5,
       "font-size": 9.5, "font-weight": "700", fill: "#2563eb", "text-anchor": "middle"
@@ -3009,6 +3365,52 @@
         x: 0, y: 0, width: rc * CELL, height: rr * CELL,
         fill: `rgba(15, 23, 42, ${Math.min(0.24, envTheme.night * 0.24).toFixed(2)})`, "pointer-events": "none"
       }));
+    }
+
+    // 单房人物使用本地格坐标定位，在家具之后绘制。
+    if (state.mode !== "building" && paintedCells.length) {
+      const presentPeople = [];
+      const pos = window.studioPresence?.();
+      if (pos?.room?.id === room.id) {
+        const leadName = window.pack?.pack_meta?.character_name || window.getSubjectDisplayInfo?.().charName || "TA";
+        const leadRef = window.studioImageRef?.("character_avatar_ref") || "";
+        presentPeople.push({ name: leadName, status: pos.status || "在房内", desc: pos.desc, ref: leadRef, lead: true, role: "主角 TA" });
+      }
+      if (typeof showStudioPeople === "undefined" || showStudioPeople) {
+        const zones = window.pack?.world_config?.indoor_zones || [];
+        for (const row of window.studioPeople?.() || []) {
+          if (!(row.zone_id || row.location_type === "indoor")) continue;
+          if (presentPeople.some(p => p.name === row.name)) continue;
+          const zone = window.studioPlace?.(zones, row.spot, row.zone_id);
+          if (zone?.id === room.id) {
+            presentPeople.push({ ...row, status: row.status || "在房内", ref: row.ref || window.studioPersonRef?.(row.name) || "", lead: false });
+          }
+        }
+      }
+      if (presentPeople.length) {
+        const furniture = (room.furniture || []).map(item => ({ ...item, ...getFurnEffSize(item) }));
+        const blocked = new Set(doorInfo.clearanceSet);
+        const portals = [...(floor?.stairs || []), ...entranceList(floor)];
+        if (room.layout) {
+          const lay = room.layout;
+          for (const [x, y] of paintedCells) {
+            const fx = lay.x + Math.floor(x * lay.w / rc), fy = lay.y + Math.floor(y * lay.h / rr);
+            if (portals.some(p => fx >= p.x && fy >= p.y && fx < p.x + (p.w || 1) && fy < p.y + (p.h || 1))) blocked.add(`${x},${y}`);
+          }
+        }
+        const positions = window.LivingWorldRooms.interiorPositions(paintedCells, blocked, furniture, presentPeople, pos?.placementStamp || "", room.name);
+        const peopleLayer = svgEl("g", { class: "fe-interior-people", "pointer-events": "none" });
+        positions.sort((a, b) => a.y + a.offsetY - b.y - b.offsetY);
+        positions.forEach(({ x, y, offsetX, offsetY, divisions, person }) => {
+          const radius = Math.min(state.roomVb.h * .20 / 2.2, rc * CELL / 5) / divisions;
+          const px = Math.max(radius * 1.9, Math.min(rc * CELL - radius * 1.9, (x + offsetX) * CELL));
+          const py = Math.max(radius * 1.7, Math.min(rr * CELL - radius - 12, (y + offsetY) * CELL));
+          window.drawIndoorPerson(peopleLayer, px, py, radius, person, () => {
+            window.showStudioPersonDetail(svg, { ...person, spot: room.name, floor: room.floor_id });
+          });
+        });
+        svg.appendChild(peopleLayer);
+      }
     }
   }
 
@@ -3084,8 +3486,13 @@
 
   function bindSvgEvents() {
     const svg = el("feSvg");
-    if (!svg || svg.dataset.feBound) return;
-    svg.dataset.feBound = "1";
+    if (!svg || floorInteractionBinding?.svg === svg) return;
+    floorInteractionBinding?.controller.abort();
+    state.drag = null;
+    state.pan = null;
+    const controller = new AbortController();
+    floorInteractionBinding = { svg, controller };
+    const { signal } = controller;
 
     svg.addEventListener("wheel", ev => {
       if (state.inRoomInterior) return;
@@ -3139,6 +3546,8 @@
           }
           if (outsideHole) {
             toast("走廊不能穿过楼层外轮廓空白区域。", "err");
+          } else if (!canMoveCorridorTo(floor, rooms, { w, h }, x, y)) {
+            toast("走廊不能与房间重叠。", "err");
           } else {
             const hadCorridors = Array.isArray(floor.corridors) && floor.corridors.length > 0;
             const newId = `cor_${Date.now().toString(36)}`;
@@ -3146,7 +3555,7 @@
             state.selectedCorridorId = newId;
             state.selectedRoomId = null;
             rooms.forEach(r => {
-              if (!r.layout) return;
+              if (!r.layout || isStoredDoorStillValid(floor, r, r.layout)) return;
               const d = computeDoorTowardCorridor(floor, r.layout, [], r);
               if (d) r.door = d;
             });
@@ -3160,7 +3569,6 @@
           }
           state.corridorDraftStart = null;
           state.corridorHoverCell = null;
-          state.drawCorridorMode = false;
           renderAll();
         }
         return;
@@ -3185,6 +3593,7 @@
       if (state.drag) {
         if (!state.drag.moved && Math.hypot(ev.clientX - state.drag.startX, ev.clientY - state.drag.startY) <= 4) return;
         state.drag.moved = true;
+        lastEditableRoomClick = null;
 
         if (state.drag.type === "roomDoor") {
           const { floor, rooms } = getFloorsAndRooms(true);
@@ -3196,22 +3605,24 @@
           return;
         }
         if (state.drag.type === "portal") {
+          if (layoutLocked) return;
           const { floor: portalFloor, rooms: portalRooms, floors: portalFloors } = getFloorsAndRooms(true);
           if (!portalFloor) return;
           const cols = clampInt(portalFloor.grid_cols, DEF_COLS, MIN_COLS, MAX_COLS);
           const rows = clampInt(portalFloor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS);
           const pt = clientToSvg(svg, ev.clientX, ev.clientY, state.vb);
           const portal = state.drag.portalKind === "entrance"
-            ? portalFloor.entrance
+            ? entranceList(portalFloor).find(item => item.id === state.drag.portalId)
             : (portalFloor.stairs || []).find(item => item.id === state.drag.portalId);
           if (!portal) return;
-          const pw = clampInt(portal.w, 1, 1, 4), ph = clampInt(portal.h, 1, 1, 4);
+          const limit = state.drag.portalKind === "entrance" ? 8 : 4;
+           const pw = clampInt(portal.w, 1, 1, limit), ph = clampInt(portal.h, 1, 1, limit);
           let nx = Math.max(0, Math.min(cols - pw, Math.round((pt.x - state.drag.offX) / CELL)));
           let ny = Math.max(0, Math.min(rows - ph, Math.round((pt.y - state.drag.offY) / CELL)));
           const outline = getFloorValidCellSet(portalFloor);
           const occupied = new Set();
           portalRooms.forEach(room => getRoomOccupiedCells(room).forEach(([x, y]) => occupied.add(`${x},${y}`)));
-          const otherPortals = [portalFloor.entrance, ...(portalFloor.stairs || [])].filter(item => item && item !== portal);
+          const otherPortals = [...entranceList(portalFloor), ...(portalFloor.stairs || [])].filter(item => item && item !== portal);
           const fits = (cx, cy) => {
             if (cx < 0 || cy < 0 || cx + pw > cols || cy + ph > rows) return false;
             for (let y = cy; y < cy + ph; y++) for (let x = cx; x < cx + pw; x++) {
@@ -3226,7 +3637,7 @@
             const hits = [];
             for (let y = Math.max(0, ny - 2); y <= ny + 2; y++) for (let x = Math.max(0, nx - 2); x <= nx + 2; x++) {
               if (!fits(x, y)) continue;
-              const edge = entranceWall(x, y, pw, ph, cols, rows, outline, corridors, side);
+              const edge = entranceWall(x, y, pw, ph, cols, rows, outline, corridors, side, pw === ph ? undefined : pw > ph ? "horizontal" : "vertical");
               if (edge) hits.push({ x, y, edge, distance: Math.hypot(x - nx, y - ny) });
             }
             hits.sort((a, b) => a.distance - b.distance);
@@ -3287,7 +3698,7 @@
           if ((nx !== cor.x || ny !== cor.y) && canMoveCorridorTo(floor, rooms, cor, nx, ny)) {
             cor.x = nx; cor.y = ny;
             rooms.forEach(r => {
-              if (!r.layout) return;
+              if (!r.layout || isStoredDoorStillValid(floor, r, r.layout)) return;
               const d = computeDoorTowardCorridor(floor, r.layout, [], r);
               if (d) r.door = d; else delete r.door;
             });
@@ -3326,17 +3737,18 @@
         if (state.inRoomInterior) svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
         else applyFloorViewport(svg);
       }
-    });
+    }, { signal });
 
     const endDragOrPan = () => {
+      if (!state.drag && !state.pan) return;
       const hadMovedDrag = Boolean(state.drag && state.drag.moved);
       state.drag = null;
       state.pan = null;
       svg.classList.remove("fe-panning");
       if (hadMovedDrag) renderAll();
     };
-    window.addEventListener("pointerup", endDragOrPan);
-    window.addEventListener("pointercancel", endDragOrPan);
+    window.addEventListener("pointerup", endDragOrPan, { signal });
+    window.addEventListener("pointercancel", endDragOrPan, { signal });
   }
 
   function renderRoomAttendance(room, isBase) {
@@ -3371,6 +3783,135 @@
       item.append(studioPersonAvatar(row.name, row.ref), detail);
       list.append(item);
     }
+  }
+
+  const layoutGestureBindings = new WeakSet();
+
+  function renderLayoutHandles(svg, floor, rooms) {
+    if (layoutLocked || state.drawCorridorMode || state.relayoutPreview) return;
+    const { rect, item } = layoutTarget(floor, rooms);
+    if (!rect || item.locked || state.selectedPortal) return;
+    const layer = svgEl("g", { class: "fe-resize-handles" });
+    for (const dy of [-1, 0, 1]) for (const dx of [-1, 0, 1]) {
+      if (!dx && !dy) continue;
+      const x = (rect.x + (dx + 1) * rect.w / 2) * CELL;
+      const y = (rect.y + (dy + 1) * rect.h / 2) * CELL;
+      const cursor = dx && dy ? (dx === dy ? "nwse-resize" : "nesw-resize") : (dx ? "ew-resize" : "ns-resize");
+      layer.appendChild(svgEl("rect", {
+        x: x - 4, y: y - 4, width: 8, height: 8, rx: 2, fill: "#fff", stroke: "#2563eb",
+        "stroke-width": 1.5, style: `cursor:${cursor}`, "data-layout-resize": `${dx},${dy}`
+      }));
+    }
+    svg.appendChild(layer);
+  }
+
+  function resizeRect(rect, dx, dy, moveX, moveY, cols, rows, kind) {
+    const min = kind === "room" ? 2 : 1;
+    const left = dx < 0 ? Math.max(0, Math.min(rect.x + rect.w - min, rect.x + moveX)) : rect.x;
+    const top = dy < 0 ? Math.max(0, Math.min(rect.y + rect.h - min, rect.y + moveY)) : rect.y;
+    const right = dx > 0 ? Math.min(cols, Math.max(rect.x + min, rect.x + rect.w + moveX)) : rect.x + rect.w;
+    const bottom = dy > 0 ? Math.min(rows, Math.max(rect.y + min, rect.y + rect.h + moveY)) : rect.y + rect.h;
+    return { x: left, y: top, w: right - left, h: bottom - top };
+  }
+
+  function bindLayoutGestures(svg) {
+    if (layoutGestureBindings.has(svg)) return;
+    layoutGestureBindings.add(svg);
+    let gesture = null, lastClick = null, suppressClick = false;
+    svg.addEventListener("pointerdown", ev => {
+      if (state.inRoomInterior || ev.button !== 0 || gesture || state.drag || state.pan) return;
+      suppressClick = false;
+      const handle = ev.target.closest("[data-layout-resize]");
+      if (!layoutLocked && !handle && (state.drawCorridorMode || ev.target.closest(
+        "[data-room-id], [data-corridor-id], [data-floor-portal], [data-floor-person]"
+      ))) return;
+      const { floor, rooms } = getFloorsAndRooms(Boolean(handle));
+      if (!floor) return;
+      const target = layoutTarget(floor, rooms);
+      if (handle && !target.rect) return;
+      const vb = { ...state.vb };
+      const inv = captureSvgInv(svg);
+      const start = mapClientWithInv(svg, inv, ev.clientX, ev.clientY, vb);
+      gesture = {
+        pointer: ev.pointerId, start, vb, inv, floor, rooms, target,
+        openPerson: ev.target.closest("[data-floor-person]")?.openPerson,
+        portal: ev.target.closest("[data-floor-portal]")?.dataset,
+        clientX: ev.clientX, clientY: ev.clientY, moved: false,
+        roomId: ev.target.closest("[data-room-id]")?.dataset.roomId || null,
+        corridorId: ev.target.closest("[data-corridor-id]")?.dataset.corridorId || null,
+        direction: handle?.dataset.layoutResize.split(",").map(Number)
+      };
+      ev.stopImmediatePropagation();
+      svg.setPointerCapture(ev.pointerId);
+    }, true);
+    svg.addEventListener("pointermove", ev => {
+      const g = gesture;
+      if (!g || ev.pointerId !== g.pointer) return;
+      ev.stopImmediatePropagation();
+      if (!g.moved && Math.hypot(ev.clientX - g.clientX, ev.clientY - g.clientY) < 4) return;
+      g.moved = true;
+      const pt = mapClientWithInv(svg, g.inv, ev.clientX, ev.clientY, g.vb);
+      const dx = pt.x - g.start.x, dy = pt.y - g.start.y;
+      if (!g.direction) {
+        state.vb.x = g.vb.x - dx;
+        state.vb.y = g.vb.y - dy;
+        applyFloorViewport(svg);
+        return;
+      }
+      const rect = resizeRect(g.target.rect, ...g.direction, Math.round(dx / CELL), Math.round(dy / CELL),
+        g.floor.grid_cols || DEF_COLS, g.floor.grid_rows || DEF_ROWS, g.target.kind);
+      const signature = JSON.stringify(rect);
+      if (signature === g.signature) return;
+      g.signature = signature;
+      if (!g.preview?.isConnected) {
+        g.preview = svgEl("rect", { "pointer-events": "none", "stroke-width": 2, "stroke-dasharray": "5 3" });
+        svg.appendChild(g.preview);
+      }
+      g.commit = signature === JSON.stringify(g.target.rect) ? null : planLayoutResize(g.floor, g.rooms, g.target, rect);
+      const valid = Boolean(g.commit) || signature === JSON.stringify(g.target.rect);
+      for (const [name, value] of Object.entries({
+        x: rect.x * CELL, y: rect.y * CELL, width: rect.w * CELL, height: rect.h * CELL,
+        fill: valid ? "rgba(37,99,235,.15)" : "rgba(220,38,38,.13)", stroke: valid ? "#2563eb" : "#dc2626"
+      })) g.preview.setAttribute(name, value);
+    }, true);
+    const finish = ev => {
+      const g = gesture;
+      if (!g || ev.pointerId !== g.pointer) return;
+      gesture = null;
+      ev.stopImmediatePropagation();
+      if (svg.hasPointerCapture(ev.pointerId)) svg.releasePointerCapture(ev.pointerId);
+      g.preview?.remove();
+      suppressClick = g.moved;
+      if (ev.type !== "pointerup") return;
+      if (g.direction) {
+        if (g.commit) { g.commit(); markDirty(); }
+        renderAll();
+        return;
+      }
+      if (g.moved) { lastClick = null; return; }
+      if (g.openPerson) { lastClick = null; g.openPerson(); return; }
+      const doubleClick = g.roomId && lastClick?.id === g.roomId && ev.timeStamp - lastClick.time < 450
+        && Math.hypot(ev.clientX - lastClick.x, ev.clientY - lastClick.y) < 8;
+      state.selectedRoomId = g.roomId;
+      state.selectedCorridorId = g.corridorId;
+      state.selectedPortal = g.portal ? { kind: g.portal.floorPortal, id: g.portal.portalId } : null;
+      delete svg.parentElement.dataset.editSelection;
+      if (doubleClick) {
+        lastClick = null;
+        window.LivingWorldFloorEditor._enterRoom();
+      } else {
+        lastClick = { id: g.roomId, time: ev.timeStamp, x: ev.clientX, y: ev.clientY };
+        renderAll();
+      }
+    };
+    svg.addEventListener("pointerup", finish, true);
+    svg.addEventListener("pointercancel", finish, true);
+    svg.addEventListener("click", ev => {
+      if (suppressClick) { suppressClick = false; ev.stopImmediatePropagation(); }
+    }, true);
+    svg.addEventListener("dblclick", ev => {
+      if (layoutLocked) ev.stopImmediatePropagation();
+    }, true);
   }
 
   function renderAll() {
@@ -3417,6 +3958,7 @@
     if (viewport) viewport.hidden = state.inRoomInterior;
     const back = el("feRoomBack");
     if (back) back.hidden = !state.inRoomInterior;
+    renderLayoutInspector(floor, rooms);
 
     const alertEl = el("feRuleAlerts");
     if (alertEl) {
@@ -3464,7 +4006,7 @@
     const selCor = (floor && Array.isArray(floor.corridors)) ? (floor.corridors.find(c => c.id === state.selectedCorridorId) || null) : null;
     const selPortal = state.selectedPortal && floor
       ? (state.selectedPortal.kind === "roomDoor" ? (selRoom?.door || (selRoom?.layout && computeDoorTowardCorridor(floor, selRoom.layout, [], selRoom)))
-        : state.selectedPortal.kind === "entrance" ? floor.entrance : (floor.stairs || []).find(s => s.id === state.selectedPortal.id))
+        : state.selectedPortal.kind === "entrance" ? entranceList(floor).find(s => s.id === state.selectedPortal.id) : (floor.stairs || []).find(s => s.id === state.selectedPortal.id))
       : null;
     const roomPanel = el("feRoomInspector");
     const corPanel = el("feCorridorInspector");
@@ -3523,11 +4065,11 @@
     if (portalPanel) portalPanel.style.display = (!state.inRoomInterior && selPortal) ? "block" : "none";
     const stage = el("feSvg")?.parentElement;
     const panel = selPortal && !state.inRoomInterior ? portalPanel
-      : selRoom ? (state.inRoomInterior ? furnPanel : roomPanel) : selCor ? corPanel : null;
+      : selRoom ? (state.inRoomInterior ? furnPanel : roomPanel) : selCor ? corPanel : floor ? el("feLayoutInspector") : null;
     const selection = panel ? [state.mode, floor?.id, panel.id, selRoom?.id, selCor?.id, state.selectedPortal?.id, state.selectedFurnId].join("/") : "";
     if (stage && stage.dataset.editSelection !== selection) {
       stage.dataset.editSelection = selection;
-      if (panel) window.showStudioDrawer(stage, [panel, el("feQuickSave")], "平面图编辑");
+      if (panel) window.showStudioDrawer(stage, [...new Set([panel, el("feLayoutInspector"), el("feQuickSave")])], "平面图编辑");
       else {
         const drawer = stage.querySelector(".studio-edit-drawer.is-open");
         if (drawer && !drawer.contains(el("feSvgPeople"))) drawer.closeEditor();
@@ -3542,6 +4084,11 @@
         kind.querySelector('option[value="entrance"]').disabled = !isEntrance;
       }
       if (w) w.value = String(selPortal.w || 1); if (h) h.value = String(selPortal.h || 1);
+      const exterior = state.selectedPortal.kind === "entrance";
+      el("fePortalName").value = selPortal.label || "";
+      el("fePortalSpan").value = String(selPortal.span || 1);
+      el("fePortalSpanRow").hidden = !exterior;
+      el("fePortalDelete").hidden = state.selectedPortal.kind === "roomDoor";
       if (o) o.value = selPortal.orientation || (selPortal.side ? (["left", "right"].includes(selPortal.side) ? "vertical" : "horizontal") : ((selPortal.w || 1) >= (selPortal.h || 1) ? "horizontal" : "vertical"));
     }
 
@@ -3561,9 +4108,16 @@
       const suggestions = el("feRoomSuggestions");
       if (suggestions) suggestions.textContent = suggested.length ? `推荐家具 · ${[...new Set(suggested)].slice(0, 6).join("、")}` : "推荐家具 · 沙发、茶几、绿植、立灯";
       el("feRmName").value = selRoom.name || "";
+      const fields = el("feRmSemantics");
+      if (fields && (fields.dataset.roomId !== selRoom.id || !fields.contains(document.activeElement))) {
+        fields.dataset.roomId = selRoom.id;
+        window.LivingWorldRooms.mountFields(fields, selRoom, window.pack?.world_config?.roster || [], values => {
+          if (values.room_owner_mode === "roster" && !values.room_owner_name) return;
+          Object.assign(selRoom, values);
+          markDirty();
+        });
+      }
       el("feRmNoise").value = inferNoiseLevel(selRoom);
-      el("feRmW").value = String((selRoom.layout && selRoom.layout.w) || selRoom.w || 3);
-      el("feRmH").value = String((selRoom.layout && selRoom.layout.h) || selRoom.h || 3);
       el("feRmImg").value = selRoom.image_ref || "";
       el("feRmLocked").checked = Boolean(selRoom.locked);
       renderShapePainter(selRoom);
@@ -3642,13 +4196,16 @@
           <div class="toolbar">
             <button type="button" onclick="window.LivingWorldFloorEditor._addFloor(false)">+ 地上层</button>
             <button type="button" onclick="window.LivingWorldFloorEditor._addFloor(true)">+ 地下层</button>
+            <button type="button" id="feLayoutLockBtn" class="warn-btn" aria-pressed="true" onclick="window.LivingWorldFloorEditor._toggleLayoutLock()">🔒 锁定布局</button>
             <button type="button" id="feDrawCorridorBtn" onclick="window.LivingWorldFloorEditor._toggleCorridor()">绘制走廊</button>
-            <button type="button" onclick="window.LivingWorldFloorEditor._setEntrance()">设一楼入户门</button>
-            <button type="button" onclick="window.LivingWorldFloorEditor._toggleStair()">放/移楼梯</button>
+            <button type="button" onclick="window.LivingWorldFloorEditor._setEntrance()">添加出入口</button>
+            <button type="button" onclick="window.LivingWorldFloorEditor._toggleStair()">添加楼梯</button>
+            <button type="button" onclick="window.LivingWorldFloorEditor._toggleStair('elevator')">添加电梯</button>
             <button type="button" onclick="window.LivingWorldFloorEditor.autoPlace()">自动补摆</button>
             <button type="button" id="feSmartRelayoutBtn" class="warn-btn" onclick="window.LivingWorldFloorEditor.previewRelayout()">智能重排</button>
             <label class="studio-people-toggle"><input type="checkbox" id="feShowPeople" data-studio-people checked onchange="setStudioPeople(this.checked)" /> 显示 NPC</label>
             <button type="button" id="feCloseBuildingBtn" style="display:none;" onclick="window.LivingWorldFloorEditor._closeBuildingEditor()">收起楼层</button>
+            <button type="button" id="feRoomBack" class="fe-room-back" hidden onclick="window.LivingWorldFloorEditor._exitRoom()">← 返回楼层</button>
             <details class="studio-more">
               <summary>⚙ 更多工具 ▾</summary>
               <div class="studio-more-panel">
@@ -3662,7 +4219,12 @@
           </div>
         </div>
         <div id="feFloorTabs" class="fe-floor-tabs"></div>
-        <button type="button" id="feRoomBack" hidden onclick="window.LivingWorldFloorEditor._exitRoom()">返回楼层</button>
+        <dialog id="feFurnitureReplaceDialog" aria-label="替换家具">
+          <form method="dialog">
+            <p></p>
+            <div class="toolbar"><button value="cancel" autofocus>取消</button><button class="primary" value="apply">应用</button></div>
+          </form>
+        </dialog>
         <div id="feViewportTools" class="toolbar fe-viewport-tools">
           <button type="button" aria-label="放大" onclick="window.LivingWorldFloorEditor.zoom(1.25)">+</button>
           <button type="button" aria-label="缩小" onclick="window.LivingWorldFloorEditor.zoom(0.8)">−</button>
@@ -3697,7 +4259,7 @@
           <div>
             <div class="fe-stage"><svg id="feSvg" class="fe-svg" style="touch-action:none;"></svg></div>
             <div class="hint" style="margin-top:6px;">
-              提示：按住房间或走廊即可拖动；点击走廊可改名或删除；双击房间进入室内，可按住拖拽俯视家具并自动避让房门。
+              锁定时拖动画布平移，解锁后可移动或缩放房间和走廊。点击空白查看本层画幅，双击房间进入室内。
             </div>
             <div id="feUnplacedBox" class="unplaced-chips" style="margin-top:6px;"></div>
           </div>
@@ -3706,6 +4268,18 @@
               <button type="button" class="success" onclick="savePackToServer(false)">保存世界包</button>
             </div>
             <section id="feSvgPeople" class="card studio-people-panel" hidden aria-live="polite"></section>
+            <section id="feLayoutInspector" class="card" hidden>
+              <h3 id="feLayoutHeading">平面图编辑</h3>
+              <label for="feFloorMaterial">地板材质</label>
+              <select id="feFloorMaterial" onchange="window.LivingWorldFloorEditor._setFloorMaterial(this.value)"></select>
+              <div id="feLayoutSize">
+                <div class="row">
+                  <div><label for="feLayoutWidth">宽度（格）</label><input id="feLayoutWidth" type="number" step="1" /></div>
+                  <div><label for="feLayoutHeight">高度（格）</label><input id="feLayoutHeight" type="number" step="1" /></div>
+                </div>
+                <button type="button" onclick="window.LivingWorldFloorEditor._applyLayoutSize()">应用尺寸</button>
+              </div>
+            </section>
             <div id="feCorridorInspector" class="card" style="display:none; margin-bottom:0;">
               <h3><span>选中走廊属性</span></h3>
               <label>走廊名称</label>
@@ -3718,6 +4292,9 @@
             </div>
             <div id="fePortalInspector" class="card" style="display:none; margin-bottom:0;">
               <h3><span>门 / 楼梯属性</span></h3>
+              <label>名称</label><input id="fePortalName" type="text" />
+              <div id="fePortalSpanRow"><label>出入口宽度（格）</label><input id="fePortalSpan" type="number" min="1" max="8" /></div>
+              <button id="fePortalDelete" type="button" onclick="window.LivingWorldFloorEditor._deletePortal()">删除选中门梯</button>
               <div class="row"><div><label>宽度（格）</label><input id="fePortalW" type="number" min="1" max="4" /></div><div><label>高度（格）</label><input id="fePortalH" type="number" min="1" max="4" /></div></div>
               <div style="display:flex; gap:4px; flex-wrap:wrap; margin:6px 0;">
                 <button type="button" style="font-size:11px; padding:3px 6px;" onclick="window.LivingWorldFloorEditor._quickPortalSize(1,1)">1×1</button>
@@ -3741,17 +4318,13 @@
               <div id="feRoomSuggestions" class="hint" style="margin:5px 0;"></div>
               <button type="button" onclick="window.LivingWorldFloorEditor._designRoomOneClick()">✨ 一键设计本房</button>
               <input id="feRmName" onchange="window.LivingWorldFloorEditor._updateRoomProp('name', this.value)" />
+              <div id="feRmSemantics"></div>
               <label>噪音分区属性</label>
               <select id="feRmNoise" onchange="window.LivingWorldFloorEditor._updateRoomProp('noise_level', this.value)">
                 <option value="quiet">安静休息区</option>
                 <option value="normal">常规生活区</option>
                 <option value="noisy">高噪动力工坊区</option>
               </select>
-              <div class="row">
-                <div><label>外接宽 · 格</label><input id="feRmW" type="number" min="1" max="12" /></div>
-                <div><label>外接高 · 格</label><input id="feRmH" type="number" min="1" max="10" /></div>
-              </div>
-              <button type="button" style="margin-top:6px;" onclick="window.LivingWorldFloorEditor._applyRoomSize()">应用尺寸</button>
               <label>编辑占地形状</label>
               <div id="feShapePainterBox"></div>
               <label>房间贴图引用</label>
@@ -3763,7 +4336,7 @@
               </div>
             </div>
             <div id="feFurnInspector" class="card" style="display:none; margin-bottom:0;">
-              <h3><span>家具 <small id="feFurnRoomLabel" style="font-weight:400; color:var(--muted); font-size:12px;"></small></span><button type="button" onclick="window.LivingWorldFloorEditor._exitRoom()">返回楼层</button></h3>
+              <h3><span>家具 <small id="feFurnRoomLabel" style="font-weight:400; color:var(--muted); font-size:12px;"></small></span></h3>
               <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
                 <button type="button" class="primary" style="flex:1; font-weight:700;" onclick="window.LivingWorldFloorEditor._designRoomOneClick(false)">✨ 一键设计本房</button>
                 <button type="button" onclick="window.LivingWorldFloorEditor._designRoomOneClick(true)" title="换一套家具摆法与时代风格">🎲 换一套摆法</button>
@@ -3805,13 +4378,13 @@
                 <canvas id="feFurnTilePreview" width="180" height="36" style="margin-top:2px; border-radius:4px; border:1px solid var(--border); display:block; width:100%; height:36px;"></canvas>
               </div>
               <div id="feFurnPresetSection" style="display:none;">
-                <div style="font-size:11.5px; font-weight:700; color:var(--primary); text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px;">本房间推荐</div>
-                <div class="unplaced-chips" id="feFurnPresets" style="max-height:84px; overflow-y:auto;"></div>
+                <div style="font-size:11.5px; font-weight:700; color:var(--primary); text-transform:uppercase; letter-spacing:.04em; margin-bottom:6px;">本房间推荐</div>
+                <div class="unplaced-chips fe-furn-presets" id="feFurnPresets"></div>
               </div>
-              <div style="font-size:11.5px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin:8px 0 4px;">家具目录</div>
+              <div style="font-size:11.5px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin:10px 0 6px;">家具目录</div>
               <div style="margin-bottom:6px;"><input id="feFurnSearch" placeholder="搜索家具…" style="width:100%; padding:5px 8px; font-size:12px;" oninput="window.LivingWorldFloorEditor._filterFurniture(this.value)" /></div>
               <div style="margin-bottom:6px;"><select id="feFurnCategoryPicker" style="width:100%; font-size:12px;" onchange="window.LivingWorldFloorEditor._switchFurnCategory(this.value)"></select></div>
-              <div id="feFurnCatalogList" style="max-height:220px; overflow-y:auto; display:flex; flex-wrap:wrap; gap:5px; padding:4px 0;"></div>
+              <div id="feFurnCatalogList" class="fe-furn-catalog-list"></div>
               <div style="font-size:11.5px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin:10px 0 4px;">自定义家具</div>
               <div style="display:flex; gap:5px; flex-wrap:wrap; align-items:flex-end;">
                 <div><label style="font-size:11px;">名称</label><input id="feCustomFurnName" style="width:88px;" placeholder="名称" /></div>
@@ -4047,7 +4620,7 @@
     renderAll();
   }
 
-  function designSingleRoomOneClick(altPattern = false) {
+  async function designSingleRoomOneClick(altPattern = false) {
     const { floor, rooms } = getFloorsAndRooms(true);
     const rm = rooms.find(r => r.id === state.selectedRoomId);
     if (!rm) return toast("请先进入一间房。", "info");
@@ -4061,6 +4634,9 @@
     let items = matched.length
       ? matched.flatMap(g => g.items).slice(0, 6)
       : [{ kind: "sofa", name: "沙发", w: 3, h: 2 }, { kind: "coffee-table", name: "茶几", w: 2, h: 1 }, { kind: "plant", name: "绿植", w: 1, h: 1 }, { kind: "lamp", name: "立灯", w: 1, h: 1 }];
+    if (window.LivingWorldRooms.roomFunction(rm) === "entryway") {
+      items = [{ kind: "cabinet", name: "收纳柜", w: 2, h: 1 }, { kind: "chair", name: "换鞋凳", w: 1, h: 1 }];
+    }
     if (state.designPatternIdx === 1) items = [...items].reverse();
     else if (state.designPatternIdx === 2 && items.length > 2) items = [items[1], items[0], ...items.slice(2), { kind: "rug", name: "地毯", w: 2, h: 2 }];
     if (!items.some(i => i.kind === "lamp")) items.push({ kind: "lamp", name: "立灯", w: 1, h: 1 });
@@ -4128,7 +4704,17 @@
     if (!nextFurns.length || nextFurns.some(f => !canPlaceFurniture(metrics, nextFurns, f, f.x, f.y, f.rot, f.id).ok)) {
       return toast("净空不足，未生成新方案，已保留现有家具。", "info");
     }
-    if (rm.furniture?.length && !window.confirm(`将用 ${nextFurns.length} 件新家具替换「${rm.name}」的现有家具。是否应用？`)) return;
+    if (rm.furniture?.length) {
+      const dialog = el("feFurnitureReplaceDialog");
+      if (dialog.open) return;
+      const previous = JSON.stringify(rm.furniture);
+      dialog.querySelector("p").textContent = `将用 ${nextFurns.length} 件新家具替换「${rm.name}」的现有家具。`;
+      dialog.returnValue = "";
+      const closed = new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+      dialog.showModal();
+      await closed;
+      if (dialog.returnValue !== "apply" || !getFloorsAndRooms().rooms.includes(rm) || JSON.stringify(rm.furniture) !== previous) return;
+    }
     rm.furniture = nextFurns;
     state.selectedFurnId = nextFurns[0] ? nextFurns[0].id : null;
     markDirty();
@@ -4145,10 +4731,14 @@
       grid_rows: clampInt(floor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS),
       shape_cells: floor.shape_cells || null,
       entrance: floor.entrance || null,
+      entrances: entranceList(floor),
       stairs: floor.stairs || [],
-      corridors: (floor.corridors || []).map(c => ({ id: c.id, label: c.label, x: c.x, y: c.y, w: c.w, h: c.h })),
+      floor_material: floor.floor_material,
+      corridors: (floor.corridors || []).map(c => ({ id: c.id, label: c.label, x: c.x, y: c.y, w: c.w, h: c.h, floor_material: c.floor_material })),
       rooms: (rooms || []).map(r => ({
         id: r.id, name: r.name, locked: Boolean(r.locked),
+        room_function: r.room_function, room_owner_mode: r.room_owner_mode, room_owner_name: r.room_owner_name,
+        floor_material: r.floor_material,
         w: r.w, h: r.h, layout: r.layout || null,
         shape_cells: r.shape_cells || null,
         furniture: r.furniture || []
@@ -4165,9 +4755,14 @@
     const seenIds = new Set();
     const errors = [];
     const skippedLocked = [];
-    const cols = clampInt(floor.grid_cols, DEF_COLS, MIN_COLS, MAX_COLS);
-    const rows = clampInt(floor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS);
-    const validOutline = getFloorValidCellSet(floor);
+    const normalizeMaterial = window.LivingWorldIndoorStyles.normalizeMaterial;
+    const floorMaterial = Object.hasOwn(parsed, "floor_material") ? normalizeMaterial(parsed.floor_material) : undefined;
+    const cols = clampInt(parsed.grid_cols ?? floor.grid_cols, DEF_COLS, MIN_COLS, MAX_COLS);
+    const rows = clampInt(parsed.grid_rows ?? floor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS);
+    const validOutline = getFloorValidCellSet({ ...floor, grid_cols: cols, grid_rows: rows });
+    for (const item of [...entranceList(floor), floor.awning, ...(floor.stairs || [])].filter(Boolean)) {
+      if (item.x + (item.w || 1) > cols || item.y + (item.h || 1) > rows) errors.push("新画幅无法容纳现有门梯或遮阳篷。");
+    }
     const updates = [];
 
     const nextCorridors = JSON.parse(JSON.stringify(Array.isArray(floor.corridors) ? floor.corridors : []));
@@ -4193,6 +4788,7 @@
           }
         }
         const cleanCor = { ...nc, x: cx, y: cy, w: cw, h: ch };
+        if (Object.hasOwn(nc, "floor_material")) cleanCor.floor_material = normalizeMaterial(nc.floor_material);
         if (nc.id && corIdx.has(nc.id)) nextCorridors[corIdx.get(nc.id)] = { ...nextCorridors[corIdx.get(nc.id)], ...cleanCor };
         else {
           if (!cleanCor.id) cleanCor.id = `cor_imp_${cIdx + 1}_${Date.now().toString(36)}`;
@@ -4211,6 +4807,9 @@
       const target = byId.get(item.id);
       if (!target) { errors.push(`未知房间 id: ${item.id}（不会新增未匹配项目）`); return; }
       if (target.locked) { skippedLocked.push(target.name); return; }
+      const roomFields = Object.fromEntries(window.LivingWorldRooms.roomFields.filter(field => Object.hasOwn(item, field)).map(field => [field, item[field]]));
+      const roomError = window.LivingWorldRooms.validateRoomFields({ ...target, ...roomFields });
+      if (roomError) { errors.push(`房间「${target.name}」${roomError}`); return; }
       if (item.name && nameToId.has(String(item.name).trim()) && nameToId.get(String(item.name).trim()) !== item.id) {
         errors.push(`存在同名不同 ID 的房间「${item.name}」`);
         return;
@@ -4253,17 +4852,20 @@
         const ns = normalizeShapeCells(candShape, nw, nh);
         if (ns) simR.shape_cells = ns; else delete simR.shape_cells;
       }
-      updates.push({ targetId: target.id, lay, hasLayoutField, nw, nh, candShape, hasShape: ("shape_cells" in item) });
+      updates.push({ targetId: target.id, lay, hasLayoutField, nw, nh, candShape, hasShape: ("shape_cells" in item), roomFields,
+        material: Object.hasOwn(item, "floor_material") ? normalizeMaterial(item.floor_material) : undefined });
     });
 
     const occMap = new Map();
     nextCorridors.forEach(cor => {
+      if (cor.x + cor.w > cols || cor.y + cor.h > rows) errors.push(`走廊「${cor.label || "走廊"}」超出新画幅。`);
       for (let y = cor.y; y < cor.y + cor.h; y++) {
         for (let x = cor.x; x < cor.x + cor.w; x++) occMap.set(`${x},${y}`, `走廊(${cor.label || "走廊"})`);
       }
     });
     simRooms.forEach(sr => {
       if (!sr.layout) return;
+      if (sr.layout.x + sr.layout.w > cols || sr.layout.y + sr.layout.h > rows) errors.push(`房间「${sr.name}」超出新画幅。`);
       for (const [cx, cy] of getRoomOccupiedCells(sr)) {
         const key = `${cx},${cy}`;
         if (validOutline && !validOutline.has(key)) {
@@ -4280,7 +4882,7 @@
 
     return {
       ok: errors.length === 0, errors, skippedLocked, mergedCorCount, updates,
-      nextCorridors: Array.isArray(parsed.corridors) ? nextCorridors : null, filename
+      nextCorridors: Array.isArray(parsed.corridors) ? nextCorridors : null, floorMaterial, cols, rows, filename
     };
   }
 
@@ -4296,10 +4898,11 @@
         if (!plan.ok) {
           state.importPreview = null;
           renderAll();
-          alert(`⚠️ 局部导入预览检测到冲突，已阻止修改本层草稿：\n• ${plan.errors.join("\n• ")}`);
+          toast(`局部导入有冲突：${plan.errors.join("；")}`, "err");
           return;
         }
-        if (!plan.updates.length && !plan.mergedCorCount) {
+        if (!plan.updates.length && !plan.mergedCorCount && plan.floorMaterial === undefined
+          && !Object.hasOwn(parsed, "grid_cols") && !Object.hasOwn(parsed, "grid_rows")) {
           return toast("未检测到可更新的未锁定房间或走廊。", "info");
         }
         const lockNote = plan.skippedLocked.length ? ` ｜ 跳过锁定 ${plan.skippedLocked.length} 间` : "";
@@ -4312,7 +4915,7 @@
         renderAll();
         toast("局部导入校验通过，请在上方确认写入草稿。", "info");
       } catch (err) {
-        alert("解析局部楼层 JSON 失败：" + err);
+        window.studioAlert("解析局部楼层 JSON 失败：" + err);
       }
     };
     reader.readAsText(file, "utf-8");
@@ -4320,6 +4923,25 @@
   }
 
   window.LivingWorldFloorEditor = {
+    getRoomInteriorMetrics,
+    _toggleLayoutLock: () => {
+      layoutLocked = !layoutLocked;
+      state.drag = null;
+      state.pan = null;
+      lastEditableRoomClick = null;
+      state.drawCorridorMode = false;
+      state.corridorDraftStart = null;
+      state.corridorHoverCell = null;
+      renderAll();
+    },
+    _setFloorMaterial: value => {
+      const { floor, rooms } = getFloorsAndRooms(true);
+      if (!floor) return;
+      layoutTarget(floor, rooms).item.floor_material = window.LivingWorldIndoorStyles.normalizeMaterial(value);
+      markDirty();
+      renderAll();
+    },
+    _applyLayoutSize: applyLayoutSize,
     resetOnPackSwitch: () => {
       state.mode = "base"; state.floorIdx = 0; state.selectedRoomId = null;
       state.inRoomInterior = false; state.relayoutPreview = null; state.importPreview = null;
@@ -4346,7 +4968,7 @@
       const { floors, rooms, isBase } = getFloorsAndRooms();
       renderRoomAttendance(rooms.find(room => room.id === state.selectedRoomId), isBase);
       floorPeople(floors, isBase);
-      if (!state.drag && !state.pan && !state.inRoomInterior) renderSvg();
+      if (!state.drag && !state.pan) renderSvg();
     },
     zoom: zoomFloor,
     fit: () => { fitFloorViewBox(); renderSvg(); },
@@ -4387,7 +5009,7 @@
       if (calcFloorSnapshot(roCtx.floor, roCtx.rooms) !== pre.snapshotBefore) {
         state.importPreview = null;
         renderAll();
-        alert("⚠️ 检测到预览生成后当前楼层已被修改，旧预览已自动作废，请重新预览。");
+        toast("当前楼层已修改，请重新预览导入。", "err");
         return;
       }
       const { floor, rooms } = getFloorsAndRooms(true);
@@ -4395,7 +5017,7 @@
       if (!recheck.ok) {
         state.importPreview = null;
         renderAll();
-        alert(`⚠️ 二次复检检测到冲突，已阻止写入：\n• ${recheck.errors.join("\n• ")}`);
+        toast(`导入有冲突：${recheck.errors.join("；")}`, "err");
         return;
       }
       const roomById = new Map(rooms.map(r => [r.id, r]));
@@ -4410,10 +5032,20 @@
           tgt.layout = { ...tgt.layout, w: u.nw, h: u.nh };
         }
         tgt.w = u.nw; tgt.h = u.nh;
+        if (u.material !== undefined) tgt.floor_material = u.material;
+        Object.assign(tgt, u.roomFields);
         const ns = normalizeShapeCells(u.hasShape ? u.candShape : tgt.shape_cells, u.nw, u.nh);
         if (ns) tgt.shape_cells = ns; else delete tgt.shape_cells;
       });
       if (Array.isArray(recheck.nextCorridors)) floor.corridors = recheck.nextCorridors;
+      if (recheck.floorMaterial !== undefined) floor.floor_material = recheck.floorMaterial;
+      if (Object.hasOwn(pre.parsedData, "grid_cols") || Object.hasOwn(pre.parsedData, "grid_rows")) {
+        floor.grid_cols = recheck.cols;
+        floor.grid_rows = recheck.rows;
+        const shape = normalizeShapeCells(floor.shape_cells, recheck.cols, recheck.rows);
+        if (shape) floor.shape_cells = shape; else delete floor.shape_cells;
+        fitFloorViewBox();
+      }
       rooms.forEach(rm => {
         if (!rm.layout) { delete rm.door; return; }
         const door = computeDoorTowardCorridor(floor, rm.layout, [], rm);
@@ -4469,9 +5101,6 @@
     _setEntrance: () => {
       const roCtx = getFloorsAndRooms(false);
       if (!roCtx.floor) return;
-      if (clampInt(roCtx.floor.level, 1, -10, 99) !== 1) {
-        return toast("主入户大门只能设置在一楼，请先切回 1 层。", "err");
-      }
       const cols = clampInt(roCtx.floor.grid_cols, DEF_COLS, MIN_COLS, MAX_COLS);
       const rows = clampInt(roCtx.floor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS);
       const validOutline = getFloorValidCellSet(roCtx.floor);
@@ -4482,6 +5111,7 @@
       const dirs = [["left", -1, 0], ["bottom", 0, 1], ["right", 1, 0], ["top", 0, -1]];
       for (const k of corSet) {
         const [cx, cy] = k.split(",").map(Number);
+        if ([...entranceList(roCtx.floor), ...(roCtx.floor.stairs || [])].some(p => cx >= p.x && cx < p.x + (p.w || 1) && cy >= p.y && cy < p.y + (p.h || 1))) continue;
         for (const [side, dx, dy] of dirs) {
           if (isOut(cx + dx, cy + dy)) { picked = { x: cx, y: cy, side, label: "主入户大门" }; break; }
         }
@@ -4491,29 +5121,45 @@
         return toast("找不到紧贴 1 层有效轮廓外沿的走廊格，无法设置主入户大门；请先在楼层边缘绘制走廊。", "err");
       }
       const { floor } = getFloorsAndRooms(true);
-      floor.entrance = picked;
+      picked = { ...picked, id: `en_${Date.now().toString(36)}`, span: 1, w: 1, h: 1 };
+      floor.entrances = [...entranceList(floor), picked];
+      floor.entrance = floor.entrances[0];
+      state.selectedPortal = { kind: "entrance", id: picked.id };
       markDirty();
       renderAll();
       toast(`已在 1 层外沿 (${picked.x},${picked.y}) 设定朝外主入户大门。`, "ok");
     },
-    _toggleStair: () => {
-      const { floor } = getFloorsAndRooms(true);
+    _toggleStair: (kind = "stairs") => {
+      const { floor, rooms } = getFloorsAndRooms(true);
       if (!floor) return;
-      if (Array.isArray(floor.stairs) && floor.stairs.length) {
-        floor.stairs = [];
-        toast("已移除本层楼梯标记。", "info");
-      } else {
-        const cor = (floor.corridors && floor.corridors[0]) || { x: 0, y: Math.floor((floor.grid_rows || DEF_ROWS) / 2), w: 1, h: 1 };
-        const sx = cor.x + Math.floor(Math.max(0, (cor.w || 1) - 1) / 2);
-        const sy = cor.y + Math.floor(Math.max(0, (cor.h || 1) - 1) / 2);
-        floor.stairs = [{ id: `st_${Date.now().toString(36)}`, x: sx, y: sy, label: "楼梯" }];
-        toast(`已在走廊内 (${sx},${sy}) 绑定楼梯。`, "ok");
-      }
+      const blocked = new Set(rooms.flatMap(r => getRoomOccupiedCells(r).map(c => c.join(","))));
+      const cell = [...getValidCorridorCellSet(floor)].find(c => {
+        const [x,y] = c.split(",").map(Number);
+        return !blocked.has(c) && ![...entranceList(floor), ...(floor.stairs || [])].some(p => x >= p.x && x < p.x + (p.w || 1) && y >= p.y && y < p.y + (p.h || 1));
+      });
+      if (!cell) return toast("没有空闲走廊格。", "err");
+      const [x,y] = cell.split(",").map(Number);
+      const id = `st_${Date.now().toString(36)}`;
+      floor.stairs = [...(floor.stairs || []), { id, x, y, w: 1, h: 1, kind, label: kind === "elevator" ? "电梯" : "楼梯" }];
+      state.selectedPortal = { kind: "stairs", id };
       markDirty();
       renderAll();
     },
+    _deletePortal: () => {
+      const { floor } = getFloorsAndRooms(true);
+      const selected = state.selectedPortal;
+      if (!floor || !selected || selected.kind === "roomDoor") return;
+      if (selected.kind === "entrance") {
+        floor.entrances = entranceList(floor).filter(p => p.id !== selected.id);
+        if (floor.entrances.length) floor.entrance = floor.entrances[0];
+        else delete floor.entrance;
+      } else floor.stairs = (floor.stairs || []).filter(p => p.id !== selected.id);
+      state.selectedPortal = null;
+      markDirty(); renderAll();
+    },
     _toggleCorridor: () => {
       if (state.inRoomInterior) return toast("请先返回楼层平面图再绘制走廊。", "info");
+      layoutLocked = false;
       state.drawCorridorMode = !state.drawCorridorMode;
       state.corridorDraftStart = null;
       state.corridorHoverCell = null;
@@ -4626,17 +5272,20 @@
         return;
       }
       const portal = state.selectedPortal.kind === "entrance"
-        ? floor.entrance
+        ? entranceList(floor).find(item => item.id === state.selectedPortal.id)
         : (floor.stairs || []).find(item => item.id === state.selectedPortal.id);
       if (!portal) return;
-      const w = clampInt(el("fePortalW").value, portal.w || 1, 1, 4);
-      const h = clampInt(el("fePortalH").value, portal.h || 1, 1, 4);
+      const exterior = state.selectedPortal.kind === "entrance";
+      const span = clampInt(el("fePortalSpan").value, portal.span || 1, 1, 8);
+      const vertical = ["left", "right"].includes(portal.side);
+      const w = exterior ? (vertical ? 1 : span) : clampInt(el("fePortalW").value, portal.w || 1, 1, 4);
+      const h = exterior ? (vertical ? span : 1) : clampInt(el("fePortalH").value, portal.h || 1, 1, 4);
       const orientation = el("fePortalOrientation").value === "vertical" ? "vertical" : "horizontal";
       const cols = clampInt(floor.grid_cols, DEF_COLS, MIN_COLS, MAX_COLS), rows = clampInt(floor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS);
       const x = Number(portal.x), y = Number(portal.y);
       const outline = getFloorValidCellSet(floor);
       const occupied = new Set(rooms.flatMap(room => getRoomOccupiedCells(room).map(([rx, ry]) => `${rx},${ry}`)));
-      const otherPortals = [floor.entrance, ...(floor.stairs || [])].filter(item => item && item !== portal);
+      const otherPortals = [...entranceList(floor), ...(floor.stairs || [])].filter(item => item && item !== portal);
       for (let gy = y; gy < y + h; gy++) {
         for (let gx = x; gx < x + w; gx++) {
           const key = `${gx},${gy}`;
@@ -4658,6 +5307,11 @@
       portal.kind = state.selectedPortal.kind === "entrance"
         ? "entrance" : (el("fePortalKind").value === "elevator" ? "elevator" : "stairs");
       portal.w = w; portal.h = h; portal.orientation = orientation;
+      portal.label = el("fePortalName").value.trim() || (exterior ? "入户门" : portal.kind === "elevator" ? "电梯" : "楼梯");
+      if (exterior) {
+        portal.span = span;
+        floor.entrance = entranceList(floor)[0];
+      }
       markDirty(); renderAll();
     },
     _triggerLocalImport: () => { const f = el("feLocalImportFile"); if (f) f.click(); },
@@ -4666,9 +5320,15 @@
       if (!floor) return;
       const out = {
         floor_id: floor.id, floor_name: floor.name, level: floor.level,
+        floor_material: floor.floor_material,
+        grid_cols: floor.grid_cols, grid_rows: floor.grid_rows,
         corridors: floor.corridors || [],
+        entrances: entranceList(floor),
+        stairs: floor.stairs || [],
         rooms: rooms.map(r => ({
           id: r.id, name: r.name, w: r.w, h: r.h, layout: r.layout || null,
+          room_function: r.room_function || "auto", room_owner_mode: r.room_owner_mode || "public", room_owner_name: r.room_owner_name || "",
+          floor_material: r.floor_material,
           ...(r.shape_cells ? { shape_cells: r.shape_cells } : {})
         }))
       };
@@ -4677,7 +5337,16 @@
       const a = document.createElement("a"); a.href = url; a.download = `floor_${floor.id}.json`; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
-    _enterRoom: () => { state.inRoomInterior = true; renderAll(); },
+    _enterRoom: () => {
+      const { floor, rooms } = getFloorsAndRooms();
+      const room = rooms.find(item => item.id === state.selectedRoomId);
+      if (!room) return;
+      const { rc, rr } = getRoomInteriorMetrics(floor, room);
+      state.roomVb = { x: 0, y: 0, w: rc * CELL, h: rr * CELL };
+      state.selectedPortal = null;
+      state.inRoomInterior = true;
+      renderAll();
+    },
     _exitRoom: () => { state.inRoomInterior = false; state.selectedFurnId = null; renderAll(); },
     _addCustomFurn: () => {
       const name = (el("feCustomFurnName") && el("feCustomFurnName").value || "").trim();
@@ -4734,31 +5403,6 @@
       if (!Object.keys(rm.appearance).length) delete rm.appearance;
       // 刷新家具面板内的 canvas 预览
       if (state.inRoomInterior) refreshFurnTilePreview(rm);
-      markDirty();
-      renderAll();
-    },
-    _applyRoomSize: () => {
-      const { floor, rooms } = getFloorsAndRooms(true);
-      const rm = rooms.find(r => r.id === state.selectedRoomId);
-      if (!rm) return;
-      const nw = clampInt(el("feRmW").value, rm.w || 3, 1, 12), nh = clampInt(el("feRmH").value, rm.h || 3, 1, 10);
-      const bad = checkFurnitureInsideRoom(rm, nw, nh, rm.shape_cells);
-      if (bad.length) return alert(`⚠️ 更改尺寸会让以下家具落在房间外：\n${bad.join("、")}\n\n已保留原尺寸。`);
-      if (rm.layout && floor) {
-        const lay = { ...rm.layout, w: nw, h: nh };
-        const shape = normalizeShapeCells(rm.shape_cells, nw, nh);
-        if (!isCellsFree(floor, rooms, getRoomOccupiedCells(rm, lay, shape), rm.id)) {
-          return toast("新尺寸越出轮廓或与走廊/房间重叠。", "err");
-        }
-        if (hasNoiseConflict(rm, lay, rooms)) {
-          return toast("新尺寸会与对立噪音区共墙相邻（违反动静隔离）。", "err");
-        }
-        rm.layout = lay;
-        if (shape) rm.shape_cells = shape; else delete rm.shape_cells;
-        const d = computeDoorTowardCorridor(floor, rm.layout, [], rm);
-        if (d) rm.door = d; else delete rm.door;
-      }
-      rm.w = nw; rm.h = nh;
       markDirty();
       renderAll();
     },

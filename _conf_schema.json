@@ -194,6 +194,18 @@
     "description": "航线决策、四季气候与动态随机生态",
     "type": "object",
     "items": {
+      "enable_ai_daily_schedule": {
+        "description": "启用原生 AI 细腻日程生成",
+        "type": "bool",
+        "default": true,
+        "hint": "独立运行或陪伴缺档时，由工坊指定模型或宿主默认模型生成全天日程；已有有效陪伴日程时不重复调用。"
+      },
+      "daily_schedule_count": {
+        "description": "每日日程目标条数（6–16 条）",
+        "type": "int",
+        "default": 10,
+        "hint": "默认 10 条，同时作用于原生 AI 日程与规则模板，不改变陪伴日程条数。"
+      },
       "enable_dynamic_travel": {
         "description": "启用动态地图与住所/外出随机生态",
         "type": "bool",
@@ -270,11 +282,11 @@
         "default": true
       },
       "daily_roster_size": {
-        "description": "每日主要露面人物池数量（1~20）",
+        "description": "每日主要露面人物池数量（1~100）",
         "type": "int",
-        "default": 7,
+        "default": 6,
         "min": 1,
-        "max": 20
+        "max": 100
       },
       "avoid_recent_cities_count": {
         "description": "启程避开最近去过的城市个数",

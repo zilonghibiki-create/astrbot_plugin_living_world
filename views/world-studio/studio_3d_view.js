@@ -2,6 +2,7 @@
   "use strict";
 
   const entry = document.currentScript;
+  const entryUrl = entry?.dataset?.localSrc ? new URL(entry.dataset.localSrc, document.baseURI) : entry?.src;
   const tau = Math.PI * 2;
   const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
   const globeSpan = [264 / 360, 108 / 180];
@@ -9,9 +10,18 @@
   let active, pending, libraries, relief = false;
   const imageCache = new Map();
   const modelCache = new Map();
-  const sharedMeshes = new WeakSet();
   let modelCatalog, modelLoader, modelHintShown, showLandmarks = true;
   let showPlaces = true;
+
+  function getBackdropState(data) {
+    const cfg = data?.backdrop;
+    const url = String(cfg?.url || "").trim();
+    if (!url) return null;
+    const mode = window.LivingWorldStudioMapEngine.normalizeBackdropMode(cfg.mode);
+    const reliefGain = clamp(Number(cfg?.reliefGain ?? 1.0), 0, 2.5);
+    const record = cfg.record;
+    return record?.status === "ready" ? { ...record, mode, reliefGain } : null;
+  }
 
   function artCanvas(width, height = width) {
     const canvas = document.createElement("canvas");
@@ -147,10 +157,14 @@
 
   function loadScript(path) {
     return new Promise((resolve, reject) => {
+      const local = new URL(path, entryUrl);
       const script = document.createElement("script");
-      script.src = new URL(path, entry.src);
       script.onload = resolve;
-      script.onerror = () => { script.remove(); reject(new Error("本地 3D 组件加载失败")); };
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("本地 3D 组件加载失败"));
+      };
+      script.src = local;
       document.head.append(script);
     });
   }
@@ -158,20 +172,22 @@
   function clearScene(view) {
     const geometries = new Set(), materials = new Set(), textures = new Set(view.art?.values());
     view.stuff?.traverse(object => {
-      if (sharedMeshes.has(object)) {
-        for (const material of [].concat(object.material || [])) material.dispose();
-        return;
-      }
       if (object.isInstancedMesh) object.dispose();
       if (object.geometry) geometries.add(object.geometry);
       for (const material of [].concat(object.material || [])) {
+        if (!material || materials.has(material)) continue;
         materials.add(material);
-        if (material.map) textures.add(material.map);
+        for (const value of Object.values(material)) {
+          if (value?.isTexture) textures.add(value);
+        }
         for (const uniform of Object.values(material.uniforms || {})) {
-          if (uniform.value?.isTexture) textures.add(uniform.value);
+          for (const value of [].concat(uniform.value)) {
+            if (value?.isTexture) textures.add(value);
+          }
         }
       }
     });
+    // 缓存模型保留 CPU 数据，重新入场时由渲染器上传其几何与纹理。
     geometries.forEach(item => item.dispose());
     materials.forEach(item => item.dispose());
     textures.forEach(item => item.dispose());
@@ -205,11 +221,10 @@
     active = null;
     cancelAnimationFrame(view.frame);
     view.observer?.disconnect();
-    document.removeEventListener("visibilitychange", view.visibility);
+    view.listeners.abort();
     view.controls?.dispose();
     clearScene(view);
     view.sun.shadow.map?.dispose();
-    view.renderer.domElement.removeEventListener("webglcontextlost", view.lost);
     view.renderer.dispose();
     view.renderer.forceContextLoss();
     view.host.remove();
@@ -249,9 +264,11 @@
     host.append(canvas, names, overlay, hoverLabel, tools);
     svg.after(host);
     const view = active = { T, svg, renderer, scene, camera, sun, fill, host, overlay, tools, names, hoverLabel };
+    view.listeners = new AbortController();
+    const { signal } = view.listeners;
     const controls = view.controls = new T.OrbitControls(camera, canvas);
     controls.mouseButtons = { LEFT: T.MOUSE.ROTATE, MIDDLE: T.MOUSE.PAN, RIGHT: -1 };
-    canvas.addEventListener("contextmenu", event => event.preventDefault());
+    canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
     canvas.addEventListener("pointerdown", event => {
       if (event.pointerType !== "mouse") return;
       if (event.button === 2) { event.stopImmediatePropagation(); return; }
@@ -259,7 +276,7 @@
       // OrbitControls 会反转带修饰键的映射，中键始终保留平移。
       controls.mouseButtons.LEFT = view.panMode && !modified ? T.MOUSE.PAN : T.MOUSE.ROTATE;
       controls.mouseButtons.MIDDLE = modified ? T.MOUSE.ROTATE : T.MOUSE.PAN;
-    }, true);
+    }, { capture: true, signal });
     controls.enableDamping = true;
     controls.minDistance = 1.7;
     controls.maxDistance = 75;
@@ -289,6 +306,15 @@
         return !view.globe || !foot || foot.dot(camera.position) > foot.lengthSq();
       })?.object;
     };
+    let worldPress;
+    canvas.addEventListener("pointerdown", event => {
+      worldPress = event.button === 0 ? [event.clientX, event.clientY] : null;
+    }, { signal });
+    canvas.addEventListener("click", event => {
+      if (view.data?.scope !== "world" || !worldPress
+          || Math.hypot(event.clientX - worldPress[0], event.clientY - worldPress[1]) > 5) return;
+      if (!pick(event, view.placeTargets)) view.data.nodes[0]?.clearTrack();
+    }, { signal });
     canvas.addEventListener("pointermove", event => {
       if (view.data.scope === "world") {
         view.overPlace = showPlaces && !event.buttons ? pick(event, view.placeTargets)?.userData.placeMark : null;
@@ -302,16 +328,16 @@
       hoverLabel.textContent = name;
       hoverLabel.style.left = `${event.clientX - rect.left}px`;
       hoverLabel.style.top = `${event.clientY - rect.top - 10}px`;
-    });
+    }, { signal });
     canvas.addEventListener("pointerleave", event => {
       hoverLabel.hidden = true;
       if (!view.overPlace?.label.contains(event.relatedTarget)) view.overPlace = null;
-    });
+    }, { signal });
     canvas.addEventListener("pointerdown", event => {
       view.overPlace = null;
       press = event.isPrimary && event.button === 0 ? [event.clientX, event.clientY] : null;
-    });
-    canvas.addEventListener("pointercancel", () => { press = null; });
+    }, { signal });
+    canvas.addEventListener("pointercancel", () => { press = null; }, { signal });
     canvas.addEventListener("pointerup", event => {
       const start = press;
       press = null;
@@ -319,12 +345,12 @@
       view.data.close();
       const hit = pick(event);
       hit?.userData.open?.(view.data);
-    });
+    }, { signal });
     view.lost = event => {
       event.preventDefault();
       if (active === view) fallback("3D 图形上下文已断开，已切回高清地图。");
     };
-    canvas.addEventListener("webglcontextlost", view.lost);
+    canvas.addEventListener("webglcontextlost", view.lost, { signal });
     view.observer = new ResizeObserver(entries => {
       for (const { target } of entries) {
         if (target === host) continue;
@@ -346,7 +372,7 @@
       cancelAnimationFrame(view.frame);
       if (!document.hidden && active === view) view.frame = requestAnimationFrame(time => animate(view, time));
     };
-    document.addEventListener("visibilitychange", view.visibility);
+    document.addEventListener("visibilitychange", view.visibility, { signal });
     return view;
   }
 
@@ -431,10 +457,47 @@
       + (values[at + columns] * (1 - dx) + values[at + columns + 1] * dx) * dy;
   }
 
-  function globeTerrain(data) {
+  function smoothstep(value) {
+    const t = clamp(value, 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  function fractalField(x, y, z, scale) {
+    const hash = (a, b, c) => {
+      let h = Math.imul(a, 374761393) ^ Math.imul(b, 668265263) ^ Math.imul(c, 1442695041);
+      h = Math.imul(h ^ (h >>> 13), 1274126177);
+      return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+    };
+    let sum = 0, weight = .52;
+    for (let octave = 0; octave < 5; octave++, scale *= 2.03, weight *= .49) {
+      const px = x * scale + 17.4, py = y * scale + 9.6, pz = z * scale + 23.1;
+      const a = Math.floor(px), b = Math.floor(py), c = Math.floor(pz);
+      const u = smoothstep(px - a), v = smoothstep(py - b), w = smoothstep(pz - c);
+      const plane = k => (hash(a, b, k) * (1 - u) + hash(a + 1, b, k) * u) * (1 - v)
+        + (hash(a, b + 1, k) * (1 - u) + hash(a + 1, b + 1, k) * u) * v;
+      sum += weight * (plane(c) * (1 - w) + plane(c + 1) * w);
+    }
+    return sum;
+  }
+
+  function backdropFeather(u, v, land) {
+    const edgeDistance = Math.min(u, 1 - u, v, 1 - v);
+    if (edgeDistance <= 0) return 0;
+    if (edgeDistance >= globeCoast * 1.4) return 1;
+    const waves = fractalField(u, v, .72, 13);
+    return smoothstep(edgeDistance / (globeCoast * (.68 + waves * .7) * (1 - .67 * land)));
+  }
+
+  function sampleWrappedBackdrop(field, values, u, v) {
+    const sample = sampleGrid(field, values, u, v);
+    const seam = (1 - smoothstep(Math.min(u, 1 - u) / .024)) * .5;
+    return seam ? sample * (1 - seam) + sampleGrid(field, values, 1 - u, v) * seam : sample;
+  }
+
+  function globeTerrain(data, customBackdrop = null) {
     const source = data.surface.terrain;
     const options = source?.options || {};
-    const seaLevel = options.terrain_sea_level ?? source?.seaLevel ?? .48;
+    const seaLevel = customBackdrop ? .02 : (options.terrain_sea_level ?? source?.seaLevel ?? .48);
     const reliefGain = options.terrain_relief ?? .72;
     const landmass = options.terrain_landmass ?? .62;
     const moisture = options.terrain_moisture ?? .58;
@@ -442,6 +505,14 @@
     const planetElevation = new Float32Array(columns * rows);
     const humidity = new Float32Array(planetElevation.length), snow = new Float32Array(planetElevation.length);
     const ice = new Float32Array(planetElevation.length), floes = new Float32Array(planetElevation.length);
+    const iceShade = new Float32Array(planetElevation.length);
+    const seabed = new Float32Array(planetElevation.length);
+    const islands = new Float32Array(planetElevation.length);
+    const polarRange = clamp(Number(window.pack?.pack_meta?.polar_ice_range ?? .4), 0, 1);
+    const waterMask = customBackdrop?.field ? new Float32Array(planetElevation.length) : null;
+    const bf = customBackdrop?.field || null;
+    const bfPlanet = customBackdrop?.mode === "full_planet";
+    const bfGain = customBackdrop?.reliefGain ?? 1.0;
     let stamp = 0;
     for (const letter of String(source?.seed || "")) stamp = Math.imul(stamp, 31) + letter.codePointAt(0) | 0;
     const phase = (stamp >>> 0) / 4294967296 * tau;
@@ -461,36 +532,169 @@
       const v = row / (rows - 1), lat = Math.PI * (.5 - v);
       const degrees = Math.abs(lat) * 180 / Math.PI;
       const ny = Math.sin(lat), span = row === 0 || row === rows - 1 ? 0 : Math.cos(lat);
-      const mapV = .5 + (v - .5) / globeSpan[1];
-      const fadeV = smooth(Math.min(mapV, 1 - mapV) / globeCoast);
+      const mapV = bfPlanet ? v : .5 + (v - .5) / globeSpan[1];
+      const fadeV = bfPlanet ? 1 : smooth(Math.min(mapV, 1 - mapV) / globeCoast);
       for (let col = 0; col < columns; col++) {
+        const u = col / (columns - 1);
         const [cx, cz] = longitudes[col];
         const nx = cx * span, nz = cz * span;
         const broad = field(nx, ny, nz, 5.2), detail = field(nx, ny, nz, 16);
+        const at = row * columns + col;
+        const polarEdge = 90 - polarRange * 40;
+        if (polarRange > 0 && degrees > polarEdge - 13) {
+          const fractal = fractalField(nx, ny, nz, 11);
+          const texture = fractalField(nz + 1.2, nx, ny, 68);
+          const edge = degrees - polarEdge + (fractal - .49) * 18;
+          const melt = smoothstep((edge + 1) / 11);
+          ice[at] = melt * (.81 + texture * .19);
+          floes[at] = smoothstep((edge + 10) / 12) * (1 - melt) * smoothstep((texture - .36) / .29);
+          iceShade[at] = .68 * texture + .32 * fractal;
+        }
+        if (bf) {
+          const mapU = bfPlanet ? u : .5 + (u - .5) * 1 / globeSpan[0];
+          const read = bfPlanet ? sampleWrappedBackdrop : sampleGrid;
+          const land = read(bf, bf.landMask, mapU, mapV);
+          const w = bfPlanet ? 1 : backdropFeather(mapU, mapV, land);
+          const elev = w > 0 ? Math.min(.67, read(bf, bf.values, mapU, mapV) * bfGain) * smoothstep(land * 1.7) : 0;
+          const isWater = w > 0 ? 1 - land : 1;
+          if (!bfPlanet) {
+            seabed[at] = fractalField(nx + .7, ny, nz, 5.7);
+            if (customBackdrop.mode === "continent_islands") {
+              const farSide = smoothstep(((-nx) - .16) / .38);
+              const landform = fractalField(nx, ny + 4.2, nz, 10);
+              islands[at] = farSide * smoothstep((landform - .62) / .19) * (1 - w);
+            }
+          }
+          planetElevation[at] = w * elev + islands[at] * .32;
+          waterMask[at] = clamp(1 - w + w * isWater - smoothstep(islands[at] * 4), 0, 1);
+          continue;
+        }
+        if (customBackdrop) continue;
         // 两块大陆核分布在背面南北半球，多频场负责细化海岸和山脊。
         const mass = Math.max(-nx * .69 + ny * .62 + nz * .37, -nx * .68 - ny * .61 - nz * .40);
         const ridge = (1 - Math.abs(detail)) ** 4 * smooth((mass + broad * .1 - .83) / .15);
         const backElev = clamp(.48 + (mass - .84) * .63 + broad * .085 + detail * .023
           + reliefGain * ridge * .30 + (landmass - .62) * .24, .04, .98);
         const backWet = clamp(.52 + (moisture - .5) * .70 + .32 * field(nz, nx, ny, 8) - .15 * Math.abs(ny), 0, 1);
-        const mapU = .5 + (col / (columns - 1) - .5) / globeSpan[0];
+        const mapU = .5 + (u - .5) / globeSpan[0];
         const w = source?.values ? fadeV * smooth(Math.min(mapU, 1 - mapU) / globeCoast) : 0;
-        const at = row * columns + col;
         planetElevation[at] = w ? w * sampleGrid(source, source.values, mapU, mapV) + (1 - w) * backElev : backElev;
         humidity[at] = w ? w * sampleGrid(source, source.humidity, mapU, mapV) + (1 - w) * backWet : backWet;
         snow[at] = w && source.snow ? w * sampleGrid(source, source.snow, mapU, mapV) : 0;
-        if (degrees > 58) {
-          const edge = degrees + field(nx, ny, nz, 9) * 3.5 + detail * 1.2;
-          ice[at] = smooth((edge - 67) / 2.2);
-          floes[at] = smooth((edge - 59) / 7) * smooth((field(nx, ny, nz, 37) - .12) / .22);
+      }
+    }
+    return { columns, rows, values: planetElevation, humidity, snow, ice, floes, iceShade, seabed, islands, polarRange,
+      waterMask, seaLevel, seed: source?.seed,
+      dims: bfPlanet ? { w: data.dims.w, h: data.dims.h } : { w: data.dims.w / globeSpan[0], h: data.dims.h / globeSpan[1] } };
+  }
+
+  const blendRgb = (a, b, t) => a.map((channel, i) => channel + (b[i] - channel) * t);
+
+  function paintBackdropOcean(brush, width, height, terrain, field) {
+    const image = brush.createImageData(width, height);
+    const [deep, mid, shallow, low, hill, snow] = field.palette;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const u = x / (width - 1), v = y / (height - 1);
+        const bed = sampleGrid(terrain, terrain.seabed, u, v);
+        const island = sampleGrid(terrain, terrain.islands, u, v);
+        let color = blendRgb(deep, mid, smoothstep((bed - .18) / .52));
+        color = blendRgb(color, shallow, smoothstep((bed - .57) / .32) * .61 + smoothstep(island * 5) * .14);
+        if (island > 0) {
+          const upland = blendRgb(low, hill, smoothstep((island - .15) / .58));
+          const peaks = blendRgb(upland, snow, smoothstep((island - .60) / .32));
+          color = blendRgb(color, peaks, smoothstep((island - .035) / .35) * .90);
+        }
+        const grain = (Math.sin(x * 2.23 + y * 4.13) * Math.cos(y * 1.93 - x * .71)) * field.grain * .47;
+        const i = 4 * (y * width + x);
+        image.data[i] = color[0] + grain;
+        image.data[i + 1] = color[1] + grain;
+        image.data[i + 2] = color[2] + grain;
+        image.data[i + 3] = 255;
+      }
+    }
+    brush.putImageData(image, 0, 0);
+  }
+
+  function paintPolarIce(brush, width, height, terrain, palette) {
+    if (!terrain.polarRange) return;
+    const band = Math.min(height / 2, Math.ceil(height * (terrain.polarRange * 40 + 15) / 180));
+    for (const start of [0, height - band]) {
+      const image = brush.getImageData(0, start, width, band);
+      for (let y = 0; y < band; y++) {
+        const v = (start + y + .5) / height;
+        for (let x = 0; x < width; x++) {
+          const u = (x + .5) / width;
+          const cap = sampleGrid(terrain, terrain.ice, u, v);
+          const drift = sampleGrid(terrain, terrain.floes, u, v);
+          const shade = sampleGrid(terrain, terrain.iceShade, u, v);
+          const alpha = clamp(cap * .94 + drift * .62, 0, .96);
+          if (alpha < .005) continue;
+          const i = 4 * (y * width + x), snow = palette[5], shallows = palette[2];
+          const strength = clamp(.23 + cap * .74 + shade * .19, 0, 1);
+          for (let c = 0; c < 3; c++) {
+            const ice = shallows[c] + (snow[c] - shallows[c]) * strength + (shade - .5) * 25;
+            image.data[i + c] += (ice - image.data[i + c]) * alpha;
+          }
+        }
+      }
+      brush.putImageData(image, 0, start);
+    }
+  }
+
+  function readAtlasColor(color, fallback) {
+    if (typeof color !== "string") return fallback;
+    const probe = artCanvas(1).getContext("2d");
+    probe.fillStyle = color;
+    probe.fillRect(0, 0, 1, 1);
+    return Array.from(probe.getImageData(0, 0, 1, 1).data.slice(0, 3));
+  }
+
+  function samplePolarPalette(canvas, terrain) {
+    const probe = artCanvas(64, 32);
+    const brush = probe.getContext("2d");
+    brush.drawImage(canvas, 0, 0, probe.width, probe.height);
+    const { data } = brush.getImageData(0, 0, probe.width, probe.height);
+    const water = [], land = [];
+    for (let y = 0; y < probe.height; y++) {
+      for (let x = 0; x < probe.width; x++) {
+        const u = (x + .5) / probe.width, v = (y + .5) / probe.height;
+        const height = sampleGrid(terrain, terrain.values, u, v) - terrain.seaLevel;
+        const offset = 4 * (y * probe.width + x);
+        const color = Array.from(data.subarray(offset, offset + 3));
+        if (height < 0 && height >= -.1) water.push(color);
+        else if (height > .12) land.push(color);
+      }
+    }
+    const sum = color => color[0] + color[1] + color[2];
+    water.sort((a, b) => sum(a) - sum(b));
+    land.sort((a, b) => sum(a) - sum(b));
+    return {
+      water: water[Math.floor(water.length * .65)] || [129, 169, 174],
+      snow: land[Math.floor(land.length * .9)]?.map(value => value * .35 + 255 * .65) || [237, 241, 234]
+    };
+  }
+
+  function blendAtlasSeam(brush, width, height) {
+    const band = Math.max(2, Math.round(width * .024));
+    const west = brush.getImageData(0, 0, band, height);
+    const east = brush.getImageData(width - band, 0, band, height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < band; x++) {
+        const alpha = (1 - smoothstep(x / (band - 1))) * .5;
+        const a = (y * band + x) * 4, b = (y * band + band - 1 - x) * 4;
+        for (let c = 0; c < 3; c++) {
+          const delta = (east.data[b + c] - west.data[a + c]) * alpha;
+          west.data[a + c] += delta;
+          east.data[b + c] -= delta;
         }
       }
     }
-    return { columns, rows, values: planetElevation, humidity, snow, ice, floes, seaLevel, seed: source?.seed,
-      dims: { w: data.dims.w / globeSpan[0], h: data.dims.h / globeSpan[1] } };
+    brush.putImageData(west, 0, 0);
+    brush.putImageData(east, width - band, 0);
   }
 
-  function globeSurface(view, geometry, radius, data, terrain) {
+  function globeSurface(view, geometry, radius, data, terrain, customBackdrop = null) {
     const { T } = view;
     const source = data.surface.terrain;
     const visual = { ...data.visual, terrainPreview: source?.preview === true };
@@ -498,66 +702,98 @@
     const width = visual.terrainPreview ? 512 : visual.quality === "smooth" ? 1024 : 2048;
     const height = width / 2, pitch = pixel ? width / 256 : bricks ? width / 128 : 1;
     const canvas = artCanvas(width, height), brush = canvas.getContext("2d", { alpha: false });
-    const riverLines = [];
-    // 按全球地形格的半格距离检查河道，在首次入海处收口。
-    for (const river of [...(source?.previewRivers || source?.riverLines || []), ...(source?.brushRivers || []), ...(source?.extraRivers || [])]) {
-      const points = [], flows = [];
-      const mapped = river.points.map(([u, v]) => [.5 + (u - .5) * globeSpan[0], .5 + (v - .5) * globeSpan[1]]);
-      for (let i = 1; i < mapped.length; i++) {
-        const [u, v] = mapped[i - 1], [endU, endV] = mapped[i];
-        const du = endU - u, dv = endV - v;
-        const steps = Math.max(1, Math.ceil(2 * Math.hypot(du * terrain.columns, dv * terrain.rows)));
-        const startFlow = river.flows?.[i - 1] ?? (i - 1) / (mapped.length - 1);
-        const endFlow = river.flows?.[i] ?? i / (mapped.length - 1);
-        let submerged = false;
-        for (let j = i === 1 ? 0 : 1; j <= steps; j++) {
-          let t = j / steps;
-          submerged = sampleGrid(terrain, terrain.values, u + t * du, v + t * dv) < terrain.seaLevel;
-          if (submerged) {
-            if (!points.length) continue;
-            let low = (j - 1) / steps, high = t;
-            for (let k = 0; k < 8; k++) {
-              const mid = (low + high) / 2;
-              if (sampleGrid(terrain, terrain.values, u + mid * du, v + mid * dv) >= terrain.seaLevel) low = mid;
-              else high = mid;
-            }
-            t = low;
+    const hasCustom = Boolean(customBackdrop?.image);
+    const isPlanetCustom = Boolean(hasCustom && customBackdrop.mode === "full_planet");
+    if (hasCustom) {
+      if (isPlanetCustom) {
+        brush.drawImage(customBackdrop.image, 0, 0, width, height);
+        blendAtlasSeam(brush, width, height);
+      } else {
+        const field = customBackdrop.field;
+        if (field) paintBackdropOcean(brush, width, height, terrain, field);
+        const mw = Math.round(width * globeSpan[0]), mh = Math.round(height * globeSpan[1]);
+        const mx = Math.round((width - mw) / 2), my = Math.round((height - mh) / 2);
+        const featherCanvas = artCanvas(mw, mh);
+        const fctx = featherCanvas.getContext("2d");
+        fctx.drawImage(customBackdrop.image, 0, 0, mw, mh);
+        const mask = artCanvas(384, 256);
+        const mctx = mask.getContext("2d");
+        const pixels = mctx.createImageData(mask.width, mask.height);
+        for (let y = 0; y < mask.height; y++) {
+          for (let x = 0; x < mask.width; x++) {
+            const u = x / (mask.width - 1), v = y / (mask.height - 1);
+            const land = field ? sampleGrid(field, field.landMask, u, v) : 0;
+            pixels.data[(y * mask.width + x) * 4 + 3] = 255 * backdropFeather(u, v, land);
           }
-          points.push([u + t * du, v + t * dv]);
-          flows.push(startFlow + t * (endFlow - startFlow));
-          if (submerged) break;
         }
-        if (submerged && points.length) break;
+        mctx.putImageData(pixels, 0, 0);
+        fctx.globalCompositeOperation = "destination-in";
+        fctx.drawImage(mask, 0, 0, mw, mh);
+        brush.drawImage(featherCanvas, mx, my);
       }
-      if (points.length > 1) riverLines.push({ ...river, points, flows });
+    } else {
+      const riverLines = [];
+      // 按全球地形格的半格距离检查河道，在首次入海处收口。
+      for (const river of [...(source?.previewRivers || source?.riverLines || []), ...(source?.brushRivers || []), ...(source?.extraRivers || [])]) {
+        const points = [], flows = [];
+        const mapped = river.points.map(([u, v]) => [.5 + (u - .5) * globeSpan[0], .5 + (v - .5) * globeSpan[1]]);
+        for (let i = 1; i < mapped.length; i++) {
+          const [u, v] = mapped[i - 1], [endU, endV] = mapped[i];
+          const du = endU - u, dv = endV - v;
+          const steps = Math.max(1, Math.ceil(2 * Math.hypot(du * terrain.columns, dv * terrain.rows)));
+          const startFlow = river.flows?.[i - 1] ?? (i - 1) / (mapped.length - 1);
+          const endFlow = river.flows?.[i] ?? i / (mapped.length - 1);
+          let submerged = false;
+          for (let j = i === 1 ? 0 : 1; j <= steps; j++) {
+            let t = j / steps;
+            submerged = sampleGrid(terrain, terrain.values, u + t * du, v + t * dv) < terrain.seaLevel;
+            if (submerged) {
+              if (!points.length) continue;
+              let low = (j - 1) / steps, high = t;
+              for (let k = 0; k < 8; k++) {
+                const mid = (low + high) / 2;
+                if (sampleGrid(terrain, terrain.values, u + mid * du, v + mid * dv) >= terrain.seaLevel) low = mid;
+                else high = mid;
+              }
+              t = low;
+            }
+            points.push([u + t * du, v + t * dv]);
+            flows.push(startFlow + t * (endFlow - startFlow));
+            if (submerged) break;
+          }
+          if (submerged && points.length) break;
+        }
+        if (points.length > 1) riverLines.push({ ...river, points, flows });
+      }
+      window.LivingWorldMapStyles.renderTerrainBuffer(brush, { ...terrain, riverLines }, width, height, visual, { atlas: true, pitch });
     }
-    window.LivingWorldMapStyles.renderTerrainBuffer(brush, { ...terrain, riverLines }, width, height, visual, { atlas: true, pitch });
-    // 冰层压在海陆和河流之上，并与像素、积木材质共用格距。
-    for (let y = 0; y < height; y += pitch) {
-      const v = (y + pitch / 2) / height;
-      if (Math.abs(v - .5) < 58 / 180) continue;
-      for (let x = 0; x < width; x += pitch) {
-        const u = (x + pitch / 2) / width;
-        const cap = sampleGrid(terrain, terrain.ice, u, v);
-        const drift = sampleGrid(terrain, terrain.floes, u, v);
-        if (cap > .48) brush.fillStyle = cap > .88 ? "#f9fcff" : "#deeff8";
-        else if (drift > .32 && sampleGrid(terrain, terrain.values, u, v) < terrain.seaLevel) {
-          brush.fillStyle = drift > .65 ? "#c2e9f6" : "#91c8e1";
-        } else continue;
-        brush.fillRect(x, y, pitch, pitch);
+    if (terrain.polarRange) {
+      let icePalette = customBackdrop?.field?.palette;
+      if (!icePalette) {
+        const style = window.LivingWorldStudioMapEngine?.getThemePalette(visual.theme);
+        const sampled = samplePolarPalette(canvas, terrain);
+        icePalette = {
+          2: readAtlasColor(style?.shallow || style?.water, sampled.water),
+          5: readAtlasColor(style?.snow, sampled.snow)
+        };
       }
+      paintPolarIce(brush, width, height, terrain, icePalette);
     }
     if (data.territory) {
       brush.save();
-      brush.translate(width * (1 - globeSpan[0]) / 2, height * (1 - globeSpan[1]) / 2);
-      brush.scale(width * globeSpan[0] / data.dims.w, height * globeSpan[1] / data.dims.h);
+      if (!isPlanetCustom) {
+        brush.translate(width * (1 - globeSpan[0]) / 2, height * (1 - globeSpan[1]) / 2);
+        brush.scale(width * globeSpan[0] / data.dims.w, height * globeSpan[1] / data.dims.h);
+      } else {
+        brush.scale(width / data.dims.w, height / data.dims.h);
+      }
       paintRegions(brush, data.territory);
       brush.restore();
     }
     const atlas = new T.CanvasTexture(canvas);
     atlas.encoding = T.sRGBEncoding;
     atlas.wrapS = T.RepeatWrapping;
-    if (pixel) {
+    if (pixel && !hasCustom) {
       atlas.magFilter = T.NearestFilter;
       atlas.minFilter = T.NearestMipmapNearestFilter;
     } else atlas.anisotropy = Math.min(8, view.renderer.capabilities.getMaxAnisotropy());
@@ -572,6 +808,18 @@
       }
     }
     const lamps = new T.CanvasTexture(lights);
+    let waterTexCanvas = null;
+    if (terrain.waterMask) {
+      waterTexCanvas = artCanvas(terrain.columns, terrain.rows);
+      const wctx = waterTexCanvas.getContext("2d");
+      const wimg = wctx.createImageData(terrain.columns, terrain.rows);
+      for (let i = 0; i < terrain.waterMask.length; i++) {
+        const v = Math.round(clamp(terrain.waterMask[i], 0, 1) * 255);
+        wimg.data[i * 4] = v; wimg.data[i * 4 + 1] = v; wimg.data[i * 4 + 2] = v; wimg.data[i * 4 + 3] = 255;
+      }
+      wctx.putImageData(wimg, 0, 0);
+    }
+    const waterMap = waterTexCanvas ? new T.CanvasTexture(waterTexCanvas) : null;
     const solar = { value: new T.Vector3(1, 0, 0) };
     view.effects.push(() => solar.value.copy(view.sun.position).normalize());
     const vertexShader = `varying vec3 direction; varying vec3 eyeRay; varying vec2 tex;
@@ -579,22 +827,30 @@
         eyeRay=cameraPosition-w.xyz; tex=uv; gl_Position=projectionMatrix*viewMatrix*w; }`;
     const ground = mesh(view, geometry, new T.ShaderMaterial({
       uniforms: { solar, lamps: { value: lamps }, atlas: { value: atlas },
-        mapSpan: { value: new T.Vector2(...globeSpan) } }, vertexShader,
-      fragmentShader: `uniform vec3 solar; uniform sampler2D lamps, atlas;
+        waterMap: { value: waterMap || lamps }, hasWaterMap: { value: waterMap ? 1.0 : 0.0 },
+        mapSpan: { value: new T.Vector2(isPlanetCustom ? 1 : globeSpan[0], isPlanetCustom ? 1 : globeSpan[1]) } }, vertexShader,
+      fragmentShader: `uniform vec3 solar; uniform sampler2D lamps, atlas, waterMap;
+        uniform float hasWaterMap;
         uniform vec2 mapSpan;
         varying vec3 direction; varying vec3 eyeRay; varying vec2 tex;
-        void main(){ vec3 n=normalize(direction); float light=dot(n,solar);
+        void main(){ vec3 n=normalize(direction); vec3 v=normalize(eyeRay); float light=dot(n,solar);
           vec3 terrain=texture2D(atlas,tex).rgb;
           float lamp=0.;
           vec2 mapAt=(tex-.5)/mapSpan+.5;
           if(all(greaterThan(mapAt,vec2(0.))) && all(lessThan(mapAt,vec2(1.)))) lamp=texture2D(lamps,mapAt).a;
           float day=smoothstep(-.23,.38,light);
           vec3 rgb=terrain*(mix(vec3(.24,.34,.58),vec3(.78,.89,1.),day)+max(light,0.)*.28);
+          if(hasWaterMap>.5){
+            float isWater=texture2D(waterMap,tex).r;
+            vec3 h=normalize(solar+v);
+            float spec=pow(max(dot(n,h),0.),42.)*isWater*day*.26;
+            rgb+=vec3(.72,.88,1.)*spec;
+          }
           rgb+=vec3(.01,.023,.067)*(1.-day);
           float twilight=(light+.035)*6.;
           rgb+=terrain*vec3(.37,.13,.025)*exp(-twilight*twilight);
           rgb+=lamp*vec3(1.,.62,.29)*(1.-smoothstep(-.43,.04,light))*1.08;
-          rgb+=vec3(.045,.15,.37)*pow(1.-max(0.,dot(n,normalize(eyeRay))),4.)*(.48+.52*day);
+          rgb+=vec3(.045,.15,.37)*pow(1.-max(0.,dot(n,v)),4.)*(.48+.52*day);
           gl_FragColor=vec4(rgb,1.);
           #include <encodings_fragment>
         }`
@@ -870,7 +1126,7 @@
     rim.y = origin.y;
   }
 
-  function sculptIsland(view, rim, planar, texture, dims, index, fixed = false, overlay = null) {
+  function sculptIsland(view, rim, planar, texture, dims, index, fixed = false, overlay = null, customBackdrop = null) {
     const { T } = view;
     const { outline, holes, altitude, x, y, area } = rim;
     const center = planar(x, y, altitude);
@@ -953,17 +1209,22 @@
       terrain.setAttribute("uv", new T.Float32BufferAttribute(coords, 2));
       terrain.setIndex(indices);
       terrain.computeVertexNormals();
+      const customImage = customBackdrop?.image || null;
       const surface = artCanvas(512), brush = surface.getContext("2d");
-      brush.fillStyle = "#f6f6f6";
-      brush.fillRect(0, 0, 512, 512);
-      let state = index + 317;
-      const sample = () => {
-        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-        return state / 4294967296;
-      };
-      for (let i = 0; i < 19000; i++) {
-        brush.fillStyle = i % 3 ? "rgba(44,54,45,.13)" : "rgba(255,255,255,.52)";
-        brush.fillRect(sample() * 512, sample() * 512, 1 + sample() * 5, .6 + sample() * 1.2);
+      if (customImage) {
+        brush.drawImage(customImage, 0, 0, 512, 512);
+      } else {
+        brush.fillStyle = "#f6f6f6";
+        brush.fillRect(0, 0, 512, 512);
+        let state = index + 317;
+        const sample = () => {
+          state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+          return state / 4294967296;
+        };
+        for (let i = 0; i < 19000; i++) {
+          brush.fillStyle = i % 3 ? "rgba(44,54,45,.13)" : "rgba(255,255,255,.52)";
+          brush.fillRect(sample() * 512, sample() * 512, 1 + sample() * 5, .6 + sample() * 1.2);
+        }
       }
       const combined = overlay ? artCanvas(overlay.width, overlay.height) : surface;
       if (overlay) {
@@ -973,9 +1234,10 @@
       }
       const surfaceArt = new T.CanvasTexture(combined);
       surfaceArt.encoding = T.sRGBEncoding;
-      const paint = new T.MeshStandardMaterial({ map: surfaceArt, vertexColors: true, roughness: 1, side: T.DoubleSide });
+      const paint = new T.MeshStandardMaterial({ map: surfaceArt, vertexColors: !customImage, roughness: customImage ? .92 : 1, side: T.DoubleSide });
       const ground = new T.Mesh(terrain, paint);
       group.add(ground);
+      rim.ground = ground;
 
       // 在局部 UV 中绘制溪流。沿岛缘向内找连续的谷地采样，确保河口与瀑布重合。
       const boundary = xz => insideRim(x + xz[0] / scale, y + xz[1] / scale, outline)
@@ -1300,15 +1562,194 @@
     view.effects.push((time, step) => { disk.rotation.y += step * .021; });
   }
 
+  function greatCircleSamples(T, start, end, radius) {
+    const a = start.clone().normalize(), b = end.clone().normalize();
+    const cosine = clamp(a.dot(b), -1, 1);
+    const angle = Math.acos(cosine);
+    if (angle < 1e-7) return [];
+    let axis = a.clone().cross(b);
+    if (axis.lengthSq() < 1e-12) {
+      const fallback = Math.abs(a.y) < .9 ? new T.Vector3(0, 1, 0) : new T.Vector3(1, 0, 0);
+      axis = a.clone().cross(fallback);
+    }
+    axis.normalize();
+    const steps = Math.max(12, Math.ceil(angle * 40));
+    const scale = Math.min(radius * .08, radius * (.025 + .06 * angle / Math.PI));
+    const lead = Math.min(start.length(), radius * 1.085);
+    const tail = Math.min(end.length(), radius * 1.085);
+    return Array.from({ length: steps + 1 }, (_, i) => {
+      const t = i / steps;
+      const surface = lead + (tail - lead) * t;
+      const radial = Math.min(radius * 1.085, surface + scale * 4 * t * (1 - t));
+      return { point: (i === steps ? b.clone() : a.clone().applyAxisAngle(axis, angle * t)).multiplyScalar(radial) };
+    });
+  }
+
+  function worldPathSamples(view, from, to, dims, type, lateral = 0, raised = 0, routeSamples = null) {
+    const fit = (value, max) => clamp(Number.isFinite(value) ? value : 0, 0, max);
+    const position = (x, y) => view.globe ? [fit(x, dims.w), fit(y, dims.h)] : [x, y];
+    const onSurface = (x, y, lift) => {
+      const point = view.worldSurfacePoint(x, y, lift);
+      return view.globe ? point.clampLength(0, view.routeSphereRadius * 1.09) : point;
+    };
+    if (view.globe && type === "air") {
+      return greatCircleSamples(view.T, view.worldSurfacePoint(...position(from.x, from.y), .022),
+        view.worldSurfacePoint(...position(to.x, to.y), .022), view.routeSphereRadius);
+    }
+    if (type === "sea" && Array.isArray(routeSamples) && routeSamples.length < 2) return [];
+    if (Array.isArray(routeSamples) && routeSamples.length >= 2) {
+      const samples = [];
+      for (let i = 0; i < routeSamples.length; i++) {
+        const pt = routeSamples[i];
+        const prev = routeSamples[Math.max(0, i - 1)];
+        const next = routeSamples[Math.min(routeSamples.length - 1, i + 1)];
+        const dx = next.x - prev.x, dy = next.y - prev.y;
+        const len = Math.max(1e-5, Math.hypot(dx, dy));
+        const ox = -dy / len * lateral * dims.w / 19;
+        const oy = dx / len * lateral * dims.w / 19;
+        const [x, y] = position(pt.x + ox, pt.y + oy);
+        if (type === "sea") {
+          samples.push({ point: view.worldSeaPoint(x, y, .028 + raised) });
+          continue;
+        }
+        const island = view.worldIslandAt(x, y);
+        const lift = type === "track" ? .067 : .022;
+        const point = onSurface(x, y, lift + raised);
+        samples.push({ point, island: island?.group, baseY: island?.group?.position.y });
+      }
+      return samples;
+    }
+    const [fromX, fromY] = position(from.x, from.y);
+    const [toX, toY] = position(to.x, to.y);
+    const dx = toX - fromX, dy = toY - fromY;
+    const distance = Math.hypot(dx, dy);
+    if (distance < .01) return [];
+    const span = distance * 19 / dims.w;
+    const steps = Math.max(8, Math.ceil(span / (type === "air" ? .15 : .045)));
+    const ox = -dy / distance * lateral * dims.w / 19;
+    const oy = dx / distance * lateral * dims.w / 19;
+    const samples = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const [x, y] = position(fromX + dx * t + ox, fromY + dy * t + oy);
+      if (type === "sea") {
+        samples.push({ point: view.worldSeaPoint(x, y, .028) });
+        continue;
+      }
+      const island = view.worldIslandAt(x, y);
+      const lift = type === "air" ? .045 + 4 * t * (1 - t) * Math.min(3.4, .44 + span * .18)
+        : type === "track" ? .067 : .022;
+      const point = onSurface(x, y, lift + raised);
+      samples.push({ point, island: island?.group, baseY: island?.group?.position.y });
+    }
+    return samples;
+  }
+
+  function worldMapGeometry(view, samples) {
+    const geometry = new view.T.BufferGeometry().setFromPoints(samples.map(sample => sample.point));
+    if (samples.some(sample => sample.island)) {
+      const positions = geometry.attributes.position;
+      view.effects.push(() => {
+        samples.forEach(({ point, island, baseY }, i) => {
+          if (island) positions.setY(i, point.y + island.position.y - baseY);
+        });
+        positions.needsUpdate = true;
+      });
+    }
+    return geometry;
+  }
+
+  function worldMapLine(view, group, samples, color, dash = 0, gap = 0, segments = false, opacity = 1) {
+    if (samples.length < 2) return;
+    const { T } = view;
+    const options = { color, opacity, transparent: opacity < 1, toneMapped: false };
+    const paint = dash ? new T.LineDashedMaterial({ ...options, dashSize: dash, gapSize: gap }) : new T.LineBasicMaterial(options);
+    const object = new (segments ? T.LineSegments : T.Line)(worldMapGeometry(view, samples), paint);
+    if (dash) object.computeLineDistances();
+    group.add(object);
+  }
+
+  function worldMapRibbon(view, group, left, right, color) {
+    if (left.length < 2) return;
+    const samples = left.flatMap((sample, i) => [sample, right[i]]);
+    const geometry = worldMapGeometry(view, samples);
+    const indices = [];
+    for (let i = 2; i < samples.length; i += 2) {
+      indices.push(i - 2, i - 1, i, i, i - 1, i + 1);
+    }
+    geometry.setIndex(indices);
+    const { T } = view;
+    group.add(new T.Mesh(geometry, new T.MeshBasicMaterial({ color, side: T.DoubleSide, toneMapped: false })));
+  }
+
+  function drawWorldTransport(view, { from, to, type, style, samples: routeSamples }, dims) {
+    const group = new view.T.Group();
+    (view.spin || view.stuff).add(group);
+    const { color, edge } = style;
+    if (type === "air" || type === "sea") {
+      const samples = worldPathSamples(view, from, to, dims, type, 0, 0, routeSamples);
+      worldMapLine(view, group, samples, color, type === "sea" ? .15 : .075, type === "sea" ? .095 : .064);
+      return;
+    }
+    const side = (offset, raised) => worldPathSamples(view, from, to, dims, type, offset, raised, routeSamples);
+    if (type === "rail") {
+      for (const offset of [-.033, .033]) worldMapRibbon(view, group, side(offset - .009), side(offset + .009), edge);
+      const left = side(-.063, -.007), right = side(.063, -.007);
+      const ties = left.flatMap((sample, index) => index % 3 === 1 ? [sample, right[index]] : []);
+      worldMapLine(view, group, ties, color, 0, 0, true);
+    } else {
+      worldMapRibbon(view, group, side(-.053), side(.053), edge);
+      for (const sign of [-1, 1]) worldMapLine(view, group, side(sign * .035, .009), color);
+    }
+  }
+
+  function drawWorldMobileTrack(view, node, dims) {
+    const orbit = node.track;
+    if (!Array.isArray(orbit.waypoints)) return;
+    const points = orbit.waypoints.filter(p => Array.isArray(p) && Number.isFinite(+p[0]) && Number.isFinite(+p[1]))
+      .map(([x, y]) => ({ x: +x, y: +y }));
+    if (points.length < 2) return;
+    if (orbit.loop !== false && orbit.mode !== "pingpong" && orbit.mode !== "ping_pong") points.push(points[0]);
+    const group = new view.T.Group();
+    (view.spin || view.stuff).add(group);
+    const color = 0xe9b4ff;
+    const opacity = .98;
+    for (let i = 1; i < points.length; i++) {
+      const from = points[i - 1], to = points[i];
+      const samples = worldPathSamples(view, from, to, dims, "track");
+      if (samples.length < 2) continue;
+      worldMapLine(view, group, samples, color, .12, .08, false, opacity);
+      const j = Math.floor(samples.length / 2);
+      const tip = samples[j];
+      const look = tip.point.clone().sub(samples[j - 1].point).normalize();
+      const up = view.globe ? tip.point.clone().normalize() : new view.T.Vector3(0, 1, 0);
+      const side = up.cross(look).normalize();
+      const wing = sign => ({ ...tip, point: tip.point.clone().addScaledVector(look, -.11).addScaledVector(side, sign * .059) });
+      worldMapLine(view, group, [wing(-1), tip, wing(1)], color, 0, 0, false, opacity);
+    }
+    const sync = () => {
+      const { visible, focused } = node.trackState();
+      group.visible = visible;
+      for (const line of group.children) line.material.opacity = focused ? opacity : .46;
+    };
+    sync();
+    view.effects.push(sync);
+  }
+
   function buildWorld(view, data) {
     const { T } = view;
     const { mode, dims, surface } = data;
     const globe = mode === "city" && !relief;
     const sx = 19, sz = 19 * dims.h / dims.w, radius = 5.4;
+    view.routeSphereRadius = radius;
     const planar = (x, y, lift = 0) => new T.Vector3((x / dims.w - 0.5) * sx, lift, (y / dims.h - 0.5) * sz);
     const terrain = surface.terrain;
-    let flatArt = surface.canvas;
-    if (!globe && mode === "city" && data.territory) {
+    const customBackdrop = getBackdropState(data);
+    const hasCustomArt = Boolean(customBackdrop?.image);
+    const isPlanetCustom = Boolean(hasCustomArt && customBackdrop.mode === "full_planet");
+    const customGain = customBackdrop?.reliefGain ?? 1.0;
+    let flatArt = hasCustomArt ? customBackdrop.image : surface.canvas;
+    if (!globe && mode === "city" && (data.territory || hasCustomArt)) {
       const base = flatArt;
       flatArt = artCanvas(2048, Math.round(2048 * dims.h / dims.w));
       const brush = flatArt.getContext("2d");
@@ -1317,8 +1758,10 @@
         brush.fillStyle = "#56898e";
         brush.fillRect(0, 0, flatArt.width, flatArt.height);
       }
-      brush.scale(flatArt.width / dims.w, flatArt.height / dims.h);
-      paintRegions(brush, data.territory);
+      if (data.territory) {
+        brush.scale(flatArt.width / dims.w, flatArt.height / dims.h);
+        paintRegions(brush, data.territory);
+      }
     }
     const texture = !globe && mode !== "planet" && flatArt?.width && flatArt?.height
       ? new T.CanvasTexture(flatArt) : null;
@@ -1328,10 +1771,13 @@
       view.art.set("terrain", texture);
     }
     const sampleHeight = (u, v) => {
+      if (customBackdrop?.field) {
+        return Math.max(0, sampleGrid(customBackdrop.field, customBackdrop.field.values, u, v)) * customGain * 0.68;
+      }
       if (!terrain?.values) return 0;
       return Math.max(0, sampleGrid(terrain, terrain.values, u, v) - terrain.seaLevel);
     };
-    const globalTerrain = globe ? globeTerrain(data) : null;
+    const globalTerrain = globe ? globeTerrain(data, customBackdrop) : null;
     // 球面网格与城标共用地表半径。
     const globeRadius = (u, v) => radius + .56 * Math.max(0, sampleGrid(globalTerrain, globalTerrain.values, u, v) - globalTerrain.seaLevel)
       + .072 * sampleGrid(globalTerrain, globalTerrain.ice, u, v);
@@ -1355,15 +1801,49 @@
       return new T.Vector3(-r * Math.cos(p) * Math.sin(t), r * Math.cos(t), r * Math.sin(p) * Math.sin(t));
     };
     const focus = data.nodes.find(node => node.capital);
-    view.globeFocus = globe ? spherePoint(.5 + ((focus?.x ?? dims.w / 2) / dims.w - .5) * globeSpan[0],
-      .5 + ((focus?.y ?? dims.h / 2) / dims.h - .5) * globeSpan[1], 17.8) : null;
+    const toGlobeUV = (x, y) => isPlanetCustom
+      ? [x / dims.w, y / dims.h]
+      : [.5 + (x / dims.w - .5) * globeSpan[0], .5 + (y / dims.h - .5) * globeSpan[1]];
+    const [focusU, focusV] = toGlobeUV(focus?.x ?? dims.w / 2, focus?.y ?? dims.h / 2);
+    view.globeFocus = globe ? spherePoint(focusU, focusV, 17.8) : null;
+    const surfaceRay = new T.Raycaster();
+    const down = new T.Vector3(0, -1, 0);
+    const above = new T.Vector3();
+    const islandAt = (x, y) => rims.find(rim => insideRim(x, y, rim.outline) && !rim.holes.some(hole => insideRim(x, y, hole)));
+    view.worldIslandAt = islandAt;
     view.anchor = (x, y, lift = 0) => {
       if (mode === "planet") return planar(x, y, -.12 + Math.sin(x * .03 + y * .024) * .14 + lift);
       if (mode === "island") return planar(x, y, (view.findIsland(x, y)?.altitude ?? 0) + lift);
       const u = x / dims.w, v = y / dims.h;
       if (!globe) return planar(x, y, sampleHeight(u, v) * 2.25 + lift);
-      const globeU = .5 + (u - .5) * globeSpan[0], globeV = .5 + (v - .5) * globeSpan[1];
+      const [globeU, globeV] = toGlobeUV(x, y);
       return spherePoint(globeU, globeV, globeRadius(globeU, globeV) + lift);
+    };
+    view.worldSurfacePoint = (x, y, lift = 0) => {
+      if (mode === "city" && !globe) {
+        // 与 PlaneGeometry 使用相同的三角形插值，避免在格点间切入地表。
+        const u = clamp(x / dims.w, 0, 1) * 120, v = clamp(y / dims.h, 0, 1) * 74;
+        const i = Math.min(119, Math.floor(u)), j = Math.min(73, Math.floor(v));
+        const fx = u - i, fy = v - j;
+        const a = sampleHeight(i / 120, j / 74), b = sampleHeight(i / 120, (j + 1) / 74);
+        const c = sampleHeight((i + 1) / 120, (j + 1) / 74), d = sampleHeight((i + 1) / 120, j / 74);
+        const height = fx + fy <= 1 ? a + (d - a) * fx + (b - a) * fy : c + (b - c) * (1 - fx) + (d - c) * (1 - fy);
+        return planar(x, y, height * 2.25 + lift);
+      }
+      if (mode !== "island") return view.anchor(x, y, lift);
+      const point = planar(x, y);
+      const rim = islandAt(x, y);
+      if (!rim?.ground) return point.setY((view.findIsland(x, y)?.altitude ?? 0) + lift);
+      surfaceRay.set(above.set(point.x, 12, point.z), down);
+      const yHit = surfaceRay.intersectObject(rim.ground, false)[0]?.point.y;
+      return point.setY((yHit ?? rim.group.position.y) + lift);
+    };
+    view.worldSeaPoint = (x, y, lift) => {
+      if (globe) {
+        const [globeU, globeV] = toGlobeUV(x, y);
+        return spherePoint(globeU, globeV, radius + lift);
+      }
+      return planar(x, y, (mode === "island" ? -4.1 : mode === "planet" ? -.16 : 0) + lift);
     };
     view.globe = globe;
     if (mode === "planet") {
@@ -1376,7 +1856,8 @@
         brush.scale(overlay.width / dims.w, overlay.height / dims.h);
         paintRegions(brush, data.territory, false, true);
       }
-      rims.forEach((rim, i) => sculptIsland(view, rim, planar, texture, dims, i, false, overlay));
+      rims.forEach((rim, i) => sculptIsland(view, rim, planar, texture, dims, i, false, overlay, customBackdrop));
+      view.stuff.updateMatrixWorld(true);
     } else {
       starField(view);
       const geo = globe ? new T.SphereGeometry(radius, 192, 96) : new T.PlaneGeometry(sx, sz, 120, 74).rotateX(-Math.PI / 2);
@@ -1388,10 +1869,10 @@
           pos.setXYZ(i, pos.getX(i) * scale, pos.getY(i) * scale, pos.getZ(i) * scale);
         } else pos.setY(i, sampleHeight(u, v) * 2.25);
       }
-      if (globe) view.picks.push(globeSurface(view, geo, radius, data, globalTerrain));
+      if (globe) view.picks.push(globeSurface(view, geo, radius, data, globalTerrain, customBackdrop));
       else {
         geo.computeVertexNormals();
-        mesh(view, geo, new T.MeshStandardMaterial({ map: texture, color: texture ? 0xffffff : 0x56898e, roughness: .96 }), new T.Vector3());
+        mesh(view, geo, new T.MeshStandardMaterial({ map: texture, color: texture ? 0xffffff : 0x56898e, roughness: hasCustomArt ? .92 : .96 }), new T.Vector3());
       }
     }
 
@@ -1409,9 +1890,12 @@
         ring: new T.MeshBasicMaterial({ color, transparent: true, opacity: galaxy ? .46 : .84, depthWrite: false }),
         point: new T.MeshBasicMaterial({ color })
       }));
-      data.nodes.forEach(({ x, y, capital }, index) => {
+      const previousPositions = view.mobileCityPositions;
+      view.mobileCityPositions = new Map();
+      data.nodes.forEach(({ x, y, capital, mobile, preview, name, worldName }, index) => {
         const { color, ring, point } = paints[Number(!!capital)];
-        const foot = view.anchor(x, y, .045), up = globe ? foot.clone().normalize() : new T.Vector3(0, 1, 0);
+        const at = mobile ? view.worldSurfacePoint : view.anchor;
+        const foot = at(x, y, .045), up = globe ? foot.clone().normalize() : new T.Vector3(0, 1, 0);
         const height = galaxy ? .095 : capital ? .44 : .32;
         const head = foot.clone().addScaledVector(up, height);
         const perch = view.findIsland?.(x, y)?.group;
@@ -1434,7 +1918,46 @@
         tip.scale.setScalar(galaxy ? .095 : .043);
         const target = mesh(view, pickup, invisible, foot.clone().lerp(head, .67), current => current.nodes[index]?.open());
         target.scale.setScalar(capital ? .34 : .29);
-        if (perch) {
+        if (mobile) {
+          const badge = mesh(view, dial, new T.MeshBasicMaterial({ color: 0xd8a6ff }), foot.clone().addScaledVector(up, .11));
+          badge.quaternion.setFromUnitVectors(new T.Vector3(0, 1, 0), up);
+          badge.scale.set(.27, .23, .18);
+          tip.material = new T.MeshBasicMaterial({ color: 0xf2c5ff });
+          tip.scale.multiplyScalar(1.55);
+          const marker = new T.Group();
+          const vertical = new T.Vector3(0, 1, 0);
+          const inverse = new T.Quaternion().setFromUnitVectors(vertical, up).invert();
+          const pieces = view.stuff.children.slice(start);
+          for (const piece of pieces) {
+            piece.position.sub(foot).applyQuaternion(inverse);
+            piece.quaternion.premultiply(inverse);
+          }
+          marker.add(...pieces);
+          (view.spin || view.stuff).add(marker);
+          const id = JSON.stringify([worldName, name, dims.w, dims.h]);
+          const current = previousPositions?.get(id) || new T.Vector2(x, y);
+          view.mobileCityPositions.set(id, current);
+          const next = new T.Vector2(x, y);
+          let lastDay = Number(window.mobilePreviewDays) || 0;
+          let lastNode = data.nodes[index];
+          const update = (time, step) => {
+            const day = Number(window.mobilePreviewDays) || 0;
+            const node = view.data.nodes[index];
+            if (day !== lastDay || node !== lastNode) {
+              const pos = (node?.preview || preview)?.(day);
+              if (pos) next.set(pos.x, pos.y);
+              lastNode = node;
+              lastDay = day;
+            }
+            current.lerp(next, 1 - Math.exp(-24 * step));
+            if (current.distanceToSquared(next) < .0001) current.copy(next);
+            foot.copy(at(current.x, current.y, .045));
+            marker.position.copy(foot);
+            if (globe) marker.quaternion.setFromUnitVectors(vertical, up.copy(foot).normalize());
+          };
+          update(0, 0);
+          view.effects.push(update);
+        } else if (perch) {
           const pieces = view.stuff.children.slice(start);
           pieces.forEach(piece => piece.position.sub(perch.position));
           perch.add(...pieces);
@@ -1442,6 +1965,7 @@
         const label = document.createElement("button");
         label.type = "button";
         label.className = "studio-spatial-place";
+        if (mobile) label.dataset.mobile = "true";
         label.onclick = () => { view.data.close(); target.userData.open(view.data); };
         const mark = { index, foot, tip, label, w: 0, h: 0 };
         label.addEventListener("pointerleave", event => {
@@ -1460,55 +1984,17 @@
       paints.forEach((paint, i) => {
         if (!data.nodes.some(node => Number(!!node.capital) === i)) { paint.ring.dispose(); paint.point.dispose(); }
       });
+      if (data.nodes.every(node => node.mobile)) white.dispose();
     }
-    const wakePaint = galaxy ? new T.MeshBasicMaterial({ color: 0x71aaff, transparent: true, opacity: .14,
-      depthWrite: false, blending: T.AdditiveBlending }) : null;
-    let hasWake = false;
-    for (const [index, route] of data.routes.entries()) {
-      const a = view.anchor(route.from.x, route.from.y, 0.13);
-      const b = view.anchor(route.to.x, route.to.y, 0.13);
-      const span = a.distanceTo(b);
-      if (span < 0.001) continue;
-      const normalA = a.clone().normalize(), normalB = b.clone().normalize();
-      const axis = normalA.clone().cross(normalB);
-      if (axis.lengthSq() < 1e-8) axis.crossVectors(normalA, Math.abs(normalA.y) < 0.9 ? new T.Vector3(0, 1, 0) : new T.Vector3(1, 0, 0));
-      axis.normalize();
-      const angle = a.angleTo(b);
-      const arc = Array.from({ length: 41 }, (_, i) => {
-        const t = i / 40;
-        const bump = 4 * t * (1 - t) * (.36 + span * (galaxy ? .047 : .092));
-        if (globe) {
-          return normalA.clone().applyAxisAngle(axis, t * angle).multiplyScalar(a.length() * (1 - t) + b.length() * t + bump);
-        }
-        const point = a.clone().lerp(b, t);
-        point.y += bump;
-        return point;
-      });
-      const color = mode === "island" ? 0xffc76a : mode === "planet" ? 0xb2eeff : route.type === "sea" ? 0x58bbfc : 0xffd692;
-      const start = view.stuff.children.length;
-      const beam = luminousLine(view, arc, color, arc.map((point, i) => .14 + .66 * Math.sin(i / 40 * Math.PI) ** .68), mode !== "island");
-      if (wakePaint) {
-        mesh(view, new T.TubeGeometry(new T.CatmullRomCurve3(arc), 24, .047, 5, false), wakePaint, new T.Vector3());
-        hasWake = true;
-      }
-      const spark = glowSprite(view, "spot", color, .86, a, galaxy ? .55 : .32);
-      const from = view.findIsland?.(route.from.x, route.from.y);
-      const to = view.findIsland?.(route.to.x, route.to.y);
-      if (view.spin) view.spin.add(...view.stuff.children.slice(start));
-      view.effects.push(time => {
-        const offA = from?.group ? from.group.position.y - from.altitude : 0;
-        const offB = to?.group ? to.group.position.y - to.altitude : 0;
-        beam.material.uniforms.offsets.value.set(offA, offB);
-        const progress = (time * .65 / (span + 1.8) + index * .618034) % 1;
-        const cursor = progress * 40, i = Math.floor(cursor);
-        spark.position.copy(arc[i]).lerp(arc[i + 1], cursor - i);
-        spark.position.y += offA * (1 - progress) + offB * progress;
-      });
+    for (const route of data.routes) {
+      drawWorldTransport(view, route, dims);
     }
-    if (!hasWake) wakePaint?.dispose();
+    for (const node of data.nodes) {
+      if (node.track) drawWorldMobileTrack(view, node, dims);
+    }
   }
   function placeModel(view, category, pattern, index, parcel) {
-    const root = new URL("./vendor/models/", entry.src);
+    const root = new URL("./vendor/models/", entryUrl);
     const group = view.stuff;
     const unavailable = () => {
       if (view.stuff !== group || active !== view || modelHintShown) return;
@@ -1600,7 +2086,6 @@
             return paint;
           };
           object.material = Array.isArray(object.material) ? object.material.map(adjust) : adjust(object.material);
-          sharedMeshes.add(object);
           object.castShadow = object.receiveShadow = true;
           if (parcel.open) {
             object.userData.open = parcel.open;
@@ -2193,12 +2678,15 @@
 
   function layout(view, data) {
     view.data = data;
-    const structure = data.scope === "world" ? [data.surface.revision, data.visual.season, data.nodes.map(({ x, y, name, capital }) => [x, y, name, capital]), data.routes, relief, data.territory?.revision, data.territory?.mode, data.territory?.regions.map(region => region.anchor)]
+    const customBackdrop = data.scope === "world" ? getBackdropState(data) : null;
+    const structure = data.scope === "world" ? [data.surface.revision, data.visual.season, data.nodes.map(({ x, y, name, capital }) => [x, y, name, capital]), data.routes, relief, data.territory?.revision, data.territory?.mode, data.territory?.regions.map(region => [region.name, region.color, region.anchor]), data.backdrop?.url, data.backdrop?.mode, data.backdrop?.reliefGain, Boolean(customBackdrop?.image)]
       : [data.name, data.style, data.visual.cityEdges, data.buildings.map(({ b, lay, cells }) => [b.id, b.name, b.type, b.is_ambient, lay, cells]), data.features];
+    if (data.scope === "world") structure.push(window.pack?.pack_meta?.polar_ice_range ?? .4);
     const identity = JSON.stringify([data.scope, data.name, data.mode, data.visual.theme, data.dims, data.scope === "world" && data.mode === "city" && relief]);
     const signature = JSON.stringify([identity, structure]);
     if (signature !== view.signature) {
       view.signature = signature;
+      cancelAnimationFrame(view.frame);
       clearScene(view);
       view.attendanceStamp = null;
       view.scene.background = new view.T.Color(data.mode === "island" ? 0x567999 : 0x080f22);
@@ -2214,6 +2702,7 @@
       view.sun.shadow.camera.updateProjectionMatrix();
       view.sun.shadow.mapSize.set(1024, 1024);
       view.sun.shadow.normalBias = 0.03;
+      view.visibility();
     }
     if (identity !== view.identity) {
       view.identity = identity;

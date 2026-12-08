@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import lore_service as ls
+from .room_semantics import validate_room_fields
 from . import world_rules as wr
 
 VALID_PAGE_SCOPES = frozenset({
@@ -212,6 +213,14 @@ def _merge_floor_obj(old_floor: Mapping[str, Any] | None, new_floor: Mapping[str
                 out["rooms"] = old_rooms
         else:
             out[k] = copy.deepcopy(v)
+    if "entrances" not in new_floor and "entrance" in new_floor:
+        door = new_floor["entrance"]
+        out["entrances"] = [copy.deepcopy(door)] if isinstance(door, Mapping) else []
+    if isinstance(out.get("entrances"), list):
+        if out["entrances"]:
+            out["entrance"] = copy.deepcopy(out["entrances"][0])
+        else:
+            out.pop("entrance", None)
     return out
 
 
@@ -310,11 +319,12 @@ def export_page_slice(pack: Mapping[str, Any], page_scope: str, target_key: str 
             "map_width": meta.get("map_width"),
             "map_height": meta.get("map_height"),
             "world_map_image_ref": meta.get("world_map_image_ref", ""),
+            "nations": copy.deepcopy(wc.get("nations") or []),
             "world_terrains": copy.deepcopy(wc.get("world_terrains") or []),
             "cities": [
                 {
                     k: copy.deepcopy(c[k])
-                    for k in ("name", "region", "climate", "desc", "landmarks", "foods", "weathers", "local_npcs", "stay_days", "pos", "image_ref", "locked")
+                    for k in ("name", "region", "nation_id", "is_capital", "is_mobile", "mobile_orbit", "climate", "desc", "landmarks", "foods", "weathers", "local_npcs", "stay_days", "pos", "image_ref", "locked")
                     if k in c
                 }
                 for c in (wc.get("cities") or [])
@@ -679,8 +689,8 @@ def preview_and_plan_page_import(
 
                     ex_rms = [r for r in ((ex_fl or {}).get("rooms") or []) if isinstance(r, Mapping)]
                     merged_fl_sim = _merge_floor_obj(ex_fl, fl, merge_rooms=False)
-                    f_cols = ls._safe_int(merged_fl_sim.get("grid_cols"), 20, 6, 40)
-                    f_rows = ls._safe_int(merged_fl_sim.get("grid_rows"), 14, 4, 28)
+                    f_cols = ls._safe_int(merged_fl_sim.get("grid_cols"), 20, 6, 64)
+                    f_rows = ls._safe_int(merged_fl_sim.get("grid_rows"), 14, 4, 48)
                     fl_shape_rel = normalize_shape_cells(merged_fl_sim.get("shape_cells"), f_cols, f_rows)
                     fl_outline = {(c[0], c[1]) for c in fl_shape_rel} if fl_shape_rel is not None else None
                     sim_rms = {str(r.get("id") or f"__old_{i}"): copy.deepcopy(dict(r)) for i, r in enumerate(ex_rms)}
@@ -907,6 +917,11 @@ def preview_and_plan_page_import(
             if znm:
                 z_name_to_id[znm] = zid
             cand = _merge_room_obj(ex, z)
+            if room_error := validate_room_fields(cand):
+                counts["conflict_count"] += 1
+                can_import = False
+                items_preview.append({"name": znm, "action": "conflict", "reason": room_error})
+                continue
             fid = str(cand.get("floor_id") or "").strip()
             if fid and fid not in fl_map:
                 avail_hint = f"当前楼层：{', '.join(fl_map.keys())}" if fl_map else "当前尚无楼层列表(base_floors)"
@@ -933,8 +948,8 @@ def preview_and_plan_page_import(
                     continue
 
             fl = fl_map.get(fid)
-            cols = ls._safe_int((fl or {}).get("grid_cols"), 20, 8, 40)
-            rows = ls._safe_int((fl or {}).get("grid_rows"), 14, 5, 28)
+            cols = ls._safe_int((fl or {}).get("grid_cols"), 20, 6, 64)
+            rows = ls._safe_int((fl or {}).get("grid_rows"), 14, 4, 48)
             lay = cand.get("layout")
             if isinstance(lay, Mapping):
                 lx, ly = ls._safe_int(lay.get("x"), -1), ls._safe_int(lay.get("y"), -1)
@@ -963,8 +978,8 @@ def preview_and_plan_page_import(
         by_floor_outlines: dict[str, set[tuple[int, int]] | None] = {}
         for fl in fl_map.values():
             fid = str(fl.get("id") or "")
-            cols = ls._safe_int(fl.get("grid_cols"), 20, 6, 40)
-            rows = ls._safe_int(fl.get("grid_rows"), 14, 4, 28)
+            cols = ls._safe_int(fl.get("grid_cols"), 20, 6, 64)
+            rows = ls._safe_int(fl.get("grid_rows"), 14, 4, 48)
             sh_rel = normalize_shape_cells(fl.get("shape_cells"), cols, rows)
             fl_out = {(c[0], c[1]) for c in sh_rel} if sh_rel is not None else None
             by_floor_outlines[fid] = fl_out
@@ -997,8 +1012,8 @@ def preview_and_plan_page_import(
             if fl_map and fid not in fl_map:
                 fid = next(iter(fl_map.keys()))
             fl = fl_map.get(fid)
-            cols = ls._safe_int((fl or {}).get("grid_cols"), 20, 6, 40)
-            rows = ls._safe_int((fl or {}).get("grid_rows"), 14, 4, 28)
+            cols = ls._safe_int((fl or {}).get("grid_cols"), 20, 6, 64)
+            rows = ls._safe_int((fl or {}).get("grid_rows"), 14, 4, 48)
             fl_out = by_floor_outlines.get(fid)
             z_lay = z.get("layout")
             if isinstance(z_lay, Mapping):
@@ -1148,6 +1163,18 @@ def apply_page_import_to_pack(
             meta["map_height"] = inner["map_height"]
         if inner.get("world_map_image_ref"):
             meta["world_map_image_ref"] = inner["world_map_image_ref"]
+        if isinstance(inner.get("nations"), list):
+            ex_n = {str(n.get("id")): i for i, n in enumerate(wc.get("nations") or []) if isinstance(n, Mapping) and n.get("id")}
+            n_list = list(wc.get("nations") or [])
+            for n in inner["nations"]:
+                if isinstance(n, Mapping) and n.get("id"):
+                    nid = str(n["id"])
+                    if nid in ex_n:
+                        n_list[ex_n[nid]] = copy.deepcopy(dict(n))
+                    else:
+                        ex_n[nid] = len(n_list)
+                        n_list.append(copy.deepcopy(dict(n)))
+            wc["nations"] = n_list
         if isinstance(inner.get("world_terrains"), list):
             ex_t = {str(t.get("id")): i for i, t in enumerate(wc.get("world_terrains") or []) if isinstance(t, Mapping) and t.get("id")}
             t_list = list(wc.get("world_terrains") or [])

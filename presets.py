@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from .room_semantics import label_default_rooms
 from .world_templates import WORLD_TEMPLATES
 
 
@@ -11,7 +12,7 @@ def get_empty_preset() -> dict[str, Any]:
     return {
         "pack_meta": {
             "name": "空白通用世界",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "author": "给TA的世界",
             "desc": "从零开始自由搭建的世界骨架，可自由添加城市、街区、多载体房屋与海陆空航线。",
             "travel_mode": "local_daily",
@@ -27,6 +28,7 @@ def get_empty_preset() -> dict[str, Any]:
         "world_config": {
             "indoor_zones": [],
             "base_floors": [],
+            "nations": [],
             "cities": [],
             "routes": [],
             "world_terrains": [],
@@ -83,7 +85,7 @@ def get_modern_daily_preset() -> dict[str, Any]:
     return {
         "pack_meta": {
             "name": "现代都市 · 晴窗日常",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "author": "给TA的世界",
             "desc": "气候温和、烟火气十足的现代滨海与内陆相连都市圈：日常可居家休息、逛街角老书店与湿地公园，也可顺着海陆交通去邻近街区小逛。",
             "travel_mode": "local_daily",
@@ -105,15 +107,21 @@ def get_modern_daily_preset() -> dict[str, Any]:
                     "grid_cols": 16,
                     "grid_rows": 12,
                     "corridors": [
-                        {"id": "cor_main", "label": "入户过道", "x": 1, "y": 5, "w": 14, "h": 2}
+                        {"id": "cor_main", "label": "入户过道", "x": 2, "y": 5, "w": 13, "h": 2}
                     ],
-                    "entrance": {"x": 1, "y": 5, "side": "left", "label": "主入户门"},
+                    "entrance": {"x": 0, "y": 5, "side": "left", "label": "主入户门"},
                     "stairs": [],
                 }
             ],
-            "indoor_zones": [
+            "indoor_zones": label_default_rooms([
+                {
+                    "id": "z_entry", "floor_id": "f_1", "name": "玄关", "room_function": "entryway",
+                    "layout": {"x": 0, "y": 5, "w": 2, "h": 2},
+                    "door": {"x": 1, "y": 5, "side": "right"},
+                },
                 {
                     "id": "z_living", "floor_id": "f_1", "name": "客厅沙发",
+                    "room_function": "living",
                     "attr": "窝着休息、听歌、喝热饮、晒太阳", "tags": ["quiet", "caring", "social"],
                     "noise_level": "normal", "weight": 3, "w": 5, "h": 4,
                     "layout": {"x": 2, "y": 1, "w": 5, "h": 4},
@@ -121,6 +129,7 @@ def get_modern_daily_preset() -> dict[str, Any]:
                 },
                 {
                     "id": "z_kitchen", "floor_id": "f_1", "name": "厨房与餐桌",
+                    "room_function": "dining",
                     "attr": "泡茶、做简单三餐、试做小点心", "tags": ["caring", "social"],
                     "noise_level": "normal", "weight": 2, "w": 5, "h": 4,
                     "layout": {"x": 8, "y": 1, "w": 5, "h": 4},
@@ -128,6 +137,7 @@ def get_modern_daily_preset() -> dict[str, Any]:
                 },
                 {
                     "id": "z_study", "floor_id": "f_1", "name": "卧室与书桌",
+                    "room_function": "bedroom", "room_owner_mode": "protagonist",
                     "attr": "看书、整理笔记、听雨放空、午休", "tags": ["quiet", "scholarly"],
                     "noise_level": "quiet", "weight": 3, "w": 5, "h": 4,
                     "layout": {"x": 2, "y": 7, "w": 5, "h": 4},
@@ -135,12 +145,28 @@ def get_modern_daily_preset() -> dict[str, Any]:
                 },
                 {
                     "id": "z_balcony", "floor_id": "f_1", "name": "阳台小花架",
+                    "room_function": "outdoor",
                     "attr": "给绿植浇水、吹风、看街景天色", "tags": ["quiet", "outdoor"],
-                    "noise_level": "quiet", "weight": 2, "w": 5, "h": 4,
-                    "layout": {"x": 8, "y": 7, "w": 5, "h": 4},
-                    "door": {"x": 10, "y": 7, "side": "top"},
+                    "noise_level": "quiet", "weight": 2, "w": 3, "h": 4,
+                    "layout": {"x": 8, "y": 7, "w": 3, "h": 4},
+                    "door": {"x": 9, "y": 7, "side": "top"},
                 },
-            ],
+                {
+                    "id": "z_home_study", "floor_id": "f_1", "name": "书房", "room_function": "study",
+                    "layout": {"x": 13, "y": 1, "w": 3, "h": 4},
+                    "door": {"x": 14, "y": 4, "side": "bottom"},
+                },
+                {
+                    "id": "z_home_bath", "floor_id": "f_1", "name": "洗漱间", "room_function": "bathroom",
+                    "layout": {"x": 13, "y": 7, "w": 3, "h": 4},
+                    "door": {"x": 14, "y": 7, "side": "top"},
+                },
+                {
+                    "id": "z_home_workshop", "floor_id": "f_1", "name": "工坊", "room_function": "workshop",
+                    "layout": {"x": 11, "y": 7, "w": 2, "h": 4},
+                    "door": {"x": 12, "y": 7, "side": "top"},
+                },
+            ]),
             "cities": [
                 {
                     "name": "市中心商业街",

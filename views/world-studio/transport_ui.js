@@ -99,7 +99,7 @@
                 <option value="air">空运星海</option>
               </select>
             </div>
-            <div><label>耗时倍率</label><input id="tmSpeed" type="number" step="0.1" min="0.1" max="5" value="1.0" /></div>
+            <div><label>自定义速度（常规陆路 1.0×；已识别方式采用固定阶梯）</label><input id="tmSpeed" type="number" step="0.01" min="0.1" max="10" value="1.0" /></div>
           </div>
           <div class="row">
             <div><label>个人单日最大跳数</label><input id="tmHops" type="number" min="1" max="10" value="1" /></div>
@@ -514,16 +514,16 @@
     setChk("tmReqSrv", true);
   }
 
-  function saveTransportMode() {
+  async function saveTransportMode() {
     if (!window.pack || !window.pack.world_config) return;
     const name = (document.getElementById("tmName")?.value || "").trim();
-    if (!name) return alert("请输入交通方式名称");
+    if (!name) return window.studioAlert("请输入交通方式名称");
     let id = (document.getElementById("tmId")?.value || "").trim();
     if (!id) id = `mode_${Date.now().toString(36).slice(-5)}`;
     const subjs = [];
     if (document.getElementById("tmSubjBase")?.checked) subjs.push("mobile_base");
     if (document.getElementById("tmSubjSolo")?.checked) subjs.push("character_solo");
-    if (!subjs.length) return alert("请至少勾选一种适用主体（移动住所 或 个人出行）");
+    if (!subjs.length) return window.studioAlert("请至少勾选一种适用主体（移动住所 或 个人出行）");
 
     const routeType = (document.getElementById("tmRouteType")?.value || "land").trim();
     const modeObj = {
@@ -532,7 +532,7 @@
       route_type: ["land", "sea", "air"].includes(routeType) ? routeType : "land",
       subjects: subjs,
       default_days: [1, 3],
-      speed_factor: Math.max(0.1, Math.min(5, Number(document.getElementById("tmSpeed")?.value) || 1.0)),
+      speed_multiplier: Math.max(0.1, Math.min(10, Number(document.getElementById("tmSpeed")?.value) || 1.0)),
       max_hops_per_day: Math.max(1, Math.min(10, parseInt(document.getElementById("tmHops")?.value || "1", 10) || 1)),
       required_origin_facilities: safeList(document.getElementById("tmOrigFac")?.value || ""),
       required_dest_facilities: safeList(document.getElementById("tmDestFac")?.value || ""),
@@ -573,7 +573,8 @@
       const rt = ROUTE_TYPE_LABELS[m.route_type || "land"] || "陆路";
       const fac = [...(m.required_origin_facilities || []), ...(m.required_dest_facilities || [])];
       const prefs = m.preferred_character_tags || m.required_character_tags || [];
-      const subText = `${rt} ｜ ${subjs} ｜ 倍率×${m.speed_factor || 1}${fac.length ? ` ｜ 需设施：${fac.join("、")}` : ""}${prefs.length ? ` ｜ 偏好：${prefs.join("、")}` : ""}`;
+      const speed = estimateRouteDays([1, 1], m, m.route_type).speed;
+      const subText = `${rt} ｜ ${subjs} ｜ ${speed ? `速度 ${speed}×` : "瞬达"}${fac.length ? ` ｜ 需设施：${fac.join("、")}` : ""}${prefs.length ? ` ｜ 偏好：${prefs.join("、")}` : ""}`;
       el.appendChild(window.makeListCard(
         m.name,
         subText,
@@ -590,7 +591,7 @@
           document.getElementById("tmRouteType").value = m.route_type || "land";
           document.getElementById("tmSubjBase").checked = (m.subjects || []).includes("mobile_base");
           document.getElementById("tmSubjSolo").checked = (m.subjects || []).includes("character_solo");
-          document.getElementById("tmSpeed").value = String(m.speed_factor ?? 1.0);
+          document.getElementById("tmSpeed").value = String(estimateRouteDays([1, 1], m, m.route_type).speed || 1);
           document.getElementById("tmHops").value = String(m.max_hops_per_day ?? 1);
           document.getElementById("tmOrigFac").value = (m.required_origin_facilities || []).join(",");
           document.getElementById("tmDestFac").value = (m.required_dest_facilities || []).join(",");
@@ -669,7 +670,7 @@
     return list.find(d => d && d.active !== false && Number(d.remaining_days || 0) > 0 && ((d.from === from && d.to === to) || (d.from === to && d.to === from))) || null;
   }
 
-  function toggleRouteDisruption(from, to) {
+  async function toggleRouteDisruption(from, to) {
     if (!window.pack || !window.pack.world_config) return;
     if (!Array.isArray(window.pack.world_config.route_disruptions)) window.pack.world_config.route_disruptions = [];
     const list = window.pack.world_config.route_disruptions;
@@ -678,7 +679,7 @@
       list.splice(idx, 1);
       window.showToast(`已解除【${from} ↔ ${to}】的航线封锁。`, "ok");
     } else {
-      const reason = prompt("请输入封锁原因（如：暴风雨封航 / 道路抢修）：", "暴风雨临时封航");
+      const reason = await window.studioPrompt("请输入封锁原因（如：暴风雨封航 / 道路抢修）：", "暴风雨临时封航");
       if (reason === null) return;
       list.push({
         id: `dis_${Date.now().toString(36)}`,
@@ -765,7 +766,7 @@
           const line = document.createElement("div");
           line.className = "hint";
           const rtName = ROUTE_TYPE_LABELS[s.route_type || "land"] || "陆路";
-          line.textContent = `✓ ${s.mode_name} · ${rtName}：${s.effective_days[0]}~${s.effective_days[1]} 天${s.is_legacy ? " · 默认通行" : ""}`;
+          line.textContent = `✓ ${s.mode_name} · ${rtName}：${s.instant ? "瞬达" : `${s.effective_days[0]}~${s.effective_days[1]} 天（${s.speed_factor}×）`}${s.is_legacy ? " · 默认通行" : ""}`;
           card.appendChild(line);
         });
         (ev.unavailable_services || []).forEach(u => {
@@ -783,6 +784,30 @@
       }
       diagBox.appendChild(card);
     }
+  }
+
+  const speedTiers = [
+    [0, /传送|空间门|星门|任意门|\b(?:teleport\w*|portal|stargate|warp gate)\b/i],
+    [4.2, /航空|飞机|客机|穿梭机|曲率飞船|\b(?:jet|airplane|airliner|aviation|shuttle|spacecraft|spaceship)\b/i],
+    [3, /飞空艇|飞艇|骑龙|狮鹫|飞行坐骑|御剑|\b(?:airship|dragon|griffin|flying mount|sword flight)\b/i],
+    [2, /铁路|列车|蒸汽干线|磁浮|磁悬浮|\b(?:rail\w*|train|maglev)\b/i],
+    [1.45, /水路|水运|河船|海运|海船|轮渡|渡轮|海航|\b(?:sea|water|ship|boat|ferry|sailing)\b/i],
+    [1.25, /骑马|轻骑|陆行坐骑|驿马|\b(?:horse\w*|cavalry|land mount)\b/i],
+    [.75, /移动基地|陆行要塞|移动城|\b(?:carrier|mobile base|land fortress|mobile city|mothership)\b/i],
+    [.6, /徒步|步行|重载商队|\b(?:walk\w*|foot|heavy caravan)\b/i],
+    [1, /陆路|公路|汽车|房车|马车|官道|\b(?:road|car|rv|motorhome|carriage)\b/i],
+  ];
+  const inferSpeed = text => speedTiers.find(([, pattern]) => pattern.test(text.replace(/[_-]/g, " ")))?.[0];
+  function estimateRouteDays(base, mode, type, carrier, manual) {
+    const inferred = mode ? inferSpeed(`${mode.id || ""} ${mode.name || ""}`) : undefined;
+    const carrierSpeed = inferSpeed(carrier === "airship" && type === "sea" ? "sea" : carrier || "");
+    const speed = inferred === 0 ? 0 : carrierSpeed ?? inferred ?? (mode && !/^standard_(base|solo)$/.test(mode.id)
+      ? Number(mode.speed_multiplier) || Math.round(100 / Math.max(.1, Math.min(5, Number(mode.speed_factor) || 1))) / 100
+      : !carrier && type === "sea" ? 1.45 : !carrier && type === "air" ? 4.2 : 1);
+    const days = manual == null ? (speed ? base.map(day => Math.max(1, Math.ceil(day / speed))) : [1, 1])
+      : Array.isArray(manual) ? manual : [manual, manual];
+    const instant = speed === 0 && days.at(-1) <= 1;
+    return { days, speed, instant, label: instant ? "瞬达" : days[0] === days.at(-1) ? `${days[0]}天` : `${days[0]}–${days.at(-1)}天` };
   }
 
   function renderRouteServiceEditor(from, to, oneWay) {
@@ -825,6 +850,46 @@
     const terrs = Array.isArray(routeObj.terrains) ? routeObj.terrains : [];
     terrInfo.textContent = `沿途识别地形：${terrs.length ? terrs.join("、") : "普通平地（保存时自动随地图地形刷新）"}`;
     srvBox.appendChild(terrInfo);
+
+    const isWater = ["sea", "水路", "海运", "航船"].includes(String(routeObj.route_type || "").trim().toLowerCase());
+    const hasWaypoints = Array.isArray(routeObj.waypoints) && routeObj.waypoints.length >= 1;
+    if (isWater && !hasWaypoints) {
+      const curveBox = document.createElement("div");
+      curveBox.style.cssText = "margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--card-soft);border:1px solid var(--border);display:grid;gap:4px;";
+      const curveHead = document.createElement("div");
+      curveHead.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;";
+      const curveLbl = document.createElement("span");
+      const fmtCurve = (v) => Math.abs(v) < 0.05 ? "自动外海绕行" : `${v > 0 ? "正向" : "反向"}偏移 ${Math.abs(v).toFixed(1)}`;
+      curveLbl.textContent = `水路弯曲方向与弧度：${fmtCurve(Number(routeObj.sea_curve) || 0)}`;
+      const curveReset = document.createElement("button");
+      curveReset.type = "button";
+      curveReset.textContent = "自动外海";
+      curveReset.style.cssText = "padding:2px 8px;font-size:11px;";
+      const curveRange = document.createElement("input");
+      curveRange.type = "range";
+      curveRange.min = "-2.5";
+      curveRange.max = "2.5";
+      curveRange.step = "0.1";
+      curveRange.value = String(Number(routeObj.sea_curve) || 0);
+      curveRange.oninput = () => {
+        const val = Number(curveRange.value) || 0;
+        if (Math.abs(val) < 0.05) delete routeObj.sea_curve;
+        else routeObj.sea_curve = Math.round(val * 10) / 10;
+        curveLbl.textContent = `水路弯曲方向与弧度：${fmtCurve(Number(routeObj.sea_curve) || 0)}`;
+        if (typeof window.markPackDirty === "function") window.markPackDirty();
+        if (typeof window.renderMap === "function") window.renderMap();
+      };
+      curveReset.onclick = () => {
+        delete routeObj.sea_curve;
+        curveRange.value = "0";
+        curveLbl.textContent = `水路弯曲方向与弧度：${fmtCurve(0)}`;
+        if (typeof window.markPackDirty === "function") window.markPackDirty();
+        if (typeof window.renderMap === "function") window.renderMap();
+      };
+      curveHead.append(curveLbl, curveReset);
+      curveBox.append(curveHead, curveRange);
+      srvBox.appendChild(curveBox);
+    }
 
     // 2) 动态航线封锁快捷管理
     const dis = findActiveDisruptionForRoute(from, to);
@@ -910,8 +975,33 @@
           refreshRouteDiagPanel();
         };
         itemLbl.appendChild(chk);
-        itemLbl.appendChild(document.createTextNode(m.name));
+        const carrier = m.subjects?.includes("mobile_base") && window.pack.pack_meta?.travel_subject === "mobile_base"
+          ? window.pack.pack_meta?.carrier_type : "";
+        const estimate = estimateRouteDays(routeObj.days || [2, 4], m, routeObj.route_type, carrier, cur?.days);
+        itemLbl.appendChild(document.createTextNode(`${m.name} · ${estimate.label}${estimate.speed ? `（${estimate.speed}×）` : ""}`));
         list.appendChild(itemLbl);
+        if (chk.checked) {
+          const input = document.createElement("input");
+          input.placeholder = "自动，可填 3 或 2-4";
+          input.setAttribute("aria-label", `${m.name}自定义实际天数`);
+          input.value = cur?.days == null ? "" : Array.isArray(cur.days) ? cur.days.join("-") : String(cur.days);
+          input.onchange = () => {
+            const text = input.value.trim(), parsed = /^(\d{1,3})(?:\s*[-–~]\s*(\d{1,3}))?$/.exec(text);
+            if (text && (!parsed || [parsed[1], parsed[2] || parsed[1]].some(n => +n < 1 || +n > 365))) {
+              window.showToast("实际天数须为 1–365，留空使用速度估算。", "err");
+              return;
+            }
+            const entry = typeof cur === "string" ? { mode_id: m.id, direction: "both", enabled: true } : cur;
+            if (entry !== cur) routeObj.services[routeObj.services.indexOf(cur)] = entry;
+            if (parsed) entry.days = [+parsed[1], +(parsed[2] || parsed[1])].sort((a, b) => a - b);
+            else delete entry.days;
+            window.markPackDirty?.();
+            renderRouteServiceEditor(from, to, oneWay);
+            window.renderMap?.();
+            refreshRouteDiagPanel();
+          };
+          list.append(input);
+        }
       });
       srvBox.appendChild(list);
     }
@@ -1033,6 +1123,7 @@
     addCustomBuildingFacility,
     renderBuildingFacilitiesEditor,
     renderRouteServiceEditor,
+    estimateRouteDays,
     refreshRouteDiagPanel,
     renderRouteSidebarDetails,
     renderAwayTracks

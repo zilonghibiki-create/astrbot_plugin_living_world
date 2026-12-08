@@ -87,7 +87,7 @@ class OpenWorldBridge:
             for row in [*pack.get("characters_dict", []), *world.get("roster", [])]:
                 if row.get("name"):
                     profiles.setdefault(row["name"], {}).update({
-                        field: row[field] for field in ("portrait_ref", "avatar_ref") if row.get(field)
+                        field: row[field] for field in ("portrait_ref", "avatar_ref", "chibi_ref") if row.get(field)
                     })
             travel = state.get("travel", {}) if current else {}
             home = meta.get("home_city") or next(iter(cities), "")
@@ -104,7 +104,7 @@ class OpenWorldBridge:
                     routes[track.get("name")] = (legs[index].get("from"), legs[index].get("to"), track.get("leg_day"), track.get("leg_total_days"))
 
             def asset(value: Any) -> str | None:
-                return value if isinstance(value, str) and re.fullmatch(r"assets/[0-9a-f]{32}\.(?:png|jpe?g|webp)", value) else None
+                return value if isinstance(value, str) and re.fullmatch(r"assets/[0-9a-f]{32}\.(?:png|jpe?g|webp|gif)", value) else None
 
             def xy(value: Any) -> dict[str, float] | None:
                 if not isinstance(value, dict):
@@ -149,6 +149,7 @@ class OpenWorldBridge:
                     "floor_id": room.get("floor_id") if room else None,
                     "portrait_ref": asset(meta.get("character_portrait_ref") if lead else profile.get("portrait_ref")),
                     "avatar_ref": asset(meta.get("character_avatar_ref") if lead else profile.get("avatar_ref")),
+                    "chibi_ref": asset(meta.get("character_chibi_ref") if lead else profile.get("chibi_ref")),
                 }
 
             people = []

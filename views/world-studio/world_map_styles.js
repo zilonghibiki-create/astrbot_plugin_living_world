@@ -240,11 +240,11 @@
 
     context.save();
     // 湖泊绘制
-    (terrain.lakes || []).forEach((lakeObj) => {
-      const lake = Array.isArray(lakeObj) ? lakeObj : lakeObj?.points;
-      if (!Array.isArray(lake) || lake.length < 3) return;
+    (Array.isArray(terrain.lakes) ? terrain.lakes : []).forEach(lake => {
+      const points = window.LivingWorldTerrain.lakePolygonPoints(lake);
+      if (!points.length) return;
       context.beginPath();
-      lake.forEach(([x, y], index) => {
+      points.forEach(([x, y], index) => {
         const px = isPixel ? Math.round(x * width / 4) * 4 : x * width;
         const py = isPixel ? Math.round(y * height / 4) * 4 : y * height;
         if (index === 0) context.moveTo(px, py);
@@ -1081,6 +1081,110 @@
   }
 
   // 统一入口：渲染任意 7 套画风到离屏缓冲
+  const backdropVectors = new WeakMap();
+
+  // 平滑标量场上插值提取闭合等值线；补一圈零值，让贴边大陆也能正确填充。
+  function backdropContour(field, mask, threshold) {
+    const { columns: w, rows: h } = field, stride = w + 2;
+    const grid = new Float32Array(stride * (h + 2));
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let sum = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        sum += mask(clamp(y + dy, 0, h - 1) * w + clamp(x + dx, 0, w - 1)) * (dx ? 1 : 2) * (dy ? 1 : 2);
+      }
+      grid[(y + 1) * stride + x + 1] = sum / 16;
+    }
+    const nodes = new Map();
+    function edge(a, b) {
+      const id = Math.min(a, b) * 2 + Number(Math.abs(a - b) !== 1);
+      if (!nodes.has(id)) {
+        const t = (threshold - grid[a]) / (grid[b] - grid[a]);
+        nodes.set(id, { x: lerp(a % stride, b % stride, t) - .5, y: lerp(Math.floor(a / stride), Math.floor(b / stride), t) - .5, links: [] });
+      }
+      return nodes.get(id);
+    }
+    for (let y = 0; y <= h; y++) for (let x = 0; x <= w; x++) {
+      const a = y * stride + x, corners = [a, a + 1, a + stride + 1, a + stride];
+      const hits = [];
+      corners.forEach((p, j) => {
+        const q = corners[(j + 1) % 4];
+        if ((grid[p] > threshold) !== (grid[q] > threshold)) hits.push(edge(p, q));
+      });
+      if (hits.length === 4) {
+        const middle = corners.reduce((sum, p) => sum + grid[p], 0) / 4 > threshold;
+        if (middle !== (grid[a] > threshold)) hits.push(hits.shift());
+      }
+      for (let j = 0; j < hits.length; j += 2) {
+        hits[j].links.push(hits[j + 1]); hits[j + 1].links.push(hits[j]);
+      }
+    }
+    const paths = [];
+    const xy = (x, y) => `${x.toFixed(2)} ${y.toFixed(2)}`;
+    const mid = (a, b) => xy((a.x + b.x) / 2, (a.y + b.y) / 2);
+    for (const start of nodes.values()) {
+      if (start.used) continue;
+      const points = [];
+      let current = start, previous;
+      while (current && !current.used) {
+        points.push(current); current.used = true;
+        const next = current.links.find(node => node !== previous);
+        previous = current; current = next;
+      }
+      if (current !== start || points.length < 3) continue;
+      paths.push(`M${mid(points.at(-1), start)}` + points.map((p, i) =>
+        `Q${xy(p.x, p.y)} ${mid(p, points[(i + 1) % points.length])}`).join("") + "Z");
+    }
+    return paths.join("");
+  }
+
+  function renderBackdropVectors(svg, dims, field, theme, mode) {
+    const { columns: w, rows: h, semanticGrid, landMask, values } = field;
+    const style = getStyleMeta(theme), p = style.palette;
+    let geometry = backdropVectors.get(field);
+    if (!geometry) {
+      geometry = {
+        coast: backdropContour(field, i => landMask[i], .47),
+        regions: [1, 3, 4, 5, 6].map(kind => backdropContour(field, i => Number(semanticGrid[i] === kind), .31)),
+        relief: [.39, .54, .68].map(height => backdropContour(field, i => values[i], height)),
+      };
+      backdropVectors.set(field, geometry);
+    }
+    const make = (tag, attrs, parent) => {
+      const node = document.createElementNS(svg.namespaceURI, tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+      if (parent) parent.append(node);
+      return node;
+    };
+    const viewport = make("svg", { width: dims.w, height: dims.h, viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "none",
+      "pointer-events": "none", opacity: mode === "overlay" ? .48 : 1 });
+    const path = (d, fill, stroke, width, opacity = 1) => {
+      if (d) make("path", { d, fill, stroke, "stroke-width": width, "fill-rule": "evenodd",
+        "stroke-linejoin": "round", "stroke-linecap": "round", opacity }, viewport);
+    };
+    if (mode === "vector") make("rect", { width: w, height: h, fill: p.water }, viewport);
+    path(geometry.regions[0], p.shallow, "none", 0, .68);
+    path(geometry.coast, p.grass, p.shallow, 1.05);
+    [p.forest, p.desert, p.rock, p.snow].forEach((color, i) => path(geometry.regions[i + 1], color, "none", 0));
+    geometry.relief.forEach(d => path(d, "none", p.contour, .19, .48));
+    path(geometry.coast, "none", p.coast, style.isSpace ? .48 : .25, .86);
+    const motifs = [[], [], [], [], [], [], []];
+    const scale = Math.max(.75, w / 192);
+    for (let y = 3; y < h - 3; y += 4) for (let x = 3; x < w - 3; x += 4) {
+      const n = ((x * 131 + y * 73) % 101) / 101;
+      const u = x + n * 2, v = y + (1 - n) * 2;
+      const kind = semanticGrid[Math.floor(v) * w + Math.floor(u)];
+      if (![0, 3, 4, 5, 6].includes(kind) || (kind === 0 && n > .42)) continue;
+      const s = (.48 + n * .55) * scale;
+      const shape = kind === 0 ? (style.isSpace ? `m${-s} 0h${2*s}m${-s} ${-s}v${2*s}` : `q${s} ${-s} ${2*s} 0t${2*s} 0`)
+        : kind === 3 ? (style.pixelated ? `v${-s}h${s}v${s}z` : `l${s} ${-2*s} ${s} ${2*s}z m${-s} 0v${s}`)
+          : kind === 4 ? `q${s} ${-1.1*s} ${3*s} 0` : `q${s} ${-s} ${2*s} ${-2.4*s}l${1.5*s} ${2.4*s} m${-1.5*s} ${-2.4*s}l${.2*s} ${1.9*s}`;
+      motifs[kind].push(`M${u.toFixed(2)} ${v.toFixed(2)}${shape}`);
+    }
+    motifs.forEach((d, i) => path(d.join(""), "none", i === 0 ? p.shallow : p.ink, i === 3 ? .32 : .23, i === 0 ? .52 : .64));
+    (svg.querySelector("[data-world-backdrop]") || svg.querySelector("defs"))?.after(viewport);
+    if (!viewport.parentNode) svg.append(viewport);
+  }
+
   function renderTerrainBuffer(context, terrain, width, height, view, helpers) {
     const styleMeta = getStyleMeta(view.theme);
     if (styleMeta.id === "stellaris_stars") {
@@ -1191,6 +1295,7 @@
     normalizeStyleId,
     resolveAutomaticStyleId,
     renderTerrainBuffer,
+    renderBackdropVectors,
     fillExtendedStageBackdrop,
     getCityNodeStylePatch
   };

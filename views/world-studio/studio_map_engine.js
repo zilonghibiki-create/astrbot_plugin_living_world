@@ -63,7 +63,9 @@
     terrain_landmass: 0.62,
     terrain_sea_level: 0.48,
     terrain_relief: 0.72,
-    terrain_moisture: 0.58
+    terrain_moisture: 0.58,
+    backdrop_3d_mode: "continent_islands",
+    backdrop_relief_gain: 1.0
   };
 
   const state = {
@@ -217,6 +219,9 @@
       const value = Number(input[name]);
       result[name] = Number.isFinite(value) ? clamp(value, 0, 1) : DEFAULT_TERRAIN_OPTIONS[name];
     });
+    result.backdrop_3d_mode = normalizeBackdropMode(input.backdrop_3d_mode);
+    const bGain = Number(input.backdrop_relief_gain);
+    result.backdrop_relief_gain = Number.isFinite(bGain) ? clamp(bGain, 0, 2.5) : 1.0;
     return result;
   }
 
@@ -706,7 +711,36 @@
     context.fillRect(0, 0, width, height);
   }
 
+  let residenceTerrainSurface = null;
+  function getResidenceTerrainSurface() {
+    const terrain = state.lastSignature && state.terrain;
+    if (!terrain || !window.LivingWorldMapStyles?.renderTerrainBuffer) return state.buffer;
+    if (residenceTerrainSurface?.revision === state.lastSignature) return residenceTerrainSurface.canvas;
+    const canvas = document.createElement("canvas");
+    const scale = 2560 / Math.max(terrain.dims.w, terrain.dims.h);
+    canvas.width = Math.max(1, Math.round(terrain.dims.w * scale));
+    canvas.height = Math.max(1, Math.round(terrain.dims.h * scale));
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context) return state.buffer;
+    const view = { ...getVisualState(), qualityOptions: QUALITY_LEVELS.hd };
+    window.LivingWorldMapStyles.renderTerrainBuffer(context, terrain, canvas.width, canvas.height, view,
+      { randomSource, clamp, lerp, blend });
+    residenceTerrainSurface = { revision: state.lastSignature, canvas };
+    return canvas;
+  }
+
   function inspectTerrainAt(wx, wy) {
+    if (activeBackdropRef()) {
+      const field = getBackdrop()?.field;
+      if (!field || !Number.isFinite(wx) || !Number.isFinite(wy)) return null;
+      const dims = makeDimensions();
+      if (wx < 0 || wy < 0 || wx > dims.w || wy > dims.h) return null;
+      const x = Math.min(field.columns - 1, Math.floor(wx / dims.w * field.columns));
+      const y = Math.min(field.rows - 1, Math.floor(wy / dims.h * field.rows));
+      const i = y * field.columns + x;
+      return { kind: field.waterMask[i] && !field.ocean[i] ? "lake" : ["ocean", "ocean", "grassland", "forest", "desert", "mountain", "snowfield"][field.semanticGrid[i]],
+        isWater: Boolean(field.waterMask[i]), elevation: field.values[i] };
+    }
     const terrain = state.terrain;
     if (!terrain || !Number.isFinite(wx) || !Number.isFinite(wy)) return null;
     const view = getVisualState();
@@ -767,6 +801,397 @@
     return true;
   }
 
+  function normalizeBackdropMode(mode) {
+    const name = String(mode || "").trim().toLowerCase();
+    if (name === "continent" || name === "continent_ocean") return "continent_ocean";
+    if (name === "planet" || name === "full_planet") return "full_planet";
+    return "continent_islands";
+  }
+
+  const backdrops = new Map();
+  const backdropFields = new Map();
+  const worldMapVisible = () => !document.hidden && Boolean(document.getElementById("mapSvg")?.clientWidth);
+  const residenceMapVisible = () => !document.hidden && window.pack?.pack_meta?.residence_outdoor === "map_live"
+    && Boolean(document.getElementById("feSvg")?.clientWidth);
+
+  let backdropPreview = false;
+  let mountedBackdrop = "";
+  let backdropTheme = "auto";
+  function activeBackdropRef() {
+    return window.studioImageRef?.("world_map_image_ref") || "";
+  }
+
+  function isBackdropVector() {
+    return Boolean(activeBackdropRef() && (backdropPreview || window.pack?.pack_meta?.backdrop_terrain_layer === "vector"));
+  }
+
+  function getBackdrop(ref = activeBackdropRef()) {
+    return backdrops.get(ref) || null;
+  }
+
+  function analyzeLoadedBackdrop(record) {
+    if (record.status !== "ready" || record.analysisPending || backdropFields.has(record.url) || !worldMapVisible()) return;
+    record.analysisPending = true;
+    const analyze = () => {
+      record.analysisPending = false;
+      if (!worldMapVisible() || record.ref !== activeBackdropRef()) return;
+      if (!backdropFields.has(record.url)) {
+        let field = null;
+        try { field = estimateBackdropTerrain(record.image); }
+        catch (error) { console.warn("无法读取底图像素", error); }
+        backdropFields.set(record.url, field);
+      }
+      window.renderMap?.();
+      renderBackdropHeightPreview();
+    };
+    if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(analyze, { timeout: 500 });
+    else setTimeout(analyze, 0);
+  }
+
+  function preloadBackdrop(ref = activeBackdropRef()) {
+    if (!ref) return null;
+    const cached = getBackdrop(ref);
+    if (cached) {
+      analyzeLoadedBackdrop(cached);
+      return cached;
+    }
+    if (!worldMapVisible() && !residenceMapVisible()) return null;
+    const record = {
+      ref, status: "loading", image: null, url: "", analysisPending: false,
+      get field() { return backdropFields.get(this.url) ?? null; }
+    };
+    backdrops.set(ref, record);
+    if (backdrops.size > 6) backdrops.delete(backdrops.keys().next().value);
+    const complete = status => {
+      record.status = status;
+      if (record.ref !== activeBackdropRef()) return;
+      if (residenceMapVisible()) window.LivingWorldFloorEditor?.refreshPresence?.();
+      if (!worldMapVisible()) return;
+      if (status === "error") window.showToast?.("自定义地图加载失败，已切回默认地图。");
+      window.renderMap?.();
+      if (status === "ready") analyzeLoadedBackdrop(record);
+    };
+    Promise.resolve().then(() => window.studioImageSrc(ref)).then(url => {
+      if (!url) { complete("error"); return; }
+      const image = new Image();
+      image.crossOrigin = "anonymous";
+      image.onerror = () => complete("error");
+      image.onload = () => {
+        record.image = image;
+        complete("ready");
+      };
+      record.url = url;
+      image.src = url;
+    }, () => complete("error"));
+    return record;
+  }
+
+  function legacyBackdropTerrain(data, cols, rows) {
+    const total = cols * rows;
+    const values = new Float32Array(total);
+    const waterMask = new Uint8Array(total);
+    const landMask = new Uint8Array(total);
+    const ocean = new Uint8Array(total);
+    const semanticGrid = new Uint8Array(total);
+    const distance = new Uint16Array(total).fill(65535);
+    const colors = Array.from({ length: total }, (_, i) => Array.from(data.subarray(i * 4, i * 4 + 3)));
+    const luminance = ([r, g, b]) => .299 * r + .587 * g + .114 * b;
+    const light = colors.map(luminance);
+    const edgeIndices = [];
+    const bins = new Map();
+    const isEdge = i => i % cols === 0 || i % cols === cols - 1 || i < cols || i >= total - cols;
+    const isBlue = ([r, g, b]) => b > r + 10 && g > r + 3 && b > g - 12;
+    let blueEdge = 0;
+    for (let i = 0; i < total; i++) {
+      if (!isEdge(i) || data[i * 4 + 3] < 32) continue;
+      edgeIndices.push(i);
+      if (isBlue(colors[i])) blueEdge++;
+      const bin = colors[i].map(v => v >> 4).join(",");
+      const group = bins.get(bin) || [];
+      group.push(i);
+      bins.set(bin, group);
+    }
+    const dominantEdge = [...bins.values()].reduce((best, group) => group.length > best.length ? group : best, []);
+    const waterColor = colors[dominantEdge[0]] || [0, 0, 0];
+    const edgeModel = dominantEdge.length >= Math.max(1, edgeIndices.length * .28);
+    const blueModel = blueEdge >= Math.max(1, edgeIndices.length * .12);
+    const neighbors = i => [
+      i % cols ? i - 1 : -1, i % cols < cols - 1 ? i + 1 : -1,
+      i >= cols ? i - cols : -1, i < total - cols ? i + cols : -1
+    ];
+    const seaCandidates = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      const [r, g, b] = colors[i];
+      const [wr, wg, wb] = waterColor;
+      seaCandidates[i] = data[i * 4 + 3] < 32 || (blueModel ? isBlue(colors[i])
+        : edgeModel && Math.hypot(r - wr, g - wg, b - wb) < 31) ? 1 : 0;
+    }
+    const flood = [];
+    const seedWater = i => {
+      if (i < 0 || !seaCandidates[i] || ocean[i]) return;
+      ocean[i] = 1;
+      flood.push(i);
+    };
+    for (let i = 0; i < total; i++) if (isEdge(i)) seedWater(i);
+    for (let k = 0; k < flood.length; k++) neighbors(flood[k]).forEach(seedWater);
+    const fromLand = [];
+    for (let i = 0; i < total; i++) {
+      waterMask[i] = blueModel ? seaCandidates[i] : ocean[i];
+      landMask[i] = 1 - waterMask[i];
+      if (!landMask[i]) continue;
+      distance[i] = 0;
+      fromLand.push(i);
+    }
+    for (let k = 0; k < fromLand.length; k++) {
+      const i = fromLand[k];
+      for (const next of neighbors(i)) {
+        if (next < 0 || distance[next] !== 65535) continue;
+        distance[next] = distance[i] + 1;
+        fromLand.push(next);
+      }
+    }
+    const water = [], land = [], near = [], low = [], middle = [], high = [];
+    let grain = 0;
+    for (let i = 0; i < total; i++) {
+      if (waterMask[i]) {
+        semanticGrid[i] = distance[i] <= 3 ? 1 : 0;
+        if (data[i * 4 + 3] >= 32) {
+          water.push(i);
+          if (semanticGrid[i]) near.push(i);
+          if (i % cols && waterMask[i - 1]) grain += Math.abs(light[i] - light[i - 1]);
+        }
+        continue;
+      }
+      land.push(i);
+      const [r, g, b] = colors[i], lum = light[i];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      const contrast = Math.max(...neighbors(i).map(j => j < 0 || waterMask[j] ? 0 : Math.abs(lum - light[j])));
+      const kind = lum > 208 && chroma < 52 ? 6 : g > r + 7 && g > b + 7 ? 3
+        : r > b + 24 && lum > 143 ? 4 : contrast > 24 || (lum < 108 && chroma < 75) ? 5 : 2;
+      semanticGrid[i] = kind;
+      values[i] = [0, 0, .15, .24, .32, .61, .82][kind] * (.85 + .3 * (1 - lum / 255));
+      (kind === 6 ? high : kind >= 4 ? middle : low).push(i);
+    }
+    const samples = water.length ? water : edgeIndices.length ? edgeIndices : land;
+    const landSamples = land.length ? land : samples;
+    const quantile = (indices, q, fallback) => {
+      const sorted = (indices.length ? indices : fallback).slice().sort((a, b) => light[a] - light[b]);
+      return colors[sorted[Math.round(q * (sorted.length - 1))]] || [0, 0, 0];
+    };
+    const palette = [
+      quantile(samples, .18, landSamples), quantile(samples, .50, landSamples),
+      quantile(near, .72, samples), quantile(low, .48, landSamples),
+      quantile(middle, .50, landSamples), quantile(high, .88, landSamples)
+    ];
+    return { columns: cols, rows, values, waterMask, landMask, ocean, semanticGrid, coastDistance: distance,
+      palette, grain: clamp(grain / Math.max(1, water.length), 1, 22), edgeSeaColor: palette[1] };
+  }
+
+  function analyzeBackdropPixels(data, columns, rows) {
+    const count = columns * rows;
+    const colors = Array.from({ length: count }, (_, i) => Array.from(data.subarray(4 * i, 4 * i + 3)));
+    const light = colors.map(([r, g, b]) => .299 * r + .587 * g + .114 * b);
+    const transparent = i => data[4 * i + 3] < 32;
+    const border = i => i < columns || i >= count - columns || i % columns === 0 || i % columns === columns - 1;
+    const adjacent = i => [
+      i % columns ? i - 1 : -1, i % columns < columns - 1 ? i + 1 : -1,
+      i >= columns ? i - columns : -1, i < count - columns ? i + columns : -1
+    ];
+    const blue = ([r, g, b]) => b > r + 10 && (g > r + 3 || b > g + 14) && b > g - 12;
+    const edge = [], bins = new Map();
+    let blueCount = 0;
+    colors.forEach((color, i) => {
+      if (!border(i) || transparent(i)) return;
+      edge.push(i);
+      if (blue(color)) blueCount++;
+      const bucket = color.map(channel => channel >> 4).join(",");
+      const group = bins.get(bucket) || [];
+      group.push(i);
+      bins.set(bucket, group);
+    });
+    const dominant = Array.from(bins.values()).sort((a, b) => b.length - a.length)[0] || [];
+    const base = colors[dominant[0]] || [0, 0, 0];
+    const blueWater = blueCount >= Math.max(1, edge.length * .12);
+    const edgeWater = dominant.length >= Math.max(1, edge.length * .28);
+    const candidate = colors.map((color, i) => transparent(i) || (blueWater ? blue(color) : edgeWater
+      && Math.hypot(color[0] - base[0], color[1] - base[1], color[2] - base[2]) < 31));
+    const ocean = new Uint8Array(count), waterMask = new Uint8Array(count), landMask = new Uint8Array(count);
+    const coastDistance = new Uint16Array(count).fill(65535);
+    const waterQueue = [], landQueue = [];
+    const flood = i => {
+      if (i < 0 || !candidate[i] || ocean[i]) return;
+      waterQueue.push(i);
+      ocean[i] = 1;
+    };
+    for (let i = 0; i < count; i++) if (border(i)) flood(i);
+    for (let head = 0; head < waterQueue.length; head++) adjacent(waterQueue[head]).forEach(flood);
+    for (let i = 0; i < count; i++) {
+      waterMask[i] = ocean[i] || transparent(i) || (blueWater && candidate[i]) ? 1 : 0;
+      landMask[i] = 1 - waterMask[i];
+      if (!landMask[i]) continue;
+      coastDistance[i] = 0;
+      landQueue.push(i);
+    }
+    for (let head = 0; head < landQueue.length; head++) {
+      const i = landQueue[head];
+      for (const next of adjacent(i)) {
+        if (next < 0 || coastDistance[next] !== 65535) continue;
+        coastDistance[next] = coastDistance[i] + 1;
+        landQueue.push(next);
+      }
+    }
+    const semanticGrid = new Uint8Array(count), values = new Float32Array(count);
+    const water = [], shore = [], land = [], low = [], hill = [], high = [];
+    let grain = 0;
+    for (let i = 0; i < count; i++) {
+      const lum = light[i], [r, g, b] = colors[i];
+      if (waterMask[i]) {
+        semanticGrid[i] = coastDistance[i] <= 3 ? 1 : 0;
+        if (transparent(i)) continue;
+        water.push(i);
+        if (semanticGrid[i]) shore.push(i);
+        if (i % columns && waterMask[i - 1] && !transparent(i - 1)) grain += Math.abs(lum - light[i - 1]);
+        continue;
+      }
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      const contrast = Math.max(...adjacent(i).map(j => j < 0 || waterMask[j] ? 0 : Math.abs(lum - light[j])));
+      const bright = lum > 208 && chroma < 52;
+      let highlight = 2;
+      if (bright) {
+        const x = i % columns, y = Math.floor(i / columns);
+        const polar = Math.abs((y + .5) / rows - .5) >= .36;
+        let coastal = false, rocky = 0;
+        for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+          if (x + dx < 0 || x + dx >= columns || y + dy < 0 || y + dy >= rows) continue;
+          const j = i + dy * columns + dx;
+          if (waterMask[j]) coastal = true;
+          else if (light[j] < 137 && Math.max(...colors[j]) - Math.min(...colors[j]) < 62) rocky++;
+        }
+        highlight = polar || (!coastal && rocky >= 8) ? 6 : coastal ? 4 : 2;
+      }
+      const kind = bright ? highlight : g > r + 7 && g > b + 7 ? 3
+        : r > b + 24 && lum > 143 ? 4 : contrast > 24 || (lum < 108 && chroma < 75) ? 5 : 2;
+      semanticGrid[i] = kind;
+      values[i] = [0, 0, .15, .24, .32, .61, .82][kind] * (1.15 - .3 * lum / 255);
+      land.push(i);
+      (kind === 6 ? high : kind >= 4 ? hill : low).push(i);
+    }
+    const sea = water.length ? water : edge.length ? edge : land;
+    const terrain = land.length ? land : sea;
+    const pick = (indices, fallback, q) => {
+      const sorted = (indices.length ? indices : fallback).slice().sort((a, b) => light[a] - light[b]);
+      return colors[sorted[Math.round(q * (sorted.length - 1))]] || base;
+    };
+    const palette = [pick(sea, terrain, .18), pick(sea, terrain, .50), pick(shore, sea, .72),
+      pick(low, terrain, .45), pick(hill, terrain, .62), pick(high, terrain, .88)];
+    return { columns, rows, values, waterMask, landMask, ocean, semanticGrid, coastDistance, palette,
+      grain: clamp(grain / Math.max(1, water.length), 1, 22), edgeSeaColor: palette[1] };
+  }
+
+  function estimateBackdropTerrain(image, cols = 192, rows = 120) {
+    if (!image) return null;
+    const w = image.naturalWidth || image.videoWidth || image.width || 0;
+    const h = image.naturalHeight || image.videoHeight || image.height || 0;
+    if (!w || !h) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = cols;
+    canvas.height = rows;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(image, 0, 0, cols, rows);
+    return analyzeBackdropPixels(ctx.getImageData(0, 0, cols, rows).data, cols, rows);
+  }
+
+  function backdropLoadingLayer(svg, dims, spatial, preserveContent = false) {
+    const make = (tag, attrs) => {
+      const el = document.createElementNS(svg.namespaceURI, tag);
+      for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
+      return el;
+    };
+    const layer = make("g", { role: "status", "aria-label": "正在加载自定义地图…" });
+    const box = svg.viewBox.baseVal;
+    const w = box.width || dims.w, h = box.height || dims.h, x = box.x || 0, y = box.y || 0;
+    layer.append(make("rect", { x, y, width: w, height: h, fill: spatial ? "#101b27" : "#e4ebec" }));
+    if (spatial) {
+      const radius = Math.min(w, h) * .25;
+      layer.append(make("circle", { cx: x + w / 2, cy: y + h * .43, r: radius * 1.04,
+        fill: "#223948", stroke: "#587886", "stroke-width": radius * .018 }));
+      layer.append(make("circle", { cx: x + w / 2, cy: y + h * .43, r: radius * .98, fill: "#18303f" }));
+    }
+    const label = make("text", { x: x + w / 2, y: y + h * (spatial ? .77 : .5), "text-anchor": "middle",
+      "font-size": Math.min(w, h) * .035, fill: spatial ? "#d2e0e3" : "#364e59" });
+    label.textContent = "正在加载自定义地图…";
+    if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      label.animate?.([{ opacity: .6 }, { opacity: 1 }, { opacity: .6 }], { duration: 1600, iterations: Infinity });
+    }
+    layer.append(label);
+    if (preserveContent) svg.append(layer);
+    else svg.replaceChildren(layer);
+  }
+
+  function drawBackdropTerrain(svg, dims, field, mode) {
+    if (!field || !["overlay", "vector"].includes(mode)) return;
+    window.LivingWorldMapStyles?.renderBackdropVectors(svg, dims, field, getVisualState().theme, mode);
+  }
+
+  const seaPaths = new WeakMap();
+  function backdropSeaPath(field, from, to, dims, wrap = false) {
+    let paths = seaPaths.get(field);
+    if (!paths) {
+      paths = new Map();
+      seaPaths.set(field, paths);
+    }
+    const id = [from.x, from.y, to.x, to.y, dims.w, dims.h, wrap].join("/");
+    if (paths.has(id)) return paths.get(id);
+    const points = findBackdropSeaPath(field, from, to, dims, wrap);
+    paths.set(id, points);
+    if (paths.size > 256) paths.delete(paths.keys().next().value);
+    return points;
+  }
+
+  function findBackdropSeaPath(field, from, to, dims, wrap) {
+    const { columns, rows, ocean, landMask } = field;
+    const canSail = i => landMask ? landMask[i] === 0 : Boolean(ocean[i]);
+    const total = columns * rows;
+    const nearest = point => {
+      const x = clamp(point.x / dims.w, 0, 1) * columns - .5;
+      const y = clamp(point.y / dims.h, 0, 1) * rows - .5;
+      let chosen = -1, best = Infinity;
+      for (let i = 0; i < total; i++) {
+        if (!canSail(i)) continue;
+        const dx = Math.abs(i % columns - x), dy = Math.floor(i / columns) - y;
+        const score = (wrap ? Math.min(dx, columns - dx) : dx) ** 2 + dy ** 2;
+        if (score < best) { best = score; chosen = i; }
+      }
+      return chosen;
+    };
+    const start = nearest(from), goal = nearest(to);
+    if (start < 0 || goal < 0) return [];
+    const visited = new Int32Array(total).fill(-1);
+    visited[start] = start;
+    const queue = [start];
+    for (let head = 0; head < queue.length && visited[goal] < 0; head++) {
+      const at = queue[head], x = at % columns, y = Math.floor(at / columns);
+      const neighbors = [
+        x > 0 ? at - 1 : wrap ? at + columns - 1 : -1,
+        x < columns - 1 ? at + 1 : wrap ? at - columns + 1 : -1,
+        y > 0 ? at - columns : -1, y < rows - 1 ? at + columns : -1
+      ];
+      for (const next of neighbors) {
+        if (next < 0 || !canSail(next) || visited[next] >= 0) continue;
+        visited[next] = at;
+        queue.push(next);
+      }
+    }
+    if (visited[goal] < 0) return [];
+    const points = [];
+    for (let at = goal;; at = visited[at]) {
+      points.push({ x: ((at % columns) + .5) / columns * dims.w,
+        y: (Math.floor(at / columns) + .5) / rows * dims.h });
+      if (at === start) return points.reverse();
+    }
+  }
+
   function ensureControls() {
     const toolbar = document.getElementById("worldProceduralTerrainControls");
     if (!toolbar || toolbar.dataset.studioMapEngineReady) return;
@@ -780,8 +1205,42 @@
       <label>海平面<input data-studio-terrain="terrain_sea_level" type="range" min="0.28" max="0.68" step="0.01"></label>
       <label>山脉起伏<input data-studio-terrain="terrain_relief" type="range" min="0" max="1" step="0.01"></label>
       <label>气候湿润<input data-studio-terrain="terrain_moisture" type="range" min="0" max="1" step="0.01"></label>
+      <div class="studio-backdrop-3d-controls" data-studio-backdrop-box hidden style="grid-column:1 / -1;display:grid;gap:6px;padding-top:6px;border-top:1px dashed var(--border);">
+        <label>底图3D模式<select data-studio-backdrop="backdrop_3d_mode">
+          <option value="continent_islands">大陆模式 · 同画风未知群岛</option>
+          <option value="continent_ocean">大陆模式 · 纯同色深海</option>
+          <option value="full_planet">完整星球 · 360° 无缝包覆</option>
+        </select></label>
+        <label>底图地貌绘制层<select data-studio-semantic>
+          <option value="hidden">隐藏（仅看原图）</option>
+          <option value="overlay">半透明地貌校验层</option>
+          <option value="vector">矢量地貌重绘图</option>
+        </select></label>
+        <label>底图浮雕强度 <output data-studio-relief-label>1.00</output><input data-studio-backdrop="backdrop_relief_gain" type="range" min="0" max="2.5" step="0.05"></label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" data-studio-height-preview>高度图预览</button>
+        </div>
+        <canvas data-studio-height-canvas width="180" height="112" hidden style="width:100%;height:auto;border-radius:6px;border:1px solid var(--border);"></canvas>
+      </div>
     </div><div class="studio-map-control-actions"><button type="button" data-studio-reroll>重随地貌</button></div>`;
     toolbar.prepend(fold);
+    const polar = document.createElement("label");
+    polar.innerHTML = '极地冰盖范围<input type="range" min="0" max="1" step="0.01" data-studio-polar>';
+    fold.querySelector(".studio-map-control-grid").prepend(polar);
+    polar.querySelector("input").addEventListener("change", event => {
+      if (!window.pack?.pack_meta) return;
+      window.pack.pack_meta.polar_ice_range = Number(event.target.value);
+      window.markPackDirty?.();
+      window.saveOfflineWorldDraft?.();
+      window.renderMap?.();
+    });
+    toolbar.querySelector("[data-studio-semantic]").addEventListener("change", event => {
+      if (!window.pack?.pack_meta) return;
+      window.pack.pack_meta.backdrop_terrain_layer = event.target.value;
+      window.markPackDirty?.();
+      window.saveOfflineWorldDraft?.();
+      window.renderMap?.();
+    });
     toolbar.querySelectorAll("[data-studio-terrain]").forEach((input) => {
       input.addEventListener("input", () => {
         const spatial = mapQuality === "3d";
@@ -804,7 +1263,74 @@
     toolbar.querySelector("[data-studio-reroll]")?.addEventListener("click", reroll);
     toolbar.querySelector("[data-studio-time]")?.addEventListener("input", event => setTimeOfDay(Number(event.target.value) / 60));
     toolbar.querySelector("[data-studio-live-time]")?.addEventListener("click", () => setTimeOfDay(null));
+    toolbar.querySelectorAll("[data-studio-backdrop]").forEach((input) => {
+      const applyBackdropOption = () => {
+        const key = input.dataset.studioBackdrop;
+        const raw = input.value;
+        if (input.tagName === "SELECT") {
+          if (!window.pack?.pack_meta) return;
+          const mode = normalizeBackdropMode(raw);
+          if (window.pack.pack_meta.backdrop_3d_mode === mode) return;
+          window.pack.pack_meta.backdrop_3d_mode = mode;
+          window.markPackDirty?.();
+          window.saveOfflineWorldDraft?.();
+          window.renderMap?.();
+          return;
+        }
+        const val = key === "backdrop_relief_gain" ? clamp(Number(raw) || 0, 0, 2.5) : (raw === "planet" ? "planet" : "continent");
+        if (window.pack?.pack_meta) {
+          window.pack.pack_meta[key] = val;
+          window.markPackDirty?.();
+          window.saveOfflineWorldDraft?.();
+        }
+        if (key === "backdrop_relief_gain") {
+          const out = toolbar.querySelector("[data-studio-relief-label]");
+          if (out) out.textContent = Number(val).toFixed(2);
+        }
+        renderBackdropHeightPreview();
+        if (mapQuality === "3d" && typeof window.renderMap === "function") window.renderMap();
+      };
+      input.addEventListener("input", applyBackdropOption);
+      input.addEventListener("change", applyBackdropOption);
+    });
+    const heightBtn = toolbar.querySelector("[data-studio-height-preview]");
+    const heightCanvas = toolbar.querySelector("[data-studio-height-canvas]");
+    heightBtn?.addEventListener("click", () => {
+      if (!heightCanvas) return;
+      heightCanvas.hidden = !heightCanvas.hidden;
+      heightBtn.textContent = heightCanvas.hidden ? "高度图预览" : "收起高度图";
+      if (!heightCanvas.hidden) renderBackdropHeightPreview();
+    });
     syncControlValues();
+  }
+
+  let backdropPreviewTimer = 0;
+  function renderBackdropHeightPreview() {
+    const toolbar = document.getElementById("worldProceduralTerrainControls");
+    const canvas = toolbar?.querySelector("[data-studio-height-canvas]");
+    if (!canvas || canvas.hidden) return;
+    const ref = typeof window.studioImageRef === "function" ? window.studioImageRef("world_map_image_ref") : "";
+    if (!ref || typeof window.studioImageSrc !== "function") return;
+    clearTimeout(backdropPreviewTimer);
+    backdropPreviewTimer = setTimeout(() => {
+      const field = preloadBackdrop(ref)?.field;
+      if (!field || !canvas.isConnected || canvas.hidden || ref !== activeBackdropRef()) return;
+      const gain = clamp(Number(window.pack?.pack_meta?.backdrop_relief_gain ?? 1.0), 0, 2.5);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const out = ctx.createImageData(canvas.width, canvas.height);
+      const pixelCount = canvas.width * canvas.height;
+      for (let i = 0; i < pixelCount; i++) {
+        const x = Math.floor((i % canvas.width) * field.columns / canvas.width);
+        const y = Math.floor(Math.floor(i / canvas.width) * field.rows / canvas.height);
+        const source = y * field.columns + x;
+        const level = Math.round(45 + clamp(field.values[source] * (.4 + gain * .6), 0, 1) * 210);
+        const color = field.waterMask[source] ? field.palette[field.semanticGrid[source] ? 2 : 0]
+          : [level, Math.round(level * .96), Math.round(level * .85)];
+        out.data.set([...color, 255], i * 4);
+      }
+      ctx.putImageData(out, 0, 0);
+    }, 40);
   }
 
   function render(force = false, defer = false) {
@@ -823,8 +1349,17 @@
 
   function paintTerrain(force, defer) {
     if (!state.canvas) return false;
+    const stageVisible = syncCanvasSize();
+    const residenceVisible = !document.hidden && document.getElementById("feSvg")?.getClientRects().length;
+    if (!stageVisible && !(residenceVisible && window.pack?.pack_meta?.residence_outdoor === "map_live")) return false;
     ensureControls();
-    if (!syncCanvasSize()) return false;
+    if (activeBackdropRef()) {
+      preloadBackdrop();
+      terrainBuild = null;
+      state.canvas.getContext("2d")?.clearRect(0, 0, state.canvas.width, state.canvas.height);
+      state.lastSignature = "";
+      return false;
+    }
     const view = getVisualState();
     const preview = terrainDraft !== null;
     if (preview) {
@@ -910,6 +1445,7 @@
       state.lastSignature = signature;
     }
     state.options = options;
+    if (!stageVisible) return true;
     const context = state.canvas.getContext("2d");
     if (!context) return false;
     const { width, height } = state.canvas;
@@ -1040,10 +1576,13 @@
     terrainDraft = null;
     const meta = window.pack?.pack_meta || {};
     const explicit = meta.art_style_tpl || meta.terrain_style;
+    backdropPreview = false;
+    visual.theme = "auto";
     if (explicit && window.LivingWorldMapStyles) {
       const norm = window.LivingWorldMapStyles.normalizeStyleId(explicit);
       visual.theme = norm === "auto" ? "auto" : (meta.art_style_tpl || (meta.terrain_style !== "parchment" ? norm : "auto"));
     }
+    backdropTheme = visual.theme;
     state.lastSignature = "";
     ensureControls();
     syncControlValues();
@@ -1057,6 +1596,7 @@
 
   function setQuality(quality) {
     if (!["hd", "smooth", "3d"].includes(quality)) return;
+    if (quality === "3d" && isBackdropVector()) quality = "hd";
     if (quality === "3d" && !window.LivingWorldStudioSpatial) {
       quality = "hd";
       window.showToast?.("3D 模块不可用，已切回高清地图。", "info");
@@ -1090,11 +1630,15 @@
 
   function setThemeStyle(theme) {
     const stylesMod = window.LivingWorldMapStyles;
-    const norm = stylesMod ? stylesMod.normalizeStyleId(theme) : theme;
+    const hasBackdrop = Boolean(window.studioImageRef?.("world_map_image_ref"));
+    if (theme === "custom" && !hasBackdrop) return;
+    const norm = theme === "custom" ? backdropTheme : stylesMod ? stylesMod.normalizeStyleId(theme) : theme;
     if (norm !== "auto" && !(stylesMod ? stylesMod.getStyleMeta(norm) : Object.hasOwn(STUDIO_MAP_COLORS, norm))) return;
     visual.theme = norm;
+    backdropPreview = hasBackdrop && theme !== "custom";
+    if (isBackdropVector() && mapQuality === "3d") setQuality("hd");
     // 切换画风不改变 terrain_seed 与城市坐标，仅记录画风偏好并快速重绘皮肤
-    if (window.pack && window.pack.pack_meta) {
+    if (!hasBackdrop && window.pack && window.pack.pack_meta) {
       if (norm === "auto") {
         delete window.pack.pack_meta.art_style_tpl;
       } else {
@@ -1131,8 +1675,46 @@
     // 同步右上角快捷画质/画风切换按钮（若存在）
     const quickQuality = document.getElementById("mapQuickQualityBtn");
     if (quickQuality) quickQuality.value = mapQuality;
-    const quickStyleSel = document.getElementById("mapQuickStyleSelect");
-    if (quickStyleSel && quickStyleSel.value !== visual.theme) quickStyleSel.value = visual.theme;
+    syncBackdropStyle(document.getElementById("mapQuickStyleSelect"));
+    const hasCustomBackdrop = Boolean(activeBackdropRef());
+    const backdropBox = toolbar.querySelector("[data-studio-backdrop-box]");
+    const polarInput = toolbar.querySelector("[data-studio-polar]");
+    if (polarInput) polarInput.value = String(window.pack?.pack_meta?.polar_ice_range ?? .4);
+    if (backdropBox) {
+      backdropBox.style.display = hasCustomBackdrop ? "grid" : "none";
+      const semantic = backdropBox.querySelector("[data-studio-semantic]");
+      if (semantic) semantic.value = window.pack?.pack_meta?.backdrop_terrain_layer || "hidden";
+      backdropBox.hidden = !hasCustomBackdrop;
+      if (hasCustomBackdrop) {
+        const meta = normalizeOptions((window.pack && window.pack.pack_meta) || {});
+        const modeSel = backdropBox.querySelector('[data-studio-backdrop="backdrop_3d_mode"]');
+        if (modeSel && modeSel.value !== meta.backdrop_3d_mode) modeSel.value = meta.backdrop_3d_mode;
+        const gainEl = backdropBox.querySelector('[data-studio-backdrop="backdrop_relief_gain"]');
+        if (gainEl && gainEl.value !== String(meta.backdrop_relief_gain)) gainEl.value = String(meta.backdrop_relief_gain);
+        const gainLbl = backdropBox.querySelector("[data-studio-relief-label]");
+        if (gainLbl) gainLbl.textContent = Number(meta.backdrop_relief_gain).toFixed(2);
+        renderBackdropHeightPreview();
+      }
+    }
+  }
+
+  function syncBackdropStyle(select) {
+    const ref = window.studioImageRef?.("world_map_image_ref") || "";
+    if (ref !== mountedBackdrop) {
+      if (!mountedBackdrop && ref) backdropTheme = visual.theme;
+      if (mountedBackdrop && !ref && backdropPreview) visual.theme = backdropTheme;
+      mountedBackdrop = ref;
+      backdropPreview = false;
+    }
+    if (!select) return;
+    const option = select.querySelector('[value="custom"]');
+    if (option) {
+      option.hidden = option.disabled = !ref;
+      option.textContent = window.LivingWorldTerrain?.customBackdropLabel(
+        readTerrainGeography(window.pack), backdropTheme === "auto"
+          ? window.LivingWorldMapStyles?.resolveAutomaticStyleId(window.pack) : backdropTheme) || "自定义（地图）";
+    }
+    select.value = ref && !backdropPreview ? "custom" : visual.theme;
   }
 
   function syncControlValues() {
@@ -1270,9 +1852,12 @@
       drawImageBadge,
       buildThemedSandbox,
       getVisualState,
-      getMapQuality: () => mapQuality,
+      getMapQuality: () => isBackdropVector() && mapQuality === "3d" ? "hd" : mapQuality,
       getThemeChoice: () => visual.theme,
-      getFlatSurface: () => ({ canvas: terrainPainted ? state.buffer : null, terrain: state.terrain, revision: state.lastSignature }),
+      activeBackdropRef,
+      syncBackdropStyle,
+      getFlatSurface: () => ({ canvas: state.lastSignature ? state.buffer : null, terrain: state.terrain, revision: state.lastSignature }),
+      getResidenceTerrainSurface,
       readTerrainGeography,
       getTerrainSeed,
       attach, render, reroll, setOptions, syncCanvasSize, syncFromPack, setViewport,
@@ -1295,7 +1880,16 @@
         return Object.hasOwn(STUDIO_MAP_COLORS, theme) ? { ...STUDIO_MAP_COLORS[theme] } : null;
       },
       suggestCitySize,
-      isProceduralBaseActive: () => terrainPainted,
+      estimateBackdropTerrain,
+      analyzeBackdropPixels,
+      normalizeBackdropMode,
+      preloadBackdrop,
+      getBackdrop,
+      backdropLoadingLayer,
+      drawBackdropTerrain,
+      backdropSeaPath,
+      isProceduralBaseActive: () => !activeBackdropRef() && terrainPainted,
+      isBackdropVector,
       getState: () => ({ options: { ...state.options }, terrain: state.terrain })
     };
   }
@@ -1316,7 +1910,8 @@
       return `${prefix && !caption.startsWith(prefix) ? prefix : ""}${caption}${edition}`;
     }
   };
-  document.addEventListener("DOMContentLoaded", attach, { once: true });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", attach, { once: true });
+  else attach();
 })();
 
 // ---------- Residence blueprint enhancements (kept separate from map/city engines) ----------
@@ -1368,7 +1963,7 @@
     rv: "双人旅居房车", rv_workshop: "移动工作室房车",
     train: "长途卧铺列车", train_express: "高速快车", train_cargo: "货运列车",
     airship: "远航生活艇", airship_scout: "轻型侦察艇", airship_luxury: "豪华观景客艇",
-    carrier: "综合生活母舰", carrier_medical: "医疗救援母舰", carrier_research: "科研探索母舰",
+    carrier: "综合生活基地", carrier_medical: "医疗救援基地", carrier_research: "科研探索基地",
   };
   const state = { mounted: false, lastSignature: "" };
 
@@ -1390,12 +1985,19 @@
   function normalizePortal(raw, kind) {
     if (!raw || typeof raw !== "object") return null;
     const out = { ...raw };
-    out.x = int(out.x, 0, -40, 40); out.y = int(out.y, 0, -40, 40);
+    out.x = int(out.x, 0, -64, 64); out.y = int(out.y, 0, -48, 48);
     out.w = int(out.w, 1, 1, 4); out.h = int(out.h, 1, 1, 4);
     out.kind = String(out.kind || kind);
     out.orientation = ["horizontal", "vertical"].includes(out.orientation)
       ? out.orientation : (out.w >= out.h ? "horizontal" : "vertical");
-    if (kind === "entrance") out.side = ["left", "right", "top", "bottom"].includes(out.side) ? out.side : "left";
+    if (kind === "entrance") {
+      out.side = ["left", "right", "top", "bottom"].includes(out.side) ? out.side : "left";
+      const vertical = ["left", "right"].includes(out.side);
+      out.span = int(raw.span ?? (vertical ? raw.h : raw.w) ?? 1, 1, 1, 8);
+      out.w = vertical ? 1 : out.span;
+      out.h = vertical ? out.span : 1;
+      out.orientation = vertical ? "vertical" : "horizontal";
+    }
     if (kind === "stairs") out.alignment_id = String(out.alignment_id || out.id || "stairs_core");
     return out;
   }
@@ -1407,19 +2009,18 @@
     (Array.isArray(wc.base_floors) ? wc.base_floors : []).forEach((floor) => {
       if (!floor || typeof floor !== "object") return;
       if (Array.isArray(floor.rooms)) { removedLegacyRooms += floor.rooms.length; delete floor.rooms; }
-      if (floor.entrance) floor.entrance = normalizePortal(floor.entrance, "entrance");
+      if (Array.isArray(floor.entrances) || floor.entrance) {
+        floor.entrances = (Array.isArray(floor.entrances) ? floor.entrances : [floor.entrance]).map((item, i) => {
+          const portal = normalizePortal(item, "entrance");
+          if (portal) portal.id = String(portal.id || `en_${i + 1}`);
+          return portal;
+        }).filter(Boolean);
+        if (floor.entrances.length) floor.entrance = floor.entrances[0];
+        else delete floor.entrance;
+      }
       if (Array.isArray(floor.stairs)) floor.stairs = floor.stairs.map((item) => normalizePortal(item, "stairs")).filter(Boolean);
     });
     return { removedLegacyRooms, changed: removedLegacyRooms > 0 };
-  }
-
-  function roomCells(room) {
-    const lay = room && room.layout;
-    if (!lay) return [];
-    const w = int(lay.w, 3, 1, 40), h = int(lay.h, 3, 1, 28);
-    const cells = [];
-    for (let y = 0; y < h; y += 1) for (let x = 0; x < w; x += 1) cells.push([int(lay.x, 0, -40, 40) + x, int(lay.y, 0, -40, 40) + y]);
-    return cells;
   }
 
   function validateDraft() {
@@ -1427,16 +2028,49 @@
     if (!wc) return { ok: true, errors: [] };
     const fs = floors(), floorIds = new Set(fs.map((f) => String(f && f.id || ""))), errors = [];
     if (fs.some((f) => f && Array.isArray(f.rooms) && f.rooms.length)) errors.push("base_floors 不得携带 rooms，住所房间必须来自 indoor_zones。");
+    for (const floor of fs.filter(Boolean)) {
+      const cols = int(floor.grid_cols ?? 16, 16, 6, 64), rows = int(floor.grid_rows ?? 12, 12, 4, 48);
+      const outline = floor.shape_cells?.length ? new Set(floor.shape_cells.map(c => c.join(","))) : null;
+      const inside = (x, y) => x >= 0 && y >= 0 && x < cols && y < rows && (!outline || outline.has(`${x},${y}`));
+      const occupied = new Set();
+      const portals = [...(floor.entrances ?? (floor.entrance ? [floor.entrance] : [])).map(p => normalizePortal(p, "entrance")), ...(floor.stairs || []).map(p => normalizePortal(p, "stairs"))].filter(Boolean);
+      for (const p of portals) {
+        for (let y = p.y; y < p.y + p.h; y++) for (let x = p.x; x < p.x + p.w; x++) {
+          const cell = `${x},${y}`;
+          if (!inside(x, y) || occupied.has(cell)) errors.push(`楼层「${floor.name || floor.id}」门梯「${p.label || p.id || p.kind}」越界或重叠。`);
+          occupied.add(cell);
+        }
+      }
+    }
     (Array.isArray(wc.indoor_zones) ? wc.indoor_zones : []).forEach((room) => {
       if (!room || typeof room !== "object") return;
       if (room.floor_id && floorIds.size && !floorIds.has(String(room.floor_id))) errors.push(`房间「${room.name || room.id || "未命名"}」引用了不存在的楼层。`);
       const floor = fs.find((f) => String(f && f.id || "") === String(room.floor_id || ""));
-      const cols = int(floor && floor.grid_cols, 16, 1, 40), rows = int(floor && floor.grid_rows, 12, 1, 28);
-      roomCells(room).forEach(([x, y]) => { if (x < 0 || y < 0 || x >= cols || y >= rows) errors.push(`房间「${room.name || room.id || "未命名"}」超出楼层边界。`); });
+      // 与楼层编辑器和后端使用相同网格范围，不按楼层编号或走廊数量限制住所。
+      const cols = int(floor?.grid_cols ?? 16, 16, 6, 64), rows = int(floor?.grid_rows ?? 12, 12, 4, 48);
+      const name = room.name || room.id || "未命名";
+      const metrics = window.LivingWorldFloorEditor?.getRoomInteriorMetrics(floor, room);
+      if (room.layout) {
+        const { x, y, w, h } = room.layout;
+        const left = Math.round(Number(x ?? 0)), top = Math.round(Number(y ?? 0));
+        const width = Math.round(Number(w ?? 3)), height = Math.round(Number(h ?? 3));
+        if (![left, top, width, height].every(Number.isFinite) || left < 0 || top < 0
+            || width < 1 || height < 1 || left + width > cols || top + height > rows) {
+          errors.push(`房间「${name}」超出楼层「${floor?.name || room.floor_id || "默认楼层"}」的 ${cols}×${rows} 网格（位置 ${left},${top}；尺寸 ${width}×${height}）。`);
+        }
+      }
       (Array.isArray(room.furniture) ? room.furniture : []).forEach((item) => {
-        const x = Number(item && item.x), y = Number(item && item.y), w = Math.max(1, Number(item && item.w) || 1), h = Math.max(1, Number(item && item.h) || 1);
-        const rw = int(room.room_cols, 12, 1, 40), rh = int(room.room_rows, 10, 1, 30);
-        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x + w > rw || y + h > rh) errors.push(`房间「${room.name || room.id || "未命名"}」存在越界家具。`);
+        const x = Number(item?.x), y = Number(item?.y);
+        let w = Math.max(1, Math.round(Number(item?.w) || 1)), h = Math.max(1, Math.round(Number(item?.h) || 1));
+        if (Math.abs(Math.round(Number(item?.rot ?? item?.rotation ?? 0) / 90)) % 2 === 1) [w, h] = [h, w];
+        const rw = int(room.room_cols ?? 12, 12, 6, 40), rh = int(room.room_rows ?? 10, 10, 6, 30);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x + w > rw || y + h > rh) {
+          errors.push(`房间「${name}」的家具「${item?.name || item?.id || "未命名"}」超出 ${rw}×${rh} 网格（位置 ${x},${y}；占地 ${w}×${h}）。`);
+        } else if (metrics) {
+          for (let fy = y; fy < y + h; fy++) for (let fx = x; fx < x + w; fx++) {
+            if (metrics.doorInfo.clearanceSet.has(`${fx},${fy}`)) errors.push(`房间「${name}」的家具「${item?.name || item?.id || "未命名"}」堵住门前净空。`);
+          }
+        }
       });
     });
     return { ok: errors.length === 0, errors: [...new Set(errors)] };
@@ -1564,7 +2198,8 @@
       "开放式起居": [4,3], "卧室夹层": [3,2],
     };
 
-    TEMPLATE_ROOMS[key].forEach((name, index) => {
+    const labeled = window.LivingWorldRooms.labelDefaultRooms(TEMPLATE_ROOMS[key].map(name => ({ name })));
+    labeled.forEach(({ name, ...roomFields }, index) => {
       if (existing.has(name)) return;
       // 确定目标楼层
       let floorObj = targetFloors[0].floorObj;
@@ -1585,6 +2220,7 @@
       wc.indoor_zones.push({
         id: `z_${Date.now().toString(36)}_${index}`,
         name, attr: `${TEMPLATE_ALIASES[key]}功能区`,
+        ...roomFields,
         tags: /卧|睡|书|静|茶/.test(name) ? ["quiet"] : (/社交|客厅|食堂/.test(name) ? ["social"] : []),
         noise_level: isNoisy ? "noisy" : (/卧|睡|书|静|茶|医疗/.test(name) ? "quiet" : "normal"),
         weight: /客厅|主卧|舰桥|正房/.test(name) ? 3 : 2,
@@ -1642,7 +2278,7 @@
         const result = generateTemplate(card.querySelector(".lw-residence-template").value, false);
         if (result.ok && window.LivingWorldFloorEditor) {
           window.LivingWorldFloorEditor.refresh();
-          window.LivingWorldFloorEditor.previewRelayout();
+          window.LivingWorldFloorEditor.previewRelayout(false);
           window.LivingWorldFloorEditor.applyRelayout();
         }
         refresh();
@@ -1726,10 +2362,13 @@
   function renderDoorEnhanced(svg, floor, entrance) {
     if (!entrance || entrance.x === undefined || entrance.y === undefined) return;
     const x = entrance.x * CELL, y = entrance.y * CELL;
-    const w = (entrance.w || 1) * CELL, h = (entrance.h || 1) * CELL;
+    const vertical = !entrance.side || ["left", "right"].includes(entrance.side);
+    const span = Math.max(1, Math.min(8, Number(entrance.span ?? (vertical ? entrance.h : entrance.w)) || 1));
+    const w = (vertical ? 1 : span) * CELL, h = (vertical ? span : 1) * CELL;
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("class", "fe-door-enhanced");
-    g.setAttribute("data-door-id", "entrance");
+    g.setAttribute("data-door-id", entrance.id || "entrance");
+    g.setAttribute("pointer-events", "none");
     const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     rect.setAttribute("x", x); rect.setAttribute("y", y);
     rect.setAttribute("width", w); rect.setAttribute("height", h);
@@ -1800,7 +2439,7 @@
       ? window.LivingWorldFloorEditor.getFloorIndex() : 0;
     const floor = floors[Math.max(0, Math.min(floors.length - 1, floorIdx))];
     if (!floor) return;
-    if (floor.entrance) renderDoorEnhanced(svg, floor, floor.entrance);
+    for (const entrance of floor.entrances ?? (floor.entrance ? [floor.entrance] : [])) renderDoorEnhanced(svg, floor, entrance);
     if (Array.isArray(floor.stairs)) renderStairsEnhanced(svg, floor, floor.stairs);
   }
 
@@ -1890,9 +2529,10 @@
     const existingNames = new Set(zones.map(z => z.name));
     const roomsByLevel = {};
 
-    blueprint.roomTemplates.forEach(tmpl => {
+    const labeled = window.LivingWorldRooms.labelDefaultRooms(blueprint.roomTemplates.map(tmpl => ({ ...tmpl })));
+    labeled.forEach(tmpl => {
       if (existingNames.has(tmpl.name)) return;
-      const level = tmpl.floorHint !== undefined ? tmpl.floorHint : inferRoomFloorLevel(tmpl.name, tmpl.attr, tmpl.tags);
+      const level = tmpl.room_function === "entryway" ? 1 : (tmpl.floorHint ?? inferRoomFloorLevel(tmpl.name, tmpl.attr, tmpl.tags));
       if (!roomsByLevel[level]) roomsByLevel[level] = [];
       roomsByLevel[level].push(tmpl);
     });
@@ -1926,6 +2566,7 @@
         zones.push({
           id: `z_gen_${level}_${idx}_${Date.now().toString(36)}`,
           name: tmpl.name,
+          room_function: tmpl.room_function, room_owner_mode: tmpl.room_owner_mode, room_owner_name: tmpl.room_owner_name,
           attr: tmpl.attr || "",
           tags: Array.isArray(tmpl.tags) ? [...tmpl.tags] : [],
           noise_level: tmpl.noise || "normal",

@@ -184,7 +184,7 @@
     ["barge", "旅居画舫", true, ["ancient_east", "ancient_mixed"], "airship"],
     ["sailing_home", "远洋帆船", true, ["ancient_west", "ancient_mixed", "fantasy"], "airship"],
     ["airship", "飞舟 / 飞艇", true, ["xianxia", "fantasy"]],
-    ["carrier", "巡航母舰", true, ["interstellar", "future", "wasteland"]]
+      ["carrier", "移动基地", true, ["interstellar", "future", "wasteland"]]
   ];
   const cityNames = {
     modern: ["晴海湾", "云溪城", "南山镇", "东港", "枫桥里"],
@@ -227,8 +227,26 @@
     ["rainfall", "降水量", [["low", "偏干"], ["standard", "标准"], ["high", "湿润"]]],
     ["sea_level", "海平面", [["low", "低"], ["standard", "标准"], ["high", "高"]]]
   ];
+  function starterResidence() {
+    const floor = { id: "f_1", name: "1层", level: 1, grid_cols: 16, grid_rows: 12,
+      corridors: [{ id: "cor_1", label: "主走廊", x: 2, y: 5, w: 13, h: 2 }],
+      entrance: { x: 0, y: 5, side: "left", label: "主入户门" }, stairs: [] };
+    const specs = [
+      ["entryway", "玄关", 0, 5, 2, 2, "right"], ["living", "起居室", 2, 1, 4, 4, "bottom"],
+      ["dining", "餐厨", 7, 1, 4, 4, "bottom"], ["bathroom", "洗漱间", 12, 1, 3, 4, "bottom"],
+      ["bedroom", "主卧", 2, 7, 4, 4, "top"], ["study", "书房", 7, 7, 4, 4, "top"],
+      ["workshop", "工坊", 12, 7, 3, 4, "top"]
+    ];
+    const rooms = specs.map(([id, name, x, y, w, h, side]) => ({
+      id: `z_${id}`, name, floor_id: floor.id, weight: 2, w, h, layout: { x, y, w, h },
+      room_function: id, room_owner_mode: id === "bedroom" ? "protagonist" : "public", room_owner_name: "",
+      door: { x: side === "right" ? x + w - 1 : x + Math.floor(w / 2), y: side === "bottom" ? y + h - 1 : y, side }
+    }));
+    return { base_floors: [floor], indoor_zones: rooms };
+  }
+
   window.LivingWorldWizardPresets = {
     themes, themePages, history, societies, occupations, societyFields,
-    plates, styles, climates, transport, carriers, cityNames, realCities, geology
+    plates, styles, climates, transport, carriers, cityNames, realCities, geology, starterResidence
   };
 })();

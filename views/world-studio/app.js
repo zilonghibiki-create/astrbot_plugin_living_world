@@ -35,8 +35,9 @@ let linkMode = false;
 let linkFirstCity = null;
 let dragSession = null;
 let panSession = null;
-let mapInteractionBound = false;
-let cityMapInteractionBound = false;
+let mapInteractionBinding;
+let cityMapInteractionBinding;
+let worldMapControlBinding;
 let hostBridge = null;
 let hostConnected = false;
 let toastTimer = null;
@@ -77,6 +78,9 @@ let worldBorderMode = "dashed"; // "dashed" | "tinted" | "hidden"
 let mobilePreviewDays = 0;
 let mobileOrbitPickMode = false;
 let activeNationId = null;
+let highlightedNationId = null;
+let nationCreateOpen = false;
+let nationDeleteConfirmOpen = false;
 let cachedTerritoryResult = null;
 window.mobilePreviewDays = 0;
 
@@ -540,7 +544,8 @@ function deepNormalizePack(parsed) {
   base.pack_meta.travel_subject = base.pack_meta.travel_subject === "character_solo" ? "character_solo" : "mobile_base";
   base.pack_meta.base_name = String(base.pack_meta.base_name || "").trim();
   base.pack_meta.character_name = String(base.pack_meta.character_name || "").trim();
-  if (!["auto", "plains", "sky", "sea", "garden", "snow", "space", "minimal"].includes(base.pack_meta.residence_outdoor)) {
+  if (base.pack_meta.carrier_type) base.pack_meta.carrier_type = normalizeResidenceCarrier(base.pack_meta.carrier_type);
+  if (!["map_live", "auto", "plains", "sky", "sea", "garden", "snow", "space", "minimal"].includes(base.pack_meta.residence_outdoor)) {
     base.pack_meta.residence_outdoor = "auto";
   }
   base.pack_meta.character_tags = [...new Set(safeStrArr(base.pack_meta.character_tags))];
@@ -555,12 +560,20 @@ function deepNormalizePack(parsed) {
   if (base.pack_meta.art_style_tpl && window.LivingWorldMapStyles) {
     base.pack_meta.art_style_tpl = window.LivingWorldMapStyles.normalizeStyleId(base.pack_meta.art_style_tpl);
   }
-  ["terrain_landmass", "terrain_sea_level", "terrain_relief", "terrain_moisture"].forEach((field) => {
+  [
+    "terrain_landmass", "terrain_sea_level", "terrain_relief", "terrain_moisture"
+  ].forEach((field) => {
     const rawValue = Number(base.pack_meta[field]);
     base.pack_meta[field] = Number.isFinite(rawValue) ? Math.max(0, Math.min(1, rawValue)) : {
       terrain_landmass: 0.62, terrain_sea_level: 0.48, terrain_relief: 0.72, terrain_moisture: 0.58
     }[field];
   });
+  base.pack_meta.backdrop_3d_mode = window.LivingWorldStudioMapEngine?.normalizeBackdropMode(base.pack_meta.backdrop_3d_mode)
+    ?? base.pack_meta.backdrop_3d_mode;
+  base.pack_meta.polar_ice_range = safeNum(base.pack_meta.polar_ice_range, .4, 0, 1);
+  if (!["overlay", "vector"].includes(base.pack_meta.backdrop_terrain_layer)) base.pack_meta.backdrop_terrain_layer = "hidden";
+  const rawBackdropGain = Number(base.pack_meta.backdrop_relief_gain);
+  base.pack_meta.backdrop_relief_gain = Number.isFinite(rawBackdropGain) ? Math.max(0, Math.min(2.5, rawBackdropGain)) : 1.0;
   const dims = getMapWorldSize(base.pack_meta);
   if (base.pack_meta.map_width !== undefined && base.pack_meta.map_width !== null && base.pack_meta.map_width !== "") base.pack_meta.map_width = dims.w;
   else delete base.pack_meta.map_width;
@@ -617,11 +630,15 @@ function deepNormalizePack(parsed) {
     if (!f || !t || f === t || isRouteOverlapping(cleanRoutes, f, t, ow)) return;
     const ro = {
       ...r, from: f, to: t, days: safeRange(r.days, 2, 4), one_way: ow,
-      route_type: ["land", "sea", "air"].includes(r.route_type) ? r.route_type : "land",
+      route_type: isWorldWaterRoute(r.route_type) ? "sea" : r.route_type === "air" ? "air" : "land",
       terrains: safeStrArr(r.terrains)
     };
     if ("services" in r && r.services !== undefined && r.services !== null && Array.isArray(r.services)) ro.services = JSON.parse(JSON.stringify(r.services));
     else delete ro.services;
+    const waypoints = worldRouteWaypoints(r.waypoints);
+    if (waypoints.length) ro.waypoints = waypoints;
+    const curve = Math.max(-2.5, Math.min(2.5, Number(r.sea_curve) || 0));
+    if (curve) ro.sea_curve = curve;
     cleanRoutes.push(ro);
   });
   wcOut.routes = cleanRoutes;
@@ -907,7 +924,9 @@ function applyBootstrapPayload(payload, { syncPack = false, resetFormsOnSync = f
     }
   }
   if (isPlainObj(payload.lore_audit)) renderLoreAuditPanel(payload.lore_audit);
+  if (typeof payload.companion_linked === "boolean") overviewCompanionLinked = payload.companion_linked;
   syncCleanConfigFieldsFromPayload(payload.config, payload.config_schema, Boolean(syncConfig));
+  updateOverviewCompanionBanner();
   if ((updateApplied || appliedPackMeta === null) && isPlainObj(payload.active_pack)) updateAppliedSnapshotFromPack(payload.active_pack);
   if ((syncPack || updateEditorBaseVersion) && typeof payload.pack_version === "string" && payload.pack_version) editorBasePackVersion = payload.pack_version;
 
@@ -917,6 +936,7 @@ function applyBootstrapPayload(payload, { syncPack = false, resetFormsOnSync = f
     cancelLayoutPreview(true); cancelCityRelayoutPreview(true);
     syncNodePosFromPack(); resetLinkModeState(); resetMapEditLock();
     if (window.LivingWorldTerrain && typeof window.LivingWorldTerrain.resetModes === "function") window.LivingWorldTerrain.resetModes();
+    cachedTerritoryResult = null;
     switchSidebarState("world"); clearPackDirty();
     if (resetFormsOnSync) {
       clearAllFormDirtyFlags(); closeCityDetailCard(); exitCityInteriorView(true);
@@ -950,6 +970,9 @@ function applyBootstrapPayload(payload, { syncPack = false, resetFormsOnSync = f
   if (window.LivingWorldPageIO && typeof window.LivingWorldPageIO.refresh === "function") window.LivingWorldPageIO.refresh();
   if (window.LivingWorldTransportUI && typeof window.LivingWorldTransportUI.refresh === "function") window.LivingWorldTransportUI.refresh();
   renderOverview();
+  if (window.LivingWorldFloorEditor && typeof window.LivingWorldFloorEditor.refreshPresence === "function") {
+    window.LivingWorldFloorEditor.refreshPresence();
+  }
   validateWorld();
   if (syncPack) clearPackDirty();
 }
@@ -980,7 +1003,7 @@ async function copyDesensitizedDiagnostics() {
     await navigator.clipboard.writeText(text);
     showToast("已复制脱敏诊断摘要（零聊天记录与世界书隐私），可直接粘贴至 Bug 反馈。", "ok");
   } catch (_) {
-    prompt("请手动复制下方脱敏诊断摘要：", text);
+    await studioPrompt("请手动复制下方脱敏诊断摘要：", text);
   }
 }
 
@@ -1199,35 +1222,42 @@ async function refreshLiveOverview() {
   }
 }
 
+let packSavePromptOpen = false;
 async function savePackToServer(resetTravel = false, forceOverwrite = false) {
+  if (writeOpInFlight || packSavePromptOpen) return showToast("上一笔保存或更新请求正在处理中，请稍候完成后再试。", "info");
+  packSavePromptOpen = true;
+  try {
+    if (window.LivingWorldStudioResidenceEngine) {
+      window.LivingWorldStudioResidenceEngine.sanitizeDraft();
+      const residenceCheck = window.LivingWorldStudioResidenceEngine.validateDraft();
+      if (!residenceCheck.ok) return await studioAlert(`住所保存已阻止：\n${residenceCheck.errors.join("\n")}`);
+    }
+    const dims = getMapWorldSize();
+    const outCities = (pack.world_config.cities || []).filter(c => {
+      const p = hasOwnProp(nodePos, c.name) ? nodePos[c.name] : normalizeCityPos(c.pos);
+      return p && (p.x > dims.w || p.y > dims.h);
+    });
+    if (outCities.length > 0 && !(await studioConfirm(`画布越界警告：${outCities.map(c => c.name).join("、")} 超出 ${dims.w}×${dims.h}，保存将收拢至边缘，是否继续？`))) return;
+    const resVal = validateWorld({ ignoreOutOfBoundsWarn: outCities.length > 0 });
+    if (resVal.level === "error") return await studioAlert(`保存已阻止：\n${resVal.message}`);
+    if (!forceOverwrite) {
+      if (layoutPreviewPos) {
+        if (!(await studioConfirm("当前地区排布处于预览状态，是否立即应用到草稿并继续保存？"))) return;
+        applyLayoutPreview(true);
+      }
+      if (cityLayoutPreviewMap) {
+        if (!(await studioConfirm("当前城内排布处于预览状态，是否立即应用到草稿并继续保存？"))) return;
+        applyCityRelayoutPreview(true);
+      }
+      const dirtyFormsBefore = getDirtyFormNames();
+      if (dirtyFormsBefore.length > 0 && !(await studioConfirm(`右侧【${dirtyFormsBefore.join("、")}】有未点击提交按钮的输入，直接保存不会包含这些未提交内容，是否继续？`))) return;
+      if (resVal.level === "warn" && !(await studioConfirm(`${resVal.message}\n\n是否忽略提醒并继续保存？`))) return;
+      if (resetTravel && !(await studioConfirm("确定替换应用并重置当前行程进度吗？"))) return;
+    }
+  } finally {
+    packSavePromptOpen = false;
+  }
   if (writeOpInFlight) return showToast("上一笔保存或更新请求正在处理中，请稍候完成后再试。", "info");
-  if (window.LivingWorldStudioResidenceEngine) {
-    window.LivingWorldStudioResidenceEngine.sanitizeDraft();
-    const residenceCheck = window.LivingWorldStudioResidenceEngine.validateDraft();
-    if (!residenceCheck.ok) return alert(`住所保存已阻止：\n${residenceCheck.errors.join("\n")}`);
-  }
-  const dims = getMapWorldSize();
-  const outCities = (pack.world_config.cities || []).filter(c => {
-    const p = hasOwnProp(nodePos, c.name) ? nodePos[c.name] : normalizeCityPos(c.pos);
-    return p && (p.x > dims.w || p.y > dims.h);
-  });
-  if (outCities.length > 0 && !confirm(`画布越界警告：${outCities.map(c => c.name).join("、")} 超出 ${dims.w}×${dims.h}，保存将收拢至边缘，是否继续？`)) return;
-  const resVal = validateWorld({ ignoreOutOfBoundsWarn: outCities.length > 0 });
-  if (resVal.level === "error") return alert(`保存已阻止：\n${resVal.message}`);
-  if (!forceOverwrite) {
-    if (layoutPreviewPos) {
-      if (!confirm("当前地区排布处于预览状态，是否立即应用到草稿并继续保存？")) return;
-      applyLayoutPreview(true);
-    }
-    if (cityLayoutPreviewMap) {
-      if (!confirm("当前城内排布处于预览状态，是否立即应用到草稿并继续保存？")) return;
-      applyCityRelayoutPreview(true);
-    }
-    const dirtyFormsBefore = getDirtyFormNames();
-    if (dirtyFormsBefore.length > 0 && !confirm(`右侧【${dirtyFormsBefore.join("、")}】有未点击提交按钮的输入，直接保存不会包含这些未提交内容，是否继续？`)) return;
-    if (resVal.level === "warn" && !confirm(`${resVal.message}\n\n是否忽略提醒并继续保存？`)) return;
-    if (resetTravel && !confirm("确定替换应用并重置当前行程进度吗？")) return;
-  }
   syncPackPosFromNodePos();
   const sentPackSeq = packEditSeq, sentFormSeq = formEditSeq, hadFormDirty = hasUnsavedFormInput();
   const packSnapshot = JSON.parse(JSON.stringify(pack));
@@ -1254,8 +1284,8 @@ async function savePackToServer(resetTravel = false, forceOverwrite = false) {
     bootstrapInvalidateSeq += 1;
     const errMsg = err && err.message ? err.message : String(err);
     if (!forceOverwrite && (errMsg.includes("已被其他标签页") || errMsg.includes("阻止保存"))) {
-      shouldForceRetry = confirm(`保存冲突：${errMsg}\n\n是否仍要【强行覆盖】服务器最新版本？`);
-    } else showToast(errMsg, "err");
+      shouldForceRetry = await studioConfirm(`保存冲突：${errMsg}\n\n是否仍要【强行覆盖】服务器最新版本？`);
+    } else studioAlert(`保存失败：\n${errMsg}`);
   } finally {
     inFlightMutations = Math.max(0, inFlightMutations - 1); setWriteBusy(false);
   }
@@ -1277,16 +1307,26 @@ async function rerollRosterOnly() {
 
 async function rerollWorld(advanceRoute) {
   if (writeOpInFlight) return showToast("上一笔请求处理中，请稍候。", "info");
-  if (advanceRoute && !confirm("确定手动推进一次航线并重抽今日生态吗？")) return;
+  const todayButton = !advanceRoute && document.getElementById("btnRerollToday");
   const myStateMutSeq = ++stateMutSeq; bootstrapInvalidateSeq += 1; inFlightMutations += 1; setWriteBusy(true);
+  if (todayButton) {
+    todayButton.textContent = "正在生成今日日程…";
+    todayButton.setAttribute("aria-busy", "true");
+  }
   try {
     const res = await apiCall("POST", "action/reroll_world", { advance_route: Boolean(advanceRoute) });
     studioPeopleDraws.clear();
     bootstrapInvalidateSeq += 1;
     if (myStateMutSeq === stateMutSeq && extractPayload(res)) applyBootstrapPayload(extractPayload(res), { applyLiveState: true });
-    showToast(res.message || "重抽完成！", "ok");
+    showToast(res.message || (advanceRoute ? "路线推进完成！" : "重抽完成！"), "ok");
   } catch (err) { bootstrapInvalidateSeq += 1; showToast(err.message || String(err), "err"); }
-  finally { inFlightMutations = Math.max(0, inFlightMutations - 1); setWriteBusy(false); }
+  finally {
+    if (todayButton) {
+      todayButton.textContent = "重抽今日";
+      todayButton.removeAttribute("aria-busy");
+    }
+    inFlightMutations = Math.max(0, inFlightMutations - 1); setWriteBusy(false);
+  }
 }
 
 async function lockNextDestination() {
@@ -1446,9 +1486,10 @@ function editHudPortraitRef() {
   openStudioAssetDialog(false);
 }
 
-const studioAssetFields = ["character_portrait_ref", "character_avatar_ref", "residence_icon_ref"];
-const studioAssetPattern = /^assets\/([0-9a-f]{32}\.(?:png|jpe?g|webp))$/u;
+const studioAssetFields = ["character_portrait_ref", "character_avatar_ref", "residence_icon_ref", "character_chibi_ref"];
+const studioAssetPattern = /^assets\/([0-9a-f]{32}\.(?:png|jpe?g|webp|gif))$/u;
 const studioAssetCache = new Map();
+const studioAssetResolved = new Map();
 const studioLocalImages = new WeakMap();
 
 function validAvatarRef(ref) {
@@ -1465,13 +1506,16 @@ function studioImageRef(field) {
 function studioImageSrc(ref) {
   const match = studioAssetPattern.exec(ref);
   if (!match) return Promise.resolve(ref);
+  if (studioAssetResolved.has(ref)) return Promise.resolve(studioAssetResolved.get(ref));
   if (!hostConnected) return Promise.resolve("");
   if (!studioAssetCache.has(ref)) {
     const pending = apiCall("POST", "assets/file", { id: match[1] }).then(response => {
       const { image, media } = extractPayload(response) || {};
-      if (!image || !/^image\/(?:png|jpeg|webp)$/u.test(media)) return "";
+      if (!image || !/^image\/(?:png|jpeg|webp|gif)$/u.test(media)) return "";
       const bytes = Uint8Array.from(atob(image), char => char.charCodeAt(0));
-      return URL.createObjectURL(new Blob([bytes], { type: media }));
+      const url = URL.createObjectURL(new Blob([bytes], { type: media }));
+      studioAssetResolved.set(ref, url);
+      return url;
     }).catch(() => "");
     studioAssetCache.set(ref, pending);
   }
@@ -1479,7 +1523,8 @@ function studioImageSrc(ref) {
 }
 
 async function prepareStudioImage(file, edge) {
-  if (!/\.(?:png|jpe?g|webp)$/iu.test(file.name) || file.size > 12 * 1024 * 1024) throw new Error("请选择不超过 12 MiB 的 PNG、JPEG 或 WebP 图片。");
+  if (!file || !/\.(?:png|jpe?g|webp|gif)$/iu.test(file.name) || file.size > 12 * 1024 * 1024) throw new Error("请选择不超过 12 MiB 的 PNG、JPEG、WebP 或 GIF 图片。");
+  if (!edge || /\.gif$/iu.test(file.name)) return file;
   const bitmap = await createImageBitmap(file);
   let blob;
   try {
@@ -1492,20 +1537,76 @@ async function prepareStudioImage(file, edge) {
   } finally {
     bitmap.close();
   }
-  if (!blob || blob.size > 2 * 1024 * 1024) throw new Error("图片处理失败或压缩后超过 2 MiB。");
+  if (!blob || blob.size > 12 * 1024 * 1024) throw new Error("图片处理失败或超过 12 MiB。");
   return blob;
 }
 
-async function uploadStudioImage(blob) {
+async function uploadStudioImage(blob, assetType, onProgress = null) {
+  if (!blob || blob.size > 12 * 1024 * 1024) throw new Error("图片超过 12 MiB。");
+  const report = (phase, percent = 0) => {
+    if (typeof onProgress === "function") onProgress({ phase, percent });
+  };
+  report("encoding", 0);
   const encoded = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
-    reader.onerror = reject;
+    reader.onerror = () => reject(new Error("读取图片数据失败。"));
     reader.readAsDataURL(blob);
   });
-  const ext = blob.type === "image/webp" ? "webp" : "png";
-  const ref = extractPayload(await apiCall("POST", "assets/upload", { ext, image: encoded }))?.ref;
+  const ext = blob.name?.match(/\.(png|jpe?g|webp|gif)$/iu)?.[1].toLowerCase() || ({ "image/webp": "webp", "image/jpeg": "jpg", "image/gif": "gif" }[blob.type] || "png");
+  const bodyJson = JSON.stringify({ ext, image: encoded, asset_type: assetType });
+
+  const uploadViaXhr = (url) => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(99, Math.max(1, Math.round((ev.loaded / ev.total) * 100)));
+        report("uploading", pct);
+      } else {
+        report("uploading", 50);
+      }
+    };
+    xhr.upload.onload = () => report("saving", 100);
+    xhr.onload = () => {
+      let parsed = null;
+      try { parsed = JSON.parse(xhr.responseText || "null"); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300 && parsed && parsed.ok !== false && parsed.status !== "error") {
+        resolve(parsed);
+        return;
+      }
+      const fallbackNeeded = xhr.status === 0 || xhr.status === 401 || xhr.status === 403 || xhr.status === 404 || xhr.status === 405;
+      const err = new Error(parsed?.message || parsed?.error || `上传失败（HTTP ${xhr.status || "网络错误"}）`);
+      err.canFallback = fallbackNeeded;
+      reject(err);
+    };
+    xhr.onerror = () => {
+      const err = new Error("网络异常，无法连接到上传接口。");
+      err.canFallback = true;
+      reject(err);
+    };
+    xhr.send(bodyJson);
+  });
+
+  let ref = "";
+  if (typeof XMLHttpRequest === "function" && ["http:", "https:"].includes(window.location.protocol)) {
+    report("uploading", 5);
+    try {
+      const xhrRes = await uploadViaXhr("/api/plug/astrbot_plugin_living_world/assets/upload");
+      ref = extractPayload(xhrRes)?.ref || xhrRes?.ref || "";
+    } catch (err) {
+      if (!err?.canFallback) throw err;
+    }
+  }
+  if (!ref) {
+    report("uploading", 35);
+    report("saving", 100);
+    ref = extractPayload(await apiCall("POST", "assets/upload", { ext, image: encoded, asset_type: assetType }))?.ref || "";
+  }
   if (!validAvatarRef(ref)) throw new Error("后端未返回有效的资产引用。");
+  report("done", 100);
   return ref;
 }
 
@@ -1618,9 +1719,19 @@ async function showAvatarCropModal(sourceBitmap, field, update, status) {
       const exportCtx = exportCanvas.getContext("2d");
       exportCtx.drawImage(canvas, 0, 0, size, size, 0, 0, 256, 256);
       const blob = await new Promise(resolve => exportCanvas.toBlob(resolve, "image/webp", 0.9));
+      const progressEl = document.getElementById("studioAssetProgress");
       if (hostConnected) {
-        update(await uploadStudioImage(blob));
-        status.textContent = "圆形头像已裁剪并更新！请保存世界包以保留设置。";
+        update(await uploadStudioImage(blob, "avatar", ({ phase, percent }) => {
+          if (progressEl) {
+            progressEl.hidden = false;
+            progressEl.value = percent;
+          }
+          if (phase === "uploading") status.textContent = `正在上传头像… ${percent}%`;
+          else if (phase === "saving") status.textContent = "服务器保存中…";
+          else if (phase === "done") status.textContent = "上传成功！";
+        }));
+        status.style.color = "";
+        status.textContent = "上传成功！圆形头像已裁剪并更新，请保存世界包以保留设置。";
       } else {
         const preview = URL.createObjectURL(blob);
         try { update(preview); status.textContent = "已更新临时裁剪预览。"; }
@@ -1679,16 +1790,19 @@ async function openStudioAssetDialog(residenceOnly) {
   const caption = document.getElementById("studioAssetTitle");
   const rows = document.getElementById("studioAssetRows");
   const status = document.getElementById("studioAssetStatus");
+  const progressBar = document.getElementById("studioAssetProgress");
   const online = hostConnected;
   caption.textContent = residenceOnly ? "住所图标" : "角色立绘与地图头像";
-  const defaultStatus = online ? "支持 PNG、JPEG、WebP。保存世界包后保留设置。" : "离线模式 · 图片仅在本页临时预览。";
+  const defaultStatus = online ? "支持 PNG、JPEG、WebP、GIF，单图不超过 12 MiB。保存世界包后保留设置。" : "离线模式 · 图片仅在本页临时预览。";
+  status.style.color = "";
   status.textContent = defaultStatus;
+  if (progressBar) { progressBar.hidden = true; progressBar.value = 0; }
   rows.replaceChildren();
   const syncImages = () => {
     renderOverview();
     refreshStudioPresence(true);
   };
-  const titles = ["角色主立绘", "地图圆形头像", "住所图标"];
+  const titles = ["角色主立绘", "地图圆形头像", "住所图标", "Q 版小人"];
   for (const [index, field] of studioAssetFields.entries()) {
     if (residenceOnly !== (index === 2)) continue;
     const row = document.createElement("section");
@@ -1721,7 +1835,7 @@ async function openStudioAssetDialog(residenceOnly) {
     previewRow.append(previewThumb, previewText);
     const upload = document.createElement("input");
     upload.type = "file";
-    upload.accept = ".png,.jpg,.jpeg,.webp";
+    upload.accept = ".png,.jpg,.jpeg,.webp,.gif";
     upload.setAttribute("aria-label", `上传${titles[index]}`);
     const clear = document.createElement("button");
     clear.type = "button";
@@ -1753,23 +1867,48 @@ async function openStudioAssetDialog(residenceOnly) {
       if (!file) return;
       const controls = rows.querySelectorAll("input, button");
       controls.forEach(control => { control.disabled = true; });
+      status.style.color = "";
       status.textContent = "正在处理图片…";
+      if (progressBar) { progressBar.hidden = true; progressBar.value = 0; }
       try {
-        if (index === 1) {
+        if (index === 1 && !/\.gif$/iu.test(file.name)) {
+          await prepareStudioImage(file);
           const bitmap = await createImageBitmap(file);
           showAvatarCropModal(bitmap, field, update, status);
         } else {
-          const blob = await prepareStudioImage(file, index === 0 ? 1440 : 384);
+          const blob = await prepareStudioImage(file, !online && index === 2 ? 320 : undefined);
           if (online) {
-            update(await uploadStudioImage(blob));
+            const kind = ["portrait", "avatar", "icon"][index];
+            const ref = await uploadStudioImage(blob, kind, ({ phase, percent }) => {
+              if (progressBar) {
+                progressBar.hidden = false;
+                progressBar.value = percent;
+              }
+              if (phase === "encoding") status.textContent = `正在准备「${titles[index]}」…`;
+              else if (phase === "uploading") status.textContent = `正在上传「${titles[index]}」… ${percent}%`;
+              else if (phase === "saving") status.textContent = "服务器保存中…";
+              else if (phase === "done") status.textContent = "上传成功！";
+            });
+            update(ref);
+            const nextStatus = document.getElementById("studioAssetStatus");
+            if (nextStatus) {
+              nextStatus.style.color = "var(--ok)";
+              nextStatus.textContent = `上传成功！「${titles[index]}」已更新，请保存世界包以保留设置。`;
+            }
           } else {
             const preview = URL.createObjectURL(blob);
             try { update(preview); } catch (err) { URL.revokeObjectURL(preview); throw err; }
+            const nextStatus = document.getElementById("studioAssetStatus");
+            if (nextStatus) {
+              nextStatus.style.color = "var(--ok)";
+              nextStatus.textContent = "已更新临时预览。";
+            }
           }
-          status.textContent = online ? "图片已更新。请保存世界包以保留设置。" : "已更新临时预览。";
         }
       } catch (err) {
-        status.textContent = err.message || "图片处理失败。";
+        if (progressBar) progressBar.hidden = true;
+        status.style.color = "var(--danger)";
+        status.textContent = `上传失败：${err.message || "图片处理失败。"}`;
       } finally {
         controls.forEach(control => { control.disabled = false; });
       }
@@ -1811,7 +1950,7 @@ function studioPresence() {
   const activityText = [slot?.title, slot?.desc, slot?.area, companion?.title, companion?.desc,
     companion?.area, activity?.event_desc, typeof activity === "string" ? activity : null, todayText].filter(Boolean);
   const tags = activityText.flatMap(text => Array.from(String(text).matchAll(/[\[［【]([^\]］】]+)[\]］】]/gu), match => match[1]));
-  const hints = [...explicit, slot?.zone_id, slot?.area, companion?.area, ...tags, activity?.zone_id, activity?.area].filter(Boolean);
+  const hints = [slot?.zone_id, ...explicit, slot?.area, companion?.area, ...tags, activity?.zone_id, activity?.area].filter(Boolean);
   const normalize = value => String(value || "").normalize("NFKC").replace(/\s+/gu, "").toLowerCase();
   const exact = hints.flatMap(value => normalize(value).split(/[·/|]/u)).filter(Boolean);
   const byNameLength = [...zones].sort((a, b) => normalize(b.name).length - normalize(a.name).length);
@@ -1831,12 +1970,16 @@ function studioPresence() {
   const baseName = normalize(meta.base_name);
   const residenceHint = [...hints, ...activityText].some(value => /住所|母舰|在家|回家/u.test(value)
     || (baseName && normalize(value).includes(baseName)));
-  const indoors = Boolean((subject !== "character_solo" || (!cruising && city === home))
+  const boundRoom = slot?.source === "indoor" && slot.zone_id && zones.find(zone => zone.id === slot.zone_id);
+  const indoors = Boolean(boundRoom || ((subject !== "character_solo" || (!cruising && city === home))
     && (explicit.length || (!stale && source !== "outbound" && (source === "indoor" || match || residenceHint
-      || (live.is_outbound ?? worldState?.is_outbound) === false))));
-  const room = indoors ? (match || [/休息舱|寝舱/u, /主卧|卧室|寝室/u, /客厅|起居室/u]
+      || (live.is_outbound ?? worldState?.is_outbound) === false)))));
+  const room = indoors ? (boundRoom || match || [/休息舱|寝舱/u, /主卧|卧室|寝室/u, /客厅|起居室/u]
     .map(pattern => zones.find(zone => pattern.test(zone.name))).find(Boolean) || zones[0]) : null;
-  return { trip, city, home, area, parts, room, subject, cruising, indoors,
+  const active = slot || companion;
+  const placementStamp = `${clock.calendar_date || live.date || new Date().toLocaleDateString("sv-SE")}|${active ? `${active.start}-${active.end}` : time.slice(0, 2)}`;
+  return { trip, city, home, area, parts, room, subject, cruising, indoors, placementStamp,
+    desc: slot?.desc || companion?.desc || activity?.event_desc || "",
     status: slot?.title || companion?.title || todayText || activity?.event_desc || activityText[0] || (cruising ? "行进中" : "当前停留") };
 }
 
@@ -1852,10 +1995,45 @@ function studioBadge(svg, x, y, radius, text, residence = false, parent = svg, f
     badge.dataset.studioAnchor = `${x},${y},${residence ? radius + 1 : (radius + 3) * 1.12}`;
     if (!residence) {
       badge.dataset.studioLead = place;
-      badge.studioPerson = { name, ref, role: "主角 TA", spot: text, weight: 5, lead: true };
+      const pos = studioPresence();
+      badge.studioPerson = { name, ref, role: "主角 TA", spot: text, weight: 5, lead: true, status: pos.status, desc: pos.desc, floor: pos.room?.floor_id };
     }
   }
   return badge;
+}
+
+function drawFloorPerson(svg, x, y, radius, person, onOpen) {
+  const layer = document.createElementNS(svg.namespaceURI, "g");
+  const add = (tag, attrs) => {
+    const element = document.createElementNS(svg.namespaceURI, tag);
+    for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, value);
+    layer.appendChild(element);
+    return element;
+  };
+  layer.dataset.floorPerson = "";
+  layer.openPerson = onOpen;
+  layer.style.cursor = "pointer";
+  layer.setAttribute("role", "button");
+  layer.setAttribute("tabindex", "0");
+  layer.setAttribute("aria-label", person.name);
+  layer.onclick = onOpen;
+  layer.onkeydown = event => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpen(); }
+  };
+  add("title", {}).textContent = person.name;
+  add("circle", { cx: x, cy: y, r: radius, fill: person.lead ? "#315f91" : "#43566b" });
+  add("text", { x, y, "dominant-baseline": "central", "text-anchor": "middle",
+    fill: "#fff", "font-size": radius * 1.05 }).textContent = Array.from(person.name || "TA")[0];
+  if (person.ref) {
+    const image = add("image", { x: x - radius, y: y - radius,
+      width: radius * 2, height: radius * 2, preserveAspectRatio: "xMidYMid slice",
+      style: "clip-path:circle(50%)" });
+    image.onerror = () => image.remove();
+    studioImageSrc(person.ref).then(src => { if (src) image.setAttribute("href", src); });
+  }
+  add("circle", { cx: x, cy: y, r: radius, fill: "none",
+    stroke: person.lead ? "#fbd278" : "#fff", "stroke-width": person.lead ? 1.6 : 1 });
+  svg.appendChild(layer);
 }
 
 let showStudioPeople = true;
@@ -1914,7 +2092,156 @@ function studioPersonRef(name) {
   return [roster.find(row => row.name === name)?.avatar_ref, entry?.avatar_ref].find(validAvatarRef) || "";
 }
 
+function studioPersonProfile(name, lead = false, live = {}) {
+  if (lead) return { portrait_ref: studioImageRef("character_portrait_ref"), avatar_ref: studioImageRef("character_avatar_ref"), chibi_ref: studioImageRef("character_chibi_ref") };
+  const entry = (pack.characters_dict || []).find(row => row.name === name);
+  const roster = (pack.world_config.roster || []).find(row => row.name === name);
+  const profile = { ...entry, ...roster };
+  for (const field of ["chibi_ref", "portrait_ref", "avatar_ref"]) {
+    profile[field] = [live[field], roster?.[field], entry?.[field]].find(ref => typeof ref === "string" && ref.trim());
+  }
+  return profile;
+}
+
+function showStudioPersonDetail(svg, row) {
+  const panel = document.getElementById(`${svg.id}People`);
+  if (!panel) return;
+  delete panel.dataset.studioPlace;
+  panel.replaceChildren();
+  panel.hidden = false;
+  appendStudioPersonDetail(panel, row);
+  showStudioDrawer(svg.parentElement, [panel], "人物互动详情", () => { panel.hidden = true; });
+}
+
+function drawIndoorPerson(parent, x, y, radius, row, onOpen, extra = 0, compact = false) {
+  const profile = studioPersonProfile(row.name, row.lead, row);
+  const ns = "http://www.w3.org/2000/svg";
+  const make = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [attr, value] of Object.entries(attrs)) node.setAttribute(attr, value);
+    return node;
+  };
+  const group = make("g", { class: "studio-people-button", transform: `translate(${x},${y})`, style: "pointer-events:auto;cursor:pointer", role: "button", tabindex: 0, "aria-label": row.name });
+  parent.append(group);
+  const tip = make("title", {}); tip.textContent = `${row.name} · ${row.status || ""}`; group.append(tip);
+  const visual = make("g", {}); group.append(visual);
+  const avatarOnlyRef = profile.avatar_ref || (row.ref && row.ref !== profile.portrait_ref && row.ref !== profile.chibi_ref ? row.ref : "");
+  const refs = [[profile.chibi_ref, "chibi"], [profile.portrait_ref, "portrait"], [avatarOnlyRef, "avatar"]].filter(([ref]) => ref);
+  const render = async index => {
+    visual.replaceChildren();
+    if (index >= refs.length) {
+      const badgeW = compact ? radius * 2.2 : Math.max(radius * 2.2, Math.min(radius * 3.8, (row.name || "?").length * 8 + 12));
+      visual.append(make("rect", { x: -badgeW / 2, y: -radius * .68, width: badgeW, height: radius * 1.36, rx: radius * .68, fill: "#475569", stroke: "#e2e8f0", "stroke-width": 1.4 }));
+      const text = make("text", { y: 3.5, fill: "white", "text-anchor": "middle", "font-size": Math.max(9, radius * .72), "font-weight": 700 }); text.textContent = compact ? Array.from(row.name || "?")[0] : row.name || "?"; visual.append(text); return;
+    }
+    const [ref, mode] = refs[index];
+    const src = await studioImageSrc(ref).catch(() => "");
+    if (!src) return render(index + 1);
+    if (mode === "avatar") {
+      const r = radius * 1.18;
+      visual.append(make("circle", { r, fill: "#475569", stroke: "white", "stroke-width": 2 }));
+      const image = make("image", { x: -r, y: -r, width: r * 2, height: r * 2,
+        preserveAspectRatio: "xMidYMid slice", style: "clip-path:circle(50%)" });
+      image.onerror = () => render(index + 1);
+      image.setAttribute("href", src);
+      visual.append(image);
+      return;
+    }
+    visual.append(make("ellipse", { cy: radius * .72, rx: radius * (mode === "portrait" ? .82 : 1), ry: radius * .23, fill: "#334155", opacity: .28 }));
+    if (mode === "portrait") {
+      visual.append(make("rect", { x: -radius * .8, y: -radius * 1.68, width: radius * 1.6, height: radius * 2.38, rx: 4, fill: "#f8fafc", stroke: "#fff", "stroke-width": 2 }));
+      visual.append(make("rect", { x: -radius * .5, y: radius * .64, width: radius * 1.0, height: radius * .14, rx: 2, fill: "#cbd5e1" }));
+    }
+    const image = make("image", {
+      x: -radius * (mode === "portrait" ? .74 : 1),
+      y: -radius * (mode === "portrait" ? 1.62 : 1.5),
+      width: radius * (mode === "portrait" ? 1.48 : 2),
+      height: radius * (mode === "portrait" ? 2.26 : 2.2),
+      preserveAspectRatio: mode === "portrait" ? "xMidYMid meet" : "xMidYMax meet"
+    });
+    image.onerror = () => render(index + 1); image.setAttribute("href", src); visual.append(image);
+  };
+  render(0);
+  const label = make("text", { y: radius + 9, "text-anchor": "middle", "font-size": 10, "font-weight": 700, fill: "#334155", stroke: "white", "stroke-width": 2.8, "paint-order": "stroke", "pointer-events": "none" });
+  label.textContent = row.name + (extra ? ` +${extra}` : ""); if (!compact) group.append(label);
+  group.onpointerdown = group.onmousedown = event => { if (event.button === 0) event.stopPropagation(); };
+  group.ondblclick = event => event.stopPropagation();
+  group.onclick = event => { event.stopPropagation(); onOpen(); };
+  group.onmouseenter = () => { group.style.filter = "drop-shadow(0 0 3px #38bdf8)"; };
+  group.onmouseleave = () => { group.style.filter = ""; };
+  group.onkeydown = event => { if (event.code === "Enter" || event.code === "Space") { event.preventDefault(); onOpen(); } };
+  return group;
+}
+
+function appendStudioPersonDetail(panel, row) {
+  const profile = studioPersonProfile(row.name, row.lead, row);
+  const card = document.createElement("section");
+  const title = document.createElement("h3"); title.textContent = `${row.name} · ${row.role || profile.role || "NPC"}`;
+  const mediaBox = document.createElement("div");
+  mediaBox.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:6px;margin:8px 0;";
+  const image = document.createElement("img");
+  image.alt = row.name;
+  const hintLine = document.createElement("div");
+  hintLine.className = "hint";
+  hintLine.style.cssText = "font-size:11.5px;text-align:center;margin:0;";
+  hintLine.hidden = true;
+  mediaBox.append(image, hintLine);
+
+  const avatarOnlyRef = profile.avatar_ref || (row.ref && row.ref !== profile.portrait_ref && row.ref !== profile.chibi_ref ? row.ref : "");
+  const candidates = [
+    [profile.portrait_ref, "portrait"],
+    [profile.chibi_ref, "chibi"],
+    [avatarOnlyRef, "avatar"]
+  ].filter(([ref]) => ref);
+  let activeKind = "";
+  const applyStyle = (kind) => {
+    activeKind = kind;
+    if (kind === "portrait") {
+      image.style.cssText = "width:100%;max-height:440px;object-fit:contain;border-radius:10px;background:var(--card-soft);border:1px solid var(--border);";
+      hintLine.hidden = true;
+    } else if (kind === "chibi") {
+      image.style.cssText = "max-width:100%;max-height:240px;width:auto;object-fit:contain;border-radius:10px;";
+      hintLine.textContent = "当前展示 Q 版形象，可在「人物与字典」上传全身立绘";
+      hintLine.hidden = false;
+    } else {
+      image.style.cssText = "width:104px;height:104px;object-fit:cover;border-radius:50%;border:2px solid var(--border);box-shadow:0 4px 12px rgba(15,23,42,0.14);background:var(--card-soft);";
+      hintLine.textContent = row.lead ? "暂未配置全身立绘，可在主页立绘设置上传" : "暂未配置全身立绘，可在「人物与字典」上传立绘";
+      hintLine.hidden = false;
+    }
+  };
+  const load = async () => {
+    const next = candidates.shift();
+    if (!next) {
+      image.remove();
+      if (!activeKind) {
+        hintLine.textContent = row.lead ? "暂未配置立绘或头像，可在主页上传" : "暂未配置立绘或头像，可在「人物与字典」上传";
+        hintLine.hidden = false;
+      }
+      return;
+    }
+    const [ref, kind] = next;
+    const src = await studioImageSrc(ref);
+    if (!src) return load();
+    applyStyle(kind);
+    image.src = src;
+  };
+  image.onerror = load;
+  const floor = (pack.world_config.base_floors || []).find(item => item.id === row.floor);
+  const detail = document.createElement("p"); detail.textContent = [row.city, floor?.name || row.floor, row.spot, row.status || row.role, row.desc].filter(Boolean).join(" · ");
+  card.append(title, mediaBox, detail); panel.append(card); load();
+}
+
 function studioPersonAvatar(name, ref) {
+  const avatar = buildStudioPersonAvatar(name, ref);
+  const img = avatar.querySelector("img");
+  if (img) {
+    img.loading = "lazy";
+    img.decoding = "async";
+  }
+  return avatar;
+}
+
+function buildStudioPersonAvatar(name, ref) {
   const avatar = document.createElement("span");
   avatar.className = "studio-person-avatar";
   avatar.setAttribute("aria-hidden", "true");
@@ -1923,7 +2250,10 @@ function studioPersonAvatar(name, ref) {
     if (!src || !avatar.isConnected) return;
     const image = document.createElement("img");
     image.alt = "";
-    image.onload = () => avatar.replaceChildren(image);
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.onerror = () => { avatar.textContent = Array.from(name || "?")[0]; };
+    avatar.replaceChildren(image);
     image.src = src;
   });
   return avatar;
@@ -1955,7 +2285,7 @@ document.addEventListener("pointerdown", event => {
   }
 }, true);
 
-function drawStudioPeople(svg, radius, locate, scope = svg.id) {
+function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = []) {
   const spatial = window.LivingWorldStudioMapEngine?.getMapQuality() === "3d" && svg.id !== "feSvg";
   if (spatial) svg.studioAttendance = [];
   const day = liveTimelineState?.date || worldState?.date || "";
@@ -1967,7 +2297,13 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id) {
     groups.set(badge.dataset.studioLead || JSON.stringify([x, y]), { x, y, radius: size / 1.12 - 3, rows: [badge.studioPerson] });
     badge.remove();
   }
-  for (const row of showStudioPeople ? studioPeople() : []) {
+  const activeRows = showStudioPeople
+    ? [
+        ...studioPeople().map(row => ({ ...row, presence_tag: row.presence_tag || (svg.id === "mapSvg" ? "巡航在场" : "") })),
+        ...(Array.isArray(extraPeople) ? extraPeople : [])
+      ]
+    : [];
+  for (const row of activeRows) {
     const point = locate(row);
     if (!point || !point.slice(0, 2).every(Number.isFinite)) continue;
     const [x, y, place] = point;
@@ -1979,7 +2315,7 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id) {
     const weight = [row.weight ?? roster?.weight ?? 1, row.intimacy ?? roster?.intimacy,
       row.appearance_priority ?? roster?.appearance_priority, roster?.relation_weight]
       .reduce((sum, value) => sum + Math.max(0, Math.min(100, Number(value) || 0)), 0);
-    rows.push({ ...row, ref: studioPersonRef(row.name), weight: Math.max(0.1, weight) });
+    rows.push({ ...row, ref: row.ref || studioPersonRef(row.name), floor: row.floor || pack.world_config.indoor_zones?.find(zone => zone.id === row.zone_id)?.floor_id, weight: Math.max(0.1, weight) });
   }
   const show = (id, rows) => {
     if (!panel) return;
@@ -1997,11 +2333,16 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id) {
     heading.append(close);
     panel.append(heading);
     for (const row of rows) {
+      if (svg.id === "feSvg" || svg.id === "cityMapSvg") {
+        appendStudioPersonDetail(panel, row);
+        continue;
+      }
       const item = document.createElement("div");
       item.className = "studio-people-row";
       const text = document.createElement("div");
       const name = document.createElement("strong");
-      name.textContent = `${row.name} · ${row.role || "NPC"}`;
+      const tagText = row.presence_tag || (row.lead ? "巡航在场" : "");
+      name.textContent = `${row.name} · ${row.role || "NPC"}${tagText ? `（${tagText}）` : ""}`;
       const detail = document.createElement("div");
       detail.className = "hint";
       detail.textContent = [row.city, row.spot, row.status, `权重 ${Number(row.weight.toFixed(2))}`].filter(Boolean).join(" · ");
@@ -2034,23 +2375,153 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id) {
         if (!panel) return;
         if (svg.id === "cityMapSvg") { cityInspectorCollapsed = true; syncCityWorkspaceButtons(); }
         show(id, rows);
-        showStudioDrawer(svg.parentElement, [panel], "同点在场", () => {
+        showStudioDrawer(svg.parentElement, [panel], svg.id === "feSvg" ? "人物互动详情" : "同点在场", () => {
           panel.hidden = true;
           delete panel.dataset.studioPlace;
         });
       }
     };
-    window.LivingWorldStudioMapEngine?.drawImageBadge(svg, x, y, size, badge);
+    if (svg.id === "feSvg") drawIndoorPerson(svg, x, y, size, head, badge.onOpen, rows.length - 1);
+    else window.LivingWorldStudioMapEngine?.drawImageBadge(svg, x, y, size, badge);
     if (spatial) svg.studioAttendance.push({ x, y, place, ...badge });
   }
-  if (panel) show(visibleRows ? panel.dataset.studioPlace : "", visibleRows);
+  if (panel?.dataset.studioPlace) {
+    if (visibleRows) show(panel.dataset.studioPlace, visibleRows);
+    else closeStudioPeople(svg);
+  }
+}
+
+function studioCityBuildingPeople(city, building) {
+  const presence = studioPresence();
+  const live = studioPeople();
+  const roster = pack.world_config.roster || [];
+  const rows = new Map();
+  for (const row of live) {
+    if (row.location_type === "in_transit" || studioPersonCity(row, presence) !== city.name) continue;
+    const spot = String(row.spot || "").split(/\s*[·／/]\s*/u).filter(part => part !== city.name).join("·");
+    const place = studioPlace(city.buildings || [], spot, row.building_id);
+    if (place === building) rows.set(row.name, row);
+  }
+  const leadName = pack.pack_meta.character_name || getSubjectDisplayInfo().charName;
+  if (!presence.cruising && presence.city === city.name && (presence.parts.includes(building.name)
+    || (presence.indoors && building.name === pack.pack_meta.base_name))) {
+    rows.set(leadName, { name: leadName, lead: true, role: "主角 TA", city: city.name, spot: building.name, status: presence.status, desc: presence.desc });
+  }
+  for (const name of safeStrArr(building.characters)) {
+    if (rows.has(name) || name === leadName) continue;
+    const profile = roster.find(row => row.name === name);
+    const resident = safeStrArr(profile?.only_cities).includes(city.name);
+    rows.set(name, { name, role: profile?.role, city: city.name, spot: building.name,
+      status: resident ? "本城常驻 · 常在此出现" : "常在此出现",
+      ref: studioPersonRef(name), building_id: building.id, presence_tag: "常出现" });
+  }
+  return [...rows.values()].sort((a, b) => Number(Boolean(b.lead)) - Number(Boolean(a.lead)));
 }
 
 let studioPresenceStamp = "";
+let residenceRoute = null;
+const residenceTerrainFields = new WeakMap();
+
+function residenceTravelPoint(leg, day, total) {
+  const t = Math.max(.14, Math.min(.86, (day - .35) / total));
+  const u = 1 - t;
+  return {
+    x: u * u * leg.x1 + 2 * u * t * leg.cpx + t * t * leg.x2,
+    y: u * u * leg.y1 + 2 * u * t * leg.cpy + t * t * leg.y2
+  };
+}
+
+function getResidenceMapScene() {
+  if (document.hidden || !document.getElementById("feSvg")?.getClientRects().length) return { revision: "" };
+  const { trip, subject, home, city: currentCity, cruising } = studioPresence();
+  const meta = pack.pack_meta;
+  const carrier = normalizeResidenceCarrier(meta.carrier_type);
+  const mobile = ["rv", "carrier", "train", "ship", "airship", "station"].includes(carrier);
+  if (carrier === "station") return { kind: "orbit", revision: "orbit" };
+  const fixed = !mobile || subject === "character_solo";
+  const explicitPoint = fixed ? meta.home_pos : trip.pos || (!trip.status && meta.initial_position?.pos);
+  const hasPoint = Number.isFinite(explicitPoint?.x) && Number.isFinite(explicitPoint?.y);
+  const cityName = fixed ? (meta.home_city || (!hasPoint ? home : "")) : cruising ? "" : trip.city || meta.initial_position?.city || (!hasPoint ? currentCity : "");
+  const city = (pack.world_config.cities || []).find(row => row.name === cityName);
+  if (city) {
+    const kind = mobile ? carrier : "fixed";
+    const matches = { fixed: /广场|公园|街|plaza|park/iu, rv: /停车|公路|大道|parking|avenue/iu,
+      carrier: /城郊|外围|物流|停泊|outskirts|depot/iu, train: /火车站|铁路|轨道|车站|枢纽|rail|train/iu,
+      ship: /港口|港湾|码头|泊位|harbou?r|port|pier/iu, airship: /空港|机场|系留|airfield|airport/iu }[kind];
+    const landmarks = safeStrArr(city.landmarks);
+    const namedBuildings = (city.buildings || []).filter(row => row?.name && !row.is_ambient);
+    const landmark = landmarks.find(name => matches.test(name))
+      || (kind === "train" && landmarks.find(name => /站/u.test(name)))
+      || namedBuildings.find(row => matches.test(row.name))?.name || "";
+    const cityStyle = window.LivingWorldCityStyles?.getChoice();
+    const names = namedBuildings.map(row => row.name).filter(name => name !== meta.base_name && name !== landmark).slice(0, 12);
+    const theme = window.LivingWorldStudioMapEngine?.getVisualState()?.theme;
+    return { kind, cityName, cityStyle, theme, landmark, names,
+      revision: JSON.stringify([kind, cityName, cityStyle, theme, landmark, names]) };
+  }
+  let point = hasPoint ? explicitPoint : null;
+  if (!fixed && cruising && !point && !trip.status) {
+    const start = getDisplayNodePos(meta.initial_position?.city);
+    const next = getDisplayNodePos(meta.initial_position?.next_city);
+    if (start) point = next ? { x: start.x * .72 + next.x * .28, y: start.y * .72 + next.y * .28 } : start;
+  }
+  if (!fixed && cruising && !point) {
+    const from = getDisplayNodePos(trip.from_city);
+    const to = getDisplayNodePos(trip.city);
+    if (from && to) {
+      const cached = residenceRoute?.pack === pack && residenceRoute.from === trip.from_city && residenceRoute.to === trip.city
+        && residenceRoute.leg.x1 === from.x && residenceRoute.leg.y1 === from.y
+        && residenceRoute.leg.x2 === to.x && residenceRoute.leg.y2 === to.y && residenceRoute.leg;
+      const route = (pack.world_config.routes || []).find(row => (row.from === trip.from_city && row.to === trip.city)
+        || (!row.one_way && row.to === trip.from_city && row.from === trip.city));
+      const dx = to.x - from.x, dy = to.y - from.y;
+      const length = Math.max(1, Math.hypot(dx, dy));
+      const bend = (route?.route_type === "air" ? -.18 : .08) * Math.min(360, length) / length;
+      const total = Math.max(1, Number(trip.total_days) || 1);
+      point = residenceTravelPoint(cached || {
+        x1: from.x, y1: from.y, x2: to.x, y2: to.y,
+        cpx: (from.x + to.x) / 2 - dy * bend, cpy: (from.y + to.y) / 2 + dx * bend
+      }, Math.max(1, Math.min(total, Number(trip.day) || 1)), total);
+    }
+  }
+  const engine = window.LivingWorldStudioMapEngine;
+  const dims = getMapWorldSize();
+  point ||= { x: dims.w / 2, y: dims.h / 2 };
+  const backdrop = engine?.preloadBackdrop();
+  if (backdrop?.status !== "loading" && backdrop?.status !== "ready" && !engine?.getFlatSurface()?.terrain) engine?.render(false, true);
+  const image = backdrop?.status === "ready" ? backdrop.image : null;
+  let field = backdrop?.field || (image && residenceTerrainFields.get(image));
+  if (image && !field && !residenceTerrainFields.has(image)) {
+    try { field = engine.estimateBackdropTerrain?.(image); }
+    catch (_) { field = null; }
+    residenceTerrainFields.set(image, field);
+  }
+  const space = !field && !image && ["stellaris_stars", "deep_space"].includes(engine?.getVisualState()?.theme);
+  const span = Math.min(dims.w, dims.h) * .009;
+  const samples = [-1, 0, 1].flatMap(dy => [-1, 0, 1].map(dx => {
+    const x = Math.max(0, Math.min(dims.w, point.x + dx * span));
+    const y = Math.max(0, Math.min(dims.h, point.y + dy * span));
+    if (field) {
+      const col = Math.min(field.columns - 1, Math.floor(x / dims.w * field.columns));
+      const row = Math.min(field.rows - 1, Math.floor(y / dims.h * field.rows));
+      const i = row * field.columns + col;
+      const biome = field.waterMask[i] ? (field.ocean[i] ? "ocean" : "lake")
+        : ["ocean", "ocean", "grassland", "forest", "desert", "mountain", "snowfield"][field.semanticGrid[i]];
+      return { biome: biome || "grassland", elevation: field.values[i] ?? .5 };
+    }
+    const terrain = engine?.inspectTerrainAt?.(x, y);
+    return { biome: space ? "deep_space" : terrain?.kind || "grassland", elevation: terrain?.elevation ?? .5 };
+  }));
+  const kind = samples[4].biome === "deep_space" ? "space" : "wild";
+  return { kind, point, samples, revision: JSON.stringify([kind, point.x, point.y, samples]) };
+}
+
+window.getResidenceMapScene = getResidenceMapScene;
+
 function refreshStudioPresence(force = false) {
   const pos = studioPresence();
   renderStudioTravel(pos);
-  const stamp = JSON.stringify([pos.trip, pos.city, pos.area, pos.status, pos.indoors, pos.room?.id, studioPeople(), studioPersonRoutes()]);
+  const stamp = JSON.stringify([pos.trip, pos.city, pos.area, pos.status, pos.desc, pos.indoors, pos.room?.id, studioPeople(), studioPersonRoutes()]);
   if (!force && studioPresenceStamp === stamp) return;
   studioPresenceStamp = stamp;
   if (document.getElementById("mapSvg")?.getClientRects().length && !dragSession) renderMap();
@@ -2395,10 +2866,12 @@ function renderOverviewTimeline(clk = currentOverviewClock()) {
     const planDate = companionDailyContext.schedule.plan_date;
     const display = planDate === clk.calendar_date ? (clk.calendar_display || planDate) : planDate;
     appendTimelineText(headEl, "strong", "", `陪伴详细行程 · ${display}`);
+    appendTimelineText(headEl, "span", "tag", "陪伴联动日程");
     if (planDate !== companionDailyContext.effective_date) appendTimelineText(headEl, "span", "tag", "沿用昨日计划");
     slots = companionSlots;
   } else {
     appendTimelineText(headEl, "strong", "", `世界详细行程 · ${st.date || clk.display_date || "今日"}`);
+    appendTimelineText(headEl, "span", "tag", st.schedule_source === "world_ai" ? "AI 细腻日程" : "规则模板日程");
     if (st.resource_stance?.currency_state === "low") appendTimelineText(headEl, "span", "tag warn-tag", "手头偏紧 · 倾向打工攒钱");
     if (st.resource_stance?.currency_state === "rich") appendTimelineText(headEl, "span", "tag", "预算宽裕 · 倾向逛街游玩");
     const nativeSlots = Array.isArray(st.daily_schedule) ? st.daily_schedule.filter(isPlainObj) : [];
@@ -2495,10 +2968,11 @@ function renderIntegrationStatus(status, expired) {
   const companions = Array.isArray(data.companions) ? data.companions : [];
   const memories = Array.isArray(data.memory) ? data.memory : [];
   if (companions.length) companions.forEach(item => {
-    const mode = expired ? "陪伴快照已过期 · 使用世界包时钟与日程" : (item.mode || "已检测");
+    const mode = item.diagnostic ? [item.diagnostic, item.mode].filter(Boolean).join(" · ")
+      : expired && item.snapshot_available !== false ? "陪伴快照已过期 · 使用世界包时钟与日程" : (item.mode || "已检测");
     lines.push(`🫂 ${item.name || "陪伴插件"}：${mode}`);
   });
-  else lines.push("🫂 未检测到已启用的兼容陪伴接口");
+  else lines.push(`🫂 ${hostConnected ? "宿主尚未返回陪伴桥接诊断" : "未连接宿主，无法检查陪伴桥接"}`);
   if (memories.length) memories.forEach(item => {
     const mode = isPlainObj(item.mode)
       ? [
@@ -2510,7 +2984,8 @@ function renderIntegrationStatus(status, expired) {
     lines.push(`🧠 ${item.name || "记忆插件"}：${mode}`);
   });
   else lines.push("🧠 未检测到记忆插件公开桥接");
-  el.textContent = lines.join("\n");
+  const text = lines.join("\n");
+  if (el.textContent !== text) el.textContent = text;
   el.style.whiteSpace = "pre-line";
 }
 
@@ -2522,11 +2997,15 @@ const overviewRelationScores = {
   playfulness: "俏皮", attachment_tension: "依恋", leader_focus: "专注", exploration_urge: "探索欲",
 };
 const overviewDeskRoutes = { members: "group_friends/profile", relation: "relationship/state", ecosystem: "ecosystem/summary" };
-let overviewShowAll = false;
+const overviewMemberInitial = 10;
+const overviewMemberBatch = 24;
+let overviewMemberLimit = overviewMemberInitial;
+let overviewMemberMatches = [];
+let overviewMembersRendered = 0;
 
 async function loadOverviewDesk(section, force = true) {
   if (!hostConnected) return;
-  if (!force && (overviewDeskData[section] || overviewDeskRequests[section])) return;
+  if (overviewDeskRequests[section] || (!force && overviewDeskData[section])) return;
   const marker = {};
   overviewDeskRequests[section] = marker;
   try {
@@ -2549,10 +3028,10 @@ async function loadOverviewDesk(section, force = true) {
   }
 }
 
-function renderOverviewMembers() {
+function renderOverviewMembers(reset = false) {
   const data = overviewDeskData.members;
   if (!data) return;
-  const esc = window.escapeHtml;
+  if (reset) overviewMemberLimit = overviewMemberInitial;
   const select = document.getElementById("overviewGroup");
   const group = select.value;
   const query = document.getElementById("overviewMemberSearch").value.trim().toLowerCase();
@@ -2560,31 +3039,91 @@ function renderOverviewMembers() {
   select.replaceChildren(new Option("全部群聊", ""), ...data.groups.map(row =>
     new Option(row.group_name ? `${row.group_name}（${row.group_id}）` : row.group_id, row.group_id)));
   select.value = data.groups.some(row => row.group_id === group) ? group : "";
+  overviewCompanionLinked = data.companion_linked === true;
+  document.getElementById("overviewMemberAdd").hidden = overviewCompanionLinked;
+  updateOverviewCompanionBanner();
   document.getElementById("overviewMemberCount").textContent = `共 ${data.members.length} 位 · ${data.groups.length} 个群`;
-  const matches = data.members.map((row, index) => ({ row, index })).filter(({ row }) =>
+  overviewMemberMatches = data.members.map((row, index) => ({ row, index })).filter(({ row }) =>
     (!select.value || row.groups.some(item => item.group_id === select.value)) &&
-    [row.nickname, row.user_id, row.bot_address_as, row.remark].some(text => String(text || "").toLowerCase().includes(query))
+    [row.nickname, row.last_nickname, row.user_id, row.bot_address_as, row.bound_role_name, row.world_note].some(text => String(text || "").toLowerCase().includes(query))
   ).sort((a, b) => b.row[sort] - a.row[sort] || b.row.last_seen_at - a.row.last_seen_at);
+  overviewMembersRendered = 0;
+  document.getElementById("overviewMemberGrid").replaceChildren();
+  appendOverviewMembers();
+}
+
+function appendOverviewMembers() {
+  const esc = window.escapeHtml;
+  const grid = document.getElementById("overviewMemberGrid");
+  const total = overviewMemberMatches.length;
+  const end = Math.min(overviewMemberLimit, total);
   const more = document.getElementById("overviewMemberMore");
-  more.hidden = matches.length <= 6;
-  more.textContent = overviewShowAll ? "收起" : `展开全部（${matches.length}）`;
-  document.getElementById("overviewMemberGrid").innerHTML = (overviewShowAll ? matches : matches.slice(0, 6)).map(({ row, index }) => `
+  more.hidden = end >= total;
+  more.textContent = `展开更多（剩余 ${total - end} 位）`;
+  document.getElementById("overviewMemberCollapse").hidden = end <= overviewMemberInitial;
+  const batch = overviewMemberMatches.slice(overviewMembersRendered, end);
+  grid.insertAdjacentHTML("beforeend", batch.map(({ row, index }) => {
+    const dispName = row.nickname || row.last_nickname || `账号 ${row.user_id}`;
+    const isLegacy = Boolean(row.legacy_unlinked || String(row.user_id || "").startsWith("legacy:"));
+    const isRoleBound = row.identity_mode === "role_bound" && row.bound_role_name;
+    const nickSub = row.last_nickname && row.last_nickname !== dispName ? ` · 最近名片：${row.last_nickname}` : "";
+    return `
     <article class="overview-note" onclick="openOverviewMember(${index})">
-      <strong>${esc(row.nickname || `账号 ${row.user_id}`)}</strong>
-      <small>账号 ${esc(row.user_id)}</small>
+      <div class="overview-member-heading"><strong>${esc(dispName)}</strong></div>
+      <small>${isLegacy ? "未绑定 QQ 号（旧记录）" : `ID: ${esc(row.user_id)}`}${esc(nickSub)}</small>
       <div class="overview-tags">${row.groups.map(item => `<span>${esc(item.group_name || item.group_id)}</span>`).join("")}
         ${row.bot_address_as ? `<span class="overview-address">称呼：${esc(row.bot_address_as)}</span>` : ""}
+        ${isRoleBound ? `<span class="overview-role-bound">绑定人物：${esc(row.bound_role_name)}</span>` : ""}
+        ${isLegacy ? `<span class="overview-legacy">待补绑 ID</span>` : ""}
       </div>
-      ${Object.entries(overviewMemberScores).map(([field, label]) => `<label class="overview-score ${field}">${label}<meter min="0" max="100" value="${Number(row[field])}"></meter><span>${Number(row[field])}</span></label>`).join("")}
+      ${Object.entries(overviewMemberScores).filter(([field]) => row[field] != null).map(([field, label]) => `<label class="overview-score ${field}">${label}<meter min="0" max="100" value="${Number(row[field])}"></meter><span>${Number(row[field])}</span></label>`).join("")}
       ${row.remark ? `<p class="overview-remark" title="${esc(row.remark)}">${esc(row.remark)}</p>` : ""}
       <small>${row.last_seen_at > 0 ? esc(new Date(row.last_seen_at * 1000).toLocaleString()) : "最近互动未记录"}</small>
       <button type="button">✏️ 编辑</button>
-    </article>`).join("") || '<p class="hint">没有匹配的群友。</p>';
+    </article>`;
+  }).join(""));
+  batch.forEach(({ row }, offset) => {
+    const ref = row.avatar_ref || (row.identity_mode === "role_bound" && row.bound_role_name
+      ? studioPersonRef(row.bound_role_name) : "");
+    if (!ref) return;
+    const name = row.nickname || row.last_nickname || row.user_id;
+    grid.children[overviewMembersRendered + offset].firstElementChild.prepend(studioPersonAvatar(name, ref));
+  });
+  if (!total) grid.innerHTML = '<p class="hint">没有匹配的群友。</p>';
+  overviewMembersRendered = end;
 }
 
-function toggleOverviewMembers() {
-  overviewShowAll = !overviewShowAll;
-  renderOverviewMembers();
+function showMoreOverviewMembers() {
+  overviewMemberLimit = Math.min(overviewMemberMatches.length, overviewMemberLimit + overviewMemberBatch);
+  appendOverviewMembers();
+}
+
+function onOverviewIdentityModeChange(mode) {
+  const wrap = document.getElementById("overviewMemberBoundRoleWrap");
+  const sel = document.getElementById("overviewMemberBoundRoleSelect");
+  const isRole = mode === "role_bound";
+  if (wrap) wrap.hidden = !isRole;
+  if (sel) sel.required = isRole;
+}
+
+function toggleOverviewDeleteConfirm(show) {
+  const box = document.getElementById("overviewMemberDeleteConfirm");
+  const delBtn = document.getElementById("overviewMemberDelete");
+  const form = document.getElementById("overviewMemberForm");
+  if (!box) return;
+  box.hidden = !show;
+  if (delBtn) delBtn.hidden = Boolean(show) || !form?.dataset.origUserId;
+  if (show && form) {
+    const uid = form.elements.user_id.value.trim() || form.dataset.origUserId || "";
+    const txt = document.getElementById("overviewMemberDeleteText");
+    if (txt) txt.textContent = form.dataset.companionLinked === "true"
+      ? `确认清除「${uid}」的世界备注和人物绑定？`
+      : `确认删除「${uid}」的群友档案？删除后将无法恢复。`;
+  }
+}
+
+function confirmDeleteOverviewMember() {
+  void saveOverviewMember(null, true);
 }
 
 function openOverviewMember(index) {
@@ -2593,31 +3132,109 @@ function openOverviewMember(index) {
   if (index !== undefined && !row) return;
   const form = document.getElementById("overviewMemberForm");
   form.reset();
-  const values = { user_id: "", nickname: "", bot_address_as: "", remark: "", familiarity: 25, warmth: 50, tease_guard: 0, ...row };
-  for (const field of ["user_id", "nickname", "bot_address_as", "remark", ...Object.keys(overviewMemberScores)]) {
-    form.elements[field].value = values[field];
+  const linked = overviewDeskData.members?.companion_linked === true;
+  if (linked && !row) return;
+  form.dataset.companionLinked = String(linked);
+  for (const id of ["overviewMemberLocalBasics", "overviewMemberLocalNickname", "overviewMemberLocalGroups"]) {
+    const section = document.getElementById(id);
+    section.hidden = linked;
+    for (const field of section.querySelectorAll("input, textarea")) field.disabled = linked;
   }
-  form.elements.user_id.readOnly = Boolean(row);
+  const companion = document.getElementById("overviewMemberCompanion");
+  companion.hidden = !linked;
+  if (linked) {
+    const facts = document.getElementById("overviewMemberCompanionFacts");
+    facts.replaceChildren();
+    const groups = row.groups.map(group => group.group_name ? `${group.group_name}（${group.group_id}）` : group.group_id);
+    for (const [label, value] of [
+      ["用户 ID（QQ 号）", row.user_id], ["最近群名片", row.last_nickname],
+      ["所属群聊", groups.join("、")],
+      ...Object.entries(overviewMemberScores).map(([field, label]) => [label, row[field]]),
+      ["基础印象", row.companion_impression],
+    ]) {
+      appendTimelineText(facts, "dt", "", label);
+      appendTimelineText(facts, "dd", "", String(value ?? "") || "暂无记录");
+    }
+  }
+  const isLegacy = Boolean(row && (row.legacy_unlinked || String(row.user_id || "").startsWith("legacy:")));
+  const values = {
+    user_id: isLegacy ? "" : (row?.user_id || ""),
+    last_nickname: row?.last_nickname || "",
+    nickname: row?.nickname || "",
+    bot_address_as: row?.bot_address_as || "",
+    world_note: row?.world_note || "",
+    identity_mode: row?.identity_mode === "role_bound" ? "role_bound" : "friend",
+    bound_role_name: row?.bound_role_name || "",
+    familiarity: row?.familiarity ?? 25,
+    warmth: row?.warmth ?? 50,
+    tease_guard: row?.tease_guard ?? 0
+  };
+  for (const field of ["user_id", "last_nickname", "nickname", "bot_address_as", "world_note", ...Object.keys(overviewMemberScores)]) {
+    if (form.elements[field]) form.elements[field].value = values[field];
+  }
+  const roleNames = Array.from(new Set([
+    ...((overviewDeskData.members?.roster_names) || []),
+    ...((pack?.world_config?.roster || []).map(r => String(r?.name || "").trim()).filter(Boolean)),
+    ...(values.bound_role_name ? [values.bound_role_name] : [])
+  ]));
+  const roleSel = document.getElementById("overviewMemberBoundRoleSelect");
+  if (roleSel) {
+    roleSel.replaceChildren(new Option("请选择人物池角色…", ""), ...roleNames.map(name => new Option(name, name)));
+    roleSel.value = values.bound_role_name;
+  }
+  const modeSel = document.getElementById("overviewMemberIdentityMode");
+  if (modeSel) modeSel.value = values.identity_mode;
+  onOverviewIdentityModeChange(values.identity_mode);
+
+  form.dataset.origUserId = row ? String(row.user_id || "") : "";
+  form.elements.user_id.readOnly = Boolean(row && !isLegacy);
+  const legacyTip = document.getElementById("overviewMemberLegacyTip");
+  if (legacyTip) {
+    legacyTip.hidden = linked || !isLegacy;
+    legacyTip.textContent = isLegacy ? `检测到旧版未绑 ID 记录（原名：${row.nickname || row.last_nickname || "未知"}），请直接填入对方用户 ID（QQ 号）并保存完成强绑定。` : "";
+  }
   form.elements.groups.value = (row?.groups || []).map(item => `${item.group_id} | ${item.group_name}`).join("\n");
-  document.getElementById("overviewMemberDelete").hidden = !row;
+  document.getElementById("overviewMemberDelete").textContent = linked ? "清除世界备注" : "删除记录";
+  toggleOverviewDeleteConfirm(false);
   document.getElementById("overviewMemberTitle").textContent = row ? "编辑群友资料" : "新增群友";
   document.getElementById("overviewMemberError").textContent = "";
+  document.getElementById("overviewMemberDeleteConfirm").querySelector(".danger").textContent =
+    linked ? "确认清除" : "确认删除";
   form.closest("dialog").showModal();
 }
 
 async function saveOverviewMember(event, remove = false) {
-  event.preventDefault();
+  if (event && typeof event.preventDefault === "function") event.preventDefault();
   const form = document.getElementById("overviewMemberForm");
   if (form.dataset.saving) return;
   const body = Object.fromEntries(new FormData(form));
-  body.user_id = body.user_id.trim();
-  body.action = remove ? "delete" : form.elements.user_id.readOnly ? "edit" : "add";
-  if (remove && !confirm(`确认删除账号 ${body.user_id} 的群友资料？`)) return;
-  for (const field of Object.keys(overviewMemberScores)) body[field] = Number(body[field]);
-  body.groups = body.groups.split(/\r?\n/).filter(line => line.trim()).map(line => {
-    const [group, ...name] = line.split("|");
-    return { group_id: group.trim(), group_name: name.join("|").trim() };
-  });
+  const linked = form.dataset.companionLinked === "true";
+  const origUid = String(form.dataset.origUserId || "").trim();
+  const inputUid = String(body.user_id || "").trim();
+  if (!remove && !linked && !inputUid) {
+    document.getElementById("overviewMemberError").textContent = "请填写用户 ID（QQ 号）。";
+    return;
+  }
+  if (!remove && body.identity_mode === "role_bound" && !String(body.bound_role_name || "").trim()) {
+    document.getElementById("overviewMemberError").textContent = "选择「手动绑定为世界人物」时，请从人物池选择对应角色。";
+    return;
+  }
+  delete body.last_nickname;
+  body.companion_linked = linked;
+  body.action = remove ? (linked ? "clear_world" : "delete") : origUid ? "edit" : "add";
+  if (origUid) {
+    body.user_id = origUid;
+    if (!linked && !remove && inputUid && inputUid !== origUid) body.new_user_id = inputUid;
+  } else {
+    body.user_id = inputUid;
+  }
+  if (!linked) {
+    for (const field of Object.keys(overviewMemberScores)) body[field] = Number(body[field]);
+    body.groups = String(body.groups || "").split(/\r?\n/).filter(line => line.trim()).map(line => {
+      const [group, ...name] = line.split("|");
+      return { group_id: group.trim(), group_name: name.join("|").trim() };
+    });
+  }
   form.dataset.saving = "1";
   const buttons = form.querySelectorAll("button");
   buttons.forEach(button => { button.disabled = true; });
@@ -2628,7 +3245,7 @@ async function saveOverviewMember(event, remove = false) {
     overviewDeskData.members = data;
     renderOverviewMembers();
     form.closest("dialog").close();
-    showToast(remove ? "群友资料已删除" : "群友资料已保存", "ok");
+    showToast(remove ? (linked ? "世界备注已清除" : "群友资料已删除") : "群友资料已保存", "ok");
   } catch (err) {
     document.getElementById("overviewMemberError").textContent = err.message;
   } finally {
@@ -2702,7 +3319,7 @@ function renderOverviewEcosystem(data) {
   const on = value => value ? "开启" : "关闭";
   const cards = [
     [data.world, "🌍 给 TA 的世界", `${data.world.name || "世界包"} · ${data.world.location || "位置待更新"}`, `世界日 ${data.world.day || "待更新"} · 主机${names[data.world.state]}`, [["进入大地图", 1], ["进入住所", 2]]],
-    [data.companion, "💜 我会永远陪着你 · 陪伴 1.1", `只读双向桥接 ${on(data.companion.bridge)} · 今日联动 ${on(data.companion.sync)}`, data.companion.mode, [["桥接设置", 6, "companion_bridge"]]],
+    [data.companion, "💜 我会永远陪着你 · 陪伴 1.1", `只读双向桥接 ${on(data.companion.bridge)} · 今日联动 ${on(data.companion.sync)}`, [data.companion.diagnostic, data.companion.mode].filter(Boolean).join(" · "), [["桥接设置", 6, "companion_bridge"]]],
     [data.memory, "🧠 我会牢牢记住你 · MemoryCompanion", `记忆建议接口 ${on(data.memory.bridge_enabled)}`, `记忆 → 世界 ${on(data.memory.directions.memory_to_world)} · 世界 → 记忆 ${on(data.memory.directions.world_to_memory)}`, [["记忆接口", 6, "memory_suggestions"]]],
     [data.open, "🧊 开放世界联动总线 v1", `indoor_zones · ${data.open.zones} 个区域`, data.open.coordinates ? "主角实时坐标可用" : "当前无对外坐标", [["开放接口", 6, "open_world_bridge"]]],
     [data.ai, "✨ 工坊 AI 润色引擎", data.ai.selected || "跟随默认模型", data.ai.resolved ? `当前 Provider ID：${data.ai.resolved}` : "尚无可用模型", [["切换模型", 6, "studio_ai"]]],
@@ -2756,8 +3373,10 @@ function renderOverview() {
     if (ref && oldImg?.dataset.assetRef !== ref) {
       if (oldImg) oldImg.remove();
       if (silSvg) silSvg.style.display = "";
-      const img = document.createElement("img");
-      img.className = "portrait-custom-img";
+    const img = document.createElement("img");
+    img.className = "portrait-custom-img";
+    img.decoding = "async";
+    img.fetchPriority = "high";
       img.alt = "";
       img.style.display = "none";
       img.onload = () => {
@@ -2860,44 +3479,17 @@ function renderOverview() {
 
   renderNextDestControls();
 
-  if (overviewDeskData.members) renderOverviewMembers();
 }
 
-let overviewCastSize = 8;
-try { overviewCastSize = safeInt(localStorage.getItem("lw_overview_cast"), 8, 3, 12); } catch (_) {}
+let overviewCastSize = "10";
+try {
+  const saved = localStorage.getItem("lw_overview_cast");
+  if (["10", "20", "50", "100", "all"].includes(saved)) overviewCastSize = saved;
+} catch (_) {}
 
-async function changeOverviewCast(value) {
-  const size = safeInt(value, 8, 3, 12);
-  if (hostConnected) {
-    if (writeOpInFlight) { renderStudioPeopleList(); return; }
-    const seq = ++stateMutSeq;
-    bootstrapInvalidateSeq += 1;
-    inFlightMutations += 1;
-    setWriteBusy(true);
-    const control = document.getElementById("overviewCastSize");
-    if (control) control.disabled = true;
-    try {
-      const response = await apiCall("POST", "config/save", { config: { travel_and_ecology: { daily_roster_size: size } } });
-      const result = extractPayload(response);
-      if (result && seq === stateMutSeq) {
-        dirtyConfigFields.delete("travel_and_ecology.daily_roster_size");
-        updateConfigSaveButtonLabel();
-        applyBootstrapPayload(result, { applyLiveState: true });
-      }
-      studioPeopleDraws.clear();
-      refreshStudioPresence(true);
-    } catch (error) {
-      showToast(error.message || String(error), "err");
-    } finally {
-      bootstrapInvalidateSeq += 1;
-      inFlightMutations = Math.max(0, inFlightMutations - 1);
-      setWriteBusy(false);
-      if (control) control.disabled = false;
-      renderStudioPeopleList();
-    }
-    return;
-  }
-  overviewCastSize = size;
+function changeOverviewCast(value) {
+  if (!["10", "20", "50", "100", "all"].includes(value)) return;
+  overviewCastSize = value;
   try { localStorage.setItem("lw_overview_cast", String(overviewCastSize)); } catch (_) {}
   renderStudioPeopleList();
 }
@@ -2906,13 +3498,12 @@ function renderStudioPeopleList() {
   const locEl = document.getElementById("charLocList"), locCnt = document.getElementById("ovCharCount");
   const isStaleDay = liveTimelineState?.stale_day ?? isLiveStateStale();
   const all = studioPeople();
-  const size = hostConnected ? safeInt(pluginConfig.travel_and_ecology?.daily_roster_size, 7, 3, 12) : overviewCastSize;
-  const locs = hostConnected ? all : all.slice(0, size);
+  const locs = overviewCastSize === "all" ? all : all.slice(0, Number(overviewCastSize));
   const control = document.getElementById("overviewCastSize");
-  if (control) control.value = String(size);
+  if (control) control.value = overviewCastSize;
   const stamp = JSON.stringify([isStaleDay, all.length, locs.map(item => [item.name, item.city, item.spot, studioPersonRef(item.name)]), hostConnected]);
   if (locEl?.dataset.peopleStamp === stamp) return;
-  if (locCnt) locCnt.textContent = isStaleDay ? "待刷新" : `${locs.length} 位`;
+  if (locCnt) locCnt.textContent = isStaleDay ? "待刷新" : `${all.length} 位`;
   if (locEl) {
     locEl.dataset.peopleStamp = stamp;
     locEl.innerHTML = "";
@@ -3164,6 +3755,13 @@ function renderStudioModelOptions(control, selected) {
   load();
 }
 
+let overviewCompanionLinked = false;
+
+function updateOverviewCompanionBanner() {
+  const banner = document.getElementById("overviewCompanionBanner");
+  if (banner) banner.hidden = !overviewCompanionLinked;
+}
+
 function renderConfigPanel() {
   const container = document.getElementById("configContainer");
   if (!container) return;
@@ -3181,6 +3779,12 @@ function renderConfigPanel() {
     const heading = document.createElement("summary");
     heading.textContent = secKey === "companion_bridge" ? "陪伴同步与插件桥接" : (secDef.description || secKey);
     card.appendChild(heading);
+    if (secKey === "general") {
+      const banner = appendTimelineText(card, "p", "overview-companion-banner",
+        "已开启陪伴插件联动 · 核心用户与基础关系以陪伴插件为主");
+      banner.id = "overviewCompanionBanner";
+      banner.hidden = !overviewCompanionLinked;
+    }
     if (secDef.hint) { const sh = document.createElement("div"); sh.className = "hint"; sh.textContent = secDef.hint; card.appendChild(sh); }
 
     const swGrid = document.createElement("div"); swGrid.className = "cfg-switch-grid"; swGrid.style.marginTop = "10px";
@@ -3188,7 +3792,9 @@ function renderConfigPanel() {
     const curSec = isPlainObj(pluginConfig[secKey]) ? pluginConfig[secKey] : {};
     if (secKey === "companion_bridge") {
       appendTimelineText(card, "p", "hint", "世界提供四类背景，工坊只读展示陪伴生成的完整日程。");
-      appendTimelineText(card, "div", "hint", "正在读取联通状态…").id = "integrationStatusList";
+      const status = appendTimelineText(card, "div", "hint", "正在读取联通状态…");
+      status.id = "integrationStatusList";
+      status.setAttribute("role", "status");
     }
 
     Object.entries(secDef.items).forEach(([itemKey, itemDef]) => {
@@ -3229,6 +3835,9 @@ function renderConfigPanel() {
       } else if (t === "int" || t === "float") {
         wrap.appendChild(lbl); ctrl = document.createElement("input"); ctrl.type = "number";
         ctrl.step = t === "float" ? "0.05" : "1"; ctrl.value = val !== undefined && val !== null ? String(val) : "";
+        if (secKey === "travel_and_ecology" && itemKey === "daily_schedule_count") {
+          ctrl.min = "6"; ctrl.max = "16";
+        }
         wrap.appendChild(ctrl);
       } else {
         wrap.appendChild(lbl); ctrl = document.createElement("input"); ctrl.type = "text"; ctrl.value = String(val ?? ""); wrap.appendChild(ctrl);
@@ -3282,18 +3891,14 @@ function loadDemoModern(skipConfirm = false) {
   switchSidebarState("world");
   pack = deepNormalizePack({
     pack_meta: {
-      name: "现代都市 · 晴窗日常", version: "1.0.0", author: "给TA的世界",
+      name: "现代都市 · 晴窗日常", version: "1.1.0", author: "给TA的世界",
       desc: "气候宜人、烟火气十足的现代滨海都市圈，日常可逛老街书店、湿地公园，也可乘渡轮或汽车出行。",
       travel_mode: "local_daily", travel_subject: "character_solo", base_name: "晴窗公寓",
       character_name: "", world_template: "modern", world_style: "modern", away_verb: "外出",
       carrier_type: "apartment", away_tracking_policy: "by_character"
     },
     world_config: {
-      base_floors: [{ id: "f_1", name: "1层 · 起居层", level: 1, grid_cols: 16, grid_rows: 12, corridors: [{ id: "cor_1", label: "主走廊", x: 1, y: 5, w: 14, h: 2 }], entrance: { x: 1, y: 5, side: "left", label: "主入户大门" }, stairs: [] }],
-      indoor_zones: [
-        { id: "z_demo_1", floor_id: "f_1", name: "客厅沙发", attr: "休息、喝茶、聊天", tags: ["quiet", "social"], weight: 3, layout: { x: 2, y: 1, w: 5, h: 4 } },
-        { id: "z_demo_2", floor_id: "f_1", name: "安静书房", attr: "看书、写笔记、整理资料", tags: ["quiet", "scholarly"], noise_level: "quiet", weight: 3, layout: { x: 8, y: 1, w: 4, h: 4 } }
-      ],
+      ...window.LivingWorldWizardPresets.starterResidence(),
       cities: [
         {
           name: "市中心商业街", region: "市区", climate: "temperate", desc: "繁华温和的城市核心街区，书店与咖啡馆林立。",
@@ -3440,7 +4045,7 @@ function syncMeta() {
   const mwEl = document.getElementById("packMapWidth"), mhEl = document.getElementById("packMapHeight");
   if (mwEl) { const rawW = mwEl.value.trim(); if (rawW) { pack.pack_meta.map_width = safeInt(rawW, DEFAULT_MAP_WORLD_W, MIN_MAP_WORLD_W, MAX_MAP_WORLD_W); mwEl.value = pack.pack_meta.map_width; } else delete pack.pack_meta.map_width; }
   if (mhEl) { const rawH = mhEl.value.trim(); if (rawH) { pack.pack_meta.map_height = safeInt(rawH, DEFAULT_MAP_WORLD_H, MIN_MAP_WORLD_H, MAX_MAP_WORLD_H); mhEl.value = pack.pack_meta.map_height; } else delete pack.pack_meta.map_height; }
-  markPackDirty(); renderWorldviewSidebarInfo(); renderMap(); validateWorld();
+  markPackDirty(); cachedTerritoryResult = null; renderWorldviewSidebarInfo(); renderMap(); validateWorld();
   if (!hostConnected) renderOverview();
 }
 
@@ -3517,6 +4122,9 @@ function switchSidebarState(stateName) {
     mobileOrbitPickMode = false;
     syncMobileOrbitUi();
   }
+  if (stateName !== "nation" && highlightedNationId) {
+    highlightedNationId = null;
+  }
   if (stateName === "world") {
     selectedCity = null; selectedRouteKey = null;
     clearCityFormInputs(); updateEnterCityBtnState(); renderWorldviewSidebarInfo(); renderMap();
@@ -3528,7 +4136,12 @@ function switchSidebarState(stateName) {
   const panels = { city: stCity, route: stRoute, feature: stFeature, nation: stNation };
   if (panels[stateName]) {
     closeCityDetailCard();
-    showStudioDrawer(stage, [panels[stateName]], "地图对象编辑", () => {});
+    showStudioDrawer(stage, [panels[stateName]], stateName === "nation" ? "国家 / 势力管理" : "地图对象编辑", () => {
+      if (stateName === "nation" && highlightedNationId) {
+        highlightedNationId = null;
+        renderMap();
+      }
+    });
   } else stage?.querySelector(":scope > .studio-edit-drawer.is-open")?.closeEditor();
 }
 
@@ -3572,7 +4185,14 @@ function syncNationsFromPack() {
 
   cities.forEach((c) => {
     if (!c || typeof c !== "object") return;
-    const reg = String(c.region || "默认地区").trim() || "默认地区";
+    const rawReg = String(c.region || "").trim();
+    if (c.unassigned_nation || (!c.nation_id && (!rawReg || rawReg === "无归属" || rawReg === "独立领地"))) {
+      c.nation_id = "";
+      c.region = rawReg || "无归属";
+      c.is_capital = false;
+      return;
+    }
+    const reg = rawReg || "默认地区";
     let nat = (c.nation_id && byId.get(c.nation_id)) || byName.get(reg);
     if (!nat) {
       const nextIdx = nations.length;
@@ -3586,6 +4206,7 @@ function syncNationsFromPack() {
       byId.set(nat.id, nat);
       byName.set(nat.name, nat);
     }
+    delete c.unassigned_nation;
     c.nation_id = nat.id;
     c.region = nat.name;
     if (c.is_capital) nat.capital = c.name;
@@ -3593,8 +4214,11 @@ function syncNationsFromPack() {
 
   // 确保每个国家都有有效的首都标记（优先固定城）
   nations.forEach((nat) => {
-    const members = cities.filter(c => c.nation_id === nat.id || c.region === nat.name);
-    if (!members.length) return;
+    const members = cities.filter(c => !c.unassigned_nation && (c.nation_id === nat.id || c.region === nat.name));
+    if (!members.length) {
+      nat.capital = "";
+      return;
+    }
     const fixed = members.filter(c => !c.is_mobile);
     const pool = fixed.length ? fixed : members;
     if (!nat.capital || !pool.some(c => c.name === nat.capital)) {
@@ -3627,16 +4251,27 @@ function renderWorldviewSidebarInfo() {
     el.classList.toggle("active", el.getAttribute("data-know") === curMode);
   });
   const nationsBox = document.getElementById("sbNationsList");
+  const nationDl = document.getElementById("nationNamesDatalist");
+  const nations = syncNationsFromPack();
+  if (nationDl) {
+    nationDl.innerHTML = "";
+    nations.forEach((nat) => {
+      const opt = document.createElement("option");
+      opt.value = nat.name;
+      nationDl.appendChild(opt);
+    });
+  }
   if (nationsBox) {
-    const nations = syncNationsFromPack();
     nationsBox.innerHTML = "";
     if (!nations.length) {
-      nationsBox.innerHTML = "<span class='hint'>暂无国家，添加城市后自动建立疆域。</span>";
+      nationsBox.innerHTML = "<span class='hint'>暂无国家，点「+ 新建国家」或添加城市后即可管理疆域。</span>";
     } else {
+      const allCities = pack.world_config.cities || [];
       nations.forEach((nat) => {
+        const cnt = allCities.filter(c => !c.unassigned_nation && (c.nation_id === nat.id || c.region === nat.name)).length;
         const chip = document.createElement("span");
         chip.className = "detail-chip clickable";
-        chip.innerHTML = `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${nat.color};margin-right:5px;"></span>${window.escapeHtml(nat.name)}`;
+        chip.innerHTML = `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${nat.color};margin-right:5px;"></span>${window.escapeHtml(nat.name)} <small class="hint">(${cnt})</small>`;
         chip.onclick = () => openNationEditor(nat.id);
         nationsBox.appendChild(chip);
       });
@@ -3644,52 +4279,167 @@ function renderWorldviewSidebarInfo() {
   }
 }
 
+function openNationManager(createMode = false) {
+  const nations = syncNationsFromPack();
+  nationCreateOpen = Boolean(createMode) || !nations.length;
+  nationDeleteConfirmOpen = false;
+  if (!activeNationId || !nations.some(n => n.id === activeNationId)) {
+    activeNationId = nations[0]?.id || null;
+  }
+  highlightedNationId = createMode ? null : activeNationId;
+  switchSidebarState("nation");
+  renderNationEditorCard();
+  renderMap();
+}
+
 function openNationEditor(nationId) {
   const nations = syncNationsFromPack();
   const nat = nations.find(n => n.id === nationId) || nations[0];
-  if (!nat) return showToast("当前尚未建立国家。", "info");
+  if (!nat) return openNationManager(true);
   activeNationId = nat.id;
+  highlightedNationId = nat.id;
+  nationCreateOpen = false;
+  nationDeleteConfirmOpen = false;
   switchSidebarState("nation");
   renderNationEditorCard();
+  renderMap();
 }
 
 function createNewNationFromSidebar() {
-  const nations = syncNationsFromPack();
-  const name = prompt("请输入新国家 / 势力名称：", `新领地 ${nations.length + 1}`);
-  if (!name || !name.trim()) return;
-  const clean = name.trim();
-  if (nations.some(n => n.name === clean)) return showToast(`国家「${clean}」已存在。`, "err");
-  const nat = {
-    id: `nation_${nations.length + 1}_${Date.now().toString(36).slice(-4)}`,
-    name: clean,
-    color: NATION_COLOR_PALETTE[nations.length % NATION_COLOR_PALETTE.length],
-    capital: ""
-  };
-  nations.push(nat);
-  markPackDirty();
-  renderWorldviewSidebarInfo();
-  openNationEditor(nat.id);
+  openNationManager(true);
 }
 
 function renderNationEditorCard() {
   const body = document.getElementById("sidebarNationCardBody");
   if (!body) return;
   const nations = syncNationsFromPack();
-  const nat = nations.find(n => n.id === activeNationId);
-  if (!nat) {
-    body.innerHTML = "<div class='hint'>未找到目标国家，请返回总览重试。</div>";
-    return;
-  }
   const cities = pack.world_config.cities || [];
   body.innerHTML = "";
 
+  const topBar = document.createElement("div");
+  topBar.className = "toolbar";
+  topBar.style.marginBottom = "8px";
+  const addToggleBtn = document.createElement("button");
+  addToggleBtn.type = "button";
+  addToggleBtn.className = nationCreateOpen ? "" : "primary";
+  addToggleBtn.textContent = nationCreateOpen ? "收起新建表单" : "+ 新建国家 / 势力";
+  addToggleBtn.onclick = () => { nationCreateOpen = !nationCreateOpen; renderNationEditorCard(); };
+  const clearHiBtn = document.createElement("button");
+  clearHiBtn.type = "button";
+  clearHiBtn.textContent = highlightedNationId ? "取消地图高亮" : "高亮当前国家";
+  clearHiBtn.disabled = !activeNationId;
+  clearHiBtn.onclick = () => { highlightedNationId = highlightedNationId ? null : activeNationId; renderMap(); renderNationEditorCard(); };
+  topBar.append(addToggleBtn, clearHiBtn);
+  body.appendChild(topBar);
+
+  if (nationCreateOpen) {
+    const createBox = document.createElement("div");
+    createBox.className = "nation-inline-form";
+    const cTitle = document.createElement("strong");
+    cTitle.textContent = "新建国家 / 势力";
+    const cNameInp = document.createElement("input");
+    cNameInp.placeholder = "输入国家 / 势力名称";
+    cNameInp.value = `新势力 ${nations.length + 1}`;
+    const cDescInp = document.createElement("input");
+    cDescInp.placeholder = "简述（选填）";
+    let newColor = NATION_COLOR_PALETTE[nations.length % NATION_COLOR_PALETTE.length];
+    const cColRow = document.createElement("div");
+    cColRow.className = "nation-color-row";
+    const cPicker = document.createElement("input");
+    cPicker.type = "color";
+    cPicker.value = newColor;
+    cPicker.style.cssText = "width:34px; height:26px; padding:1px;";
+    NATION_COLOR_PALETTE.forEach(hex => {
+      const sw = document.createElement("button");
+      sw.type = "button";
+      sw.className = `nation-color-swatch${newColor === hex ? " active" : ""}`;
+      sw.style.background = hex;
+      sw.onclick = () => {
+        newColor = hex; cPicker.value = hex;
+        cColRow.querySelectorAll(".nation-color-swatch").forEach(el => el.classList.remove("active"));
+        sw.classList.add("active");
+      };
+      cColRow.appendChild(sw);
+    });
+    cPicker.oninput = () => { newColor = cPicker.value; };
+    cColRow.appendChild(cPicker);
+    const cErr = document.createElement("div");
+    cErr.className = "hint";
+    cErr.style.color = "var(--danger)";
+    const cAct = document.createElement("div");
+    cAct.className = "toolbar";
+    const cConfirm = document.createElement("button");
+    cConfirm.type = "button";
+    cConfirm.className = "primary";
+    cConfirm.textContent = "创建国家";
+    cConfirm.onclick = () => {
+      const clean = cNameInp.value.trim();
+      if (!clean) { cErr.textContent = "请输入国家名称。"; return; }
+      if (clean === "无归属" || clean === "独立领地") { cErr.textContent = "该名称为系统保留词，请换一个国家名。"; return; }
+      if (nations.some(n => n.name === clean)) { cErr.textContent = `国家「${clean}」已存在。`; return; }
+      const nat = {
+        id: `nation_${nations.length + 1}_${Date.now().toString(36).slice(-4)}`,
+        name: clean, color: newColor, capital: "",
+        ...(cDescInp.value.trim() ? { desc: cDescInp.value.trim().slice(0, 300) } : {})
+      };
+      nations.push(nat);
+      activeNationId = nat.id; highlightedNationId = nat.id; nationCreateOpen = false;
+      markPackDirty(); cachedTerritoryResult = null; renderAll(); renderNationEditorCard();
+      showToast(`已创建国家「${clean}」，可在下方勾选归属城市。`, "ok");
+    };
+    const cCancel = document.createElement("button");
+    cCancel.type = "button";
+    cCancel.textContent = "取消";
+    cCancel.onclick = () => { nationCreateOpen = false; renderNationEditorCard(); };
+    cAct.append(cConfirm, cCancel);
+    createBox.append(cTitle, cNameInp, cColRow, cDescInp, cErr, cAct);
+    body.appendChild(createBox);
+  }
+
+  const listWrap = document.createElement("div");
+  listWrap.className = "nation-list-stack";
+  if (!nations.length) {
+    listWrap.innerHTML = "<div class='hint'>暂无国家或势力，请点击上方「+ 新建国家 / 势力」。</div>";
+    body.appendChild(listWrap);
+    return;
+  }
+  nations.forEach((nItem) => {
+    const cnt = cities.filter(c => !c.unassigned_nation && (c.nation_id === nItem.id || c.region === nItem.name)).length;
+    const itemBtn = document.createElement("button");
+    itemBtn.type = "button";
+    itemBtn.className = `nation-list-item${nItem.id === activeNationId ? " active" : ""}`;
+    itemBtn.innerHTML = `<span class="nation-list-item-left"><span class="nation-dot" style="background:${nItem.color || "#2563eb"}"></span><span>${window.escapeHtml(nItem.name)}</span></span><span class="hint">${cnt} 城</span>`;
+    itemBtn.onclick = () => {
+      activeNationId = nItem.id; highlightedNationId = nItem.id; nationDeleteConfirmOpen = false;
+      renderNationEditorCard(); renderMap();
+    };
+    listWrap.appendChild(itemBtn);
+  });
+  body.appendChild(listWrap);
+
+  const nat = nations.find(n => n.id === activeNationId) || nations[0];
+  if (!nat) return;
+  activeNationId = nat.id;
+  _renderSelectedNationDetail(body, nat, nations, cities);
+}
+
+function _renderSelectedNationDetail(body, nat, nations, cities) {
+  const editorBox = document.createElement("div");
+  editorBox.className = "nation-subbox";
+
   const nameLbl = document.createElement("label");
-  nameLbl.textContent = "国家名称";
+  nameLbl.textContent = "国家名称（保存时同步更新旗下所有城市归属）";
   const nameInp = document.createElement("input");
   nameInp.value = nat.name;
 
+  const descLbl = document.createElement("label");
+  descLbl.textContent = "国家 / 势力简述（选填）";
+  const descInp = document.createElement("input");
+  descInp.placeholder = "例如：群山环抱的商业联盟";
+  descInp.value = nat.desc || "";
+
   const colLbl = document.createElement("label");
-  colLbl.textContent = "国旗主色（疆域着色）";
+  colLbl.textContent = "国旗主色（国界与高亮颜色）";
   const colRow = document.createElement("div");
   colRow.className = "nation-color-row";
   NATION_COLOR_PALETTE.forEach(hex => {
@@ -3699,11 +4449,8 @@ function renderNationEditorCard() {
     sw.style.background = hex;
     sw.onclick = () => {
       nat.color = hex;
-      markPackDirty();
-      cachedTerritoryResult = null;
-      renderMap();
-      renderWorldviewSidebarInfo();
-      renderNationEditorCard();
+      markPackDirty(); cachedTerritoryResult = null;
+      renderMap(); renderWorldviewSidebarInfo(); renderNationEditorCard();
     };
     colRow.appendChild(sw);
   });
@@ -3713,93 +4460,150 @@ function renderNationEditorCard() {
   colPicker.style.cssText = "width:34px; height:26px; padding:1px;";
   colPicker.oninput = () => {
     nat.color = colPicker.value;
-    markPackDirty();
-    cachedTerritoryResult = null;
-    renderMap();
-    renderWorldviewSidebarInfo();
+    markPackDirty(); cachedTerritoryResult = null;
+    renderMap(); renderWorldviewSidebarInfo();
   };
   colRow.appendChild(colPicker);
 
   const capLbl = document.createElement("label");
   capLbl.textContent = "指定首都";
   const capSel = document.createElement("select");
-  const memberCities = cities.filter(c => c.nation_id === nat.id || c.region === nat.name);
+  const memberCities = cities.filter(c => !c.unassigned_nation && (c.nation_id === nat.id || c.region === nat.name));
   if (!memberCities.length) {
     const opt = document.createElement("option");
-    opt.value = "";
-    opt.textContent = "（请先在下方勾选下属城市）";
+    opt.value = ""; opt.textContent = "（请先在下方勾选下属城市）";
     capSel.appendChild(opt);
   } else {
     memberCities.forEach(c => {
       const opt = document.createElement("option");
-      opt.value = c.name;
-      opt.textContent = `${c.name}${c.is_mobile ? " (移动城)" : ""}`;
+      opt.value = c.name; opt.textContent = `${c.name}${c.is_mobile ? " (移动城)" : ""}`;
       capSel.appendChild(opt);
     });
     capSel.value = memberCities.some(c => c.name === nat.capital) ? nat.capital : memberCities[0].name;
   }
 
   const assignLbl = document.createElement("label");
-  assignLbl.textContent = "调整下属城市归属（固定城市决定有机国界）";
+  assignLbl.textContent = `快速调整城市归属（当前共 ${memberCities.length} 座，勾选即刻重算 2D/3D 国界与水印）`;
   const assignBox = document.createElement("div");
   assignBox.className = "stat-box";
-  assignBox.style.cssText = "max-height:200px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; margin-top:4px;";
-  cities.forEach(c => {
-    const row = document.createElement("label");
-    row.style.cssText = "display:flex; align-items:center; justify-content:space-between; margin:0; font-weight:500;";
-    const left = document.createElement("span");
-    left.textContent = `${c.name}${c.is_mobile ? " 🛰️" : ""} (${c.region || "无归属"})`;
-    const chk = document.createElement("input");
-    chk.type = "checkbox";
-    chk.style.width = "auto";
-    chk.checked = (c.nation_id === nat.id || c.region === nat.name);
-    chk.onchange = () => {
-      if (chk.checked) {
-        c.nation_id = nat.id;
-        c.region = nat.name;
-      } else {
-        const other = nations.find(n => n.id !== nat.id);
-        c.nation_id = other ? other.id : "";
-        c.region = other ? other.name : "独立领地";
-      }
-      markPackDirty();
-      cachedTerritoryResult = null;
-      renderAll();
-      renderNationEditorCard();
-    };
-    row.append(left, chk);
-    assignBox.appendChild(row);
-  });
+  assignBox.style.cssText = "max-height:190px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; margin-top:4px;";
+  if (!cities.length) {
+    assignBox.innerHTML = "<span class='hint'>当前世界尚无城市节点。</span>";
+  } else {
+    cities.forEach(c => {
+      const row = document.createElement("label");
+      row.style.cssText = "display:flex; align-items:center; justify-content:space-between; margin:0; font-weight:500;";
+      const left = document.createElement("span");
+      const ownerText = c.unassigned_nation ? "无归属" : (c.region || "无归属");
+      left.textContent = `${c.name}${c.is_mobile ? " 🛰️" : ""} (${ownerText})`;
+      const chk = document.createElement("input");
+      chk.type = "checkbox"; chk.style.width = "auto";
+      chk.checked = !c.unassigned_nation && (c.nation_id === nat.id || c.region === nat.name);
+      chk.onchange = () => {
+        if (chk.checked) {
+          delete c.unassigned_nation; c.nation_id = nat.id; c.region = nat.name;
+        } else {
+          c.nation_id = ""; c.region = "无归属"; c.is_capital = false; c.unassigned_nation = true;
+        }
+        markPackDirty(); cachedTerritoryResult = null;
+        renderAll(); renderNationEditorCard();
+      };
+      row.append(left, chk);
+      assignBox.appendChild(row);
+    });
+  }
 
+  const actRow = document.createElement("div");
+  actRow.className = "toolbar"; actRow.style.marginTop = "10px";
   const saveBtn = document.createElement("button");
-  saveBtn.type = "button";
-  saveBtn.className = "primary";
-  saveBtn.style.marginTop = "10px";
-  saveBtn.textContent = "保存国家名称与首都";
+  saveBtn.type = "button"; saveBtn.className = "primary"; saveBtn.textContent = "保存重命名与设定";
   saveBtn.onclick = () => {
     const nextName = nameInp.value.trim();
     if (!nextName) return showToast("国家名称不能为空。", "err");
-    if (nations.some(n => n.id !== nat.id && n.name === nextName)) {
-      return showToast(`已存在同名国家「${nextName}」。`, "err");
-    }
+    if (nextName === "无归属" || nextName === "独立领地") return showToast("该名称为系统保留词，请换一个国家名。", "err");
+    if (nations.some(n => n.id !== nat.id && n.name === nextName)) return showToast(`已存在同名国家「${nextName}」。`, "err");
     const oldName = nat.name;
     nat.name = nextName;
+    if (descInp.value.trim()) nat.desc = descInp.value.trim().slice(0, 300); else delete nat.desc;
     nat.capital = capSel.value || nat.capital;
     cities.forEach(c => {
-      if (c.nation_id === nat.id || c.region === oldName) {
-        c.nation_id = nat.id;
-        c.region = nextName;
-        c.is_capital = (c.name === nat.capital);
+      if (!c.unassigned_nation && (c.nation_id === nat.id || c.region === oldName)) {
+        c.nation_id = nat.id; c.region = nextName; c.is_capital = (c.name === nat.capital);
       }
     });
-    markPackDirty();
-    cachedTerritoryResult = null;
-    renderAll();
-    renderNationEditorCard();
-    showToast(`已更新国家「${nextName}」疆域设定。`, "ok");
+    if (selectedCity) {
+      const selCityObj = cities.find(c => c.name === selectedCity);
+      const regInp = document.getElementById("cityRegion");
+      if (selCityObj && regInp) regInp.value = selCityObj.region || "";
+    }
+    markPackDirty(); cachedTerritoryResult = null; renderAll(); renderNationEditorCard();
+    showToast(`已更新国家「${nextName}」并同步所有旗下城市。`, "ok");
   };
 
-  body.append(nameLbl, nameInp, colLbl, colRow, capLbl, capSel, assignLbl, assignBox, saveBtn);
+  const delBtn = document.createElement("button");
+  delBtn.type = "button"; delBtn.className = "danger"; delBtn.textContent = "删除国家";
+  delBtn.onclick = () => { nationDeleteConfirmOpen = !nationDeleteConfirmOpen; renderNationEditorCard(); };
+  actRow.append(saveBtn, delBtn);
+
+  editorBox.append(nameLbl, nameInp, descLbl, descInp, colLbl, colRow, capLbl, capSel, assignLbl, assignBox, actRow);
+  if (nationDeleteConfirmOpen) _appendNationDeleteConfirm(editorBox, nat, nations, cities, memberCities);
+  body.appendChild(editorBox);
+}
+
+function _appendNationDeleteConfirm(editorBox, nat, nations, cities, memberCities) {
+  const others = nations.filter(n => n.id !== nat.id);
+  const delBox = document.createElement("div");
+  delBox.className = "lw-inline-confirm";
+  const delTip = document.createElement("div");
+  delTip.textContent = memberCities.length
+    ? `确认删除「${nat.name}」？当前有 ${memberCities.length} 座城市归属该国，请选择处理方式：`
+    : `确认删除空国家「${nat.name}」？`;
+  delBox.appendChild(delTip);
+
+  let transferSel = null;
+  if (memberCities.length) {
+    transferSel = document.createElement("select");
+    others.forEach(o => {
+      const opt = document.createElement("option");
+      opt.value = o.id; opt.textContent = `全部转移至「${o.name}」`;
+      transferSel.appendChild(opt);
+    });
+    const clearOpt = document.createElement("option");
+    clearOpt.value = "__clear__"; clearOpt.textContent = "清空旗下城市归属（设为无归属）";
+    transferSel.appendChild(clearOpt);
+    delBox.appendChild(transferSel);
+  }
+
+  const delAct = document.createElement("div");
+  delAct.className = "toolbar";
+  const delOk = document.createElement("button");
+  delOk.type = "button"; delOk.className = "danger"; delOk.textContent = "确认删除";
+  delOk.onclick = () => {
+    const targetId = transferSel ? transferSel.value : "__clear__";
+    const targetNat = targetId !== "__clear__" ? others.find(o => o.id === targetId) : null;
+    cities.forEach(c => {
+      if (!c.unassigned_nation && (c.nation_id === nat.id || c.region === nat.name)) {
+        if (targetNat) {
+          delete c.unassigned_nation; c.nation_id = targetNat.id; c.region = targetNat.name; c.is_capital = false;
+        } else {
+          c.nation_id = ""; c.region = "无归属"; c.is_capital = false; c.unassigned_nation = true;
+        }
+      }
+    });
+    const idx = pack.world_config.nations.findIndex(n => n.id === nat.id);
+    if (idx >= 0) pack.world_config.nations.splice(idx, 1);
+    nationDeleteConfirmOpen = false;
+    activeNationId = targetNat ? targetNat.id : (pack.world_config.nations[0]?.id || null);
+    highlightedNationId = activeNationId;
+    markPackDirty(); cachedTerritoryResult = null; renderAll(); renderNationEditorCard();
+    showToast(`已删除国家「${nat.name}」${targetNat ? `，旗下城市已转移至「${targetNat.name}」` : ""}。`, "ok");
+  };
+  const delCancel = document.createElement("button");
+  delCancel.type = "button"; delCancel.textContent = "取消";
+  delCancel.onclick = () => { nationDeleteConfirmOpen = false; renderNationEditorCard(); };
+  delAct.append(delOk, delCancel);
+  delBox.appendChild(delAct);
+  editorBox.appendChild(delBox);
 }
 
 function cycleWorldBorderMode() {
@@ -3877,7 +4681,7 @@ function selectRouteDetails(from, to, oneWay) {
   if (titleEl) titleEl.textContent = `${from} ${oneWay ? "➔" : "↔"} ${to}`;
   if (routeObj) {
     const d = safeRange(routeObj.days, 2, 4);
-    if (daysEl) daysEl.textContent = `基础耗时 ${d[0]} ~ ${d[1]} 天`;
+    if (daysEl) daysEl.textContent = `基准陆路（1.0×）${d[0]} ~ ${d[1]} 天`;
     if (dirEl) dirEl.textContent = routeObj.one_way ? `单向通行 (${routeObj.from} ➔ ${routeObj.to})` : "双向互通";
   }
   if (window.LivingWorldTransportUI && typeof window.LivingWorldTransportUI.renderRouteServiceEditor === "function") {
@@ -4070,6 +4874,7 @@ function applyLayoutPreview(silentToast = false) {
     }
   }
   layoutPreviewPos = null; layoutPreviewSize = null; savedViewBoxBeforePreview = null;
+  cachedTerritoryResult = null;
   syncPreviewBanner(); markPackDirty(); renderMap(); fitAllCitiesInView(true); validateWorld();
   if (!silentToast) showToast("已将新排布应用到画布草稿；保存后生效！", "ok");
 }
@@ -4276,11 +5081,13 @@ function clientToSvgPoint(svg, cx, cy) { return mapClientWithInverseMatrix(svg, 
 window.isMapBusyInteracting = () => Boolean(dragSession || panSession?.moved || linkMode || mobileOrbitPickMode);
 
 function bindMapInteractions() {
-  if (mapInteractionBound) return;
   const svg = document.getElementById("mapSvg");
-  if (!svg) return;
-  mapInteractionBound = true;
-  svg.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomMapBy(ev.deltaY < 0 ? 1.18 : 0.85, clientToSvgPoint(svg, ev.clientX, ev.clientY)); }, { passive: false });
+  if (!svg || mapInteractionBinding?.svg === svg) return;
+  mapInteractionBinding?.controller.abort();
+  const controller = new AbortController();
+  mapInteractionBinding = { svg, controller };
+  const { signal } = controller;
+  svg.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomMapBy(ev.deltaY < 0 ? 1.18 : 0.85, clientToSvgPoint(svg, ev.clientX, ev.clientY)); }, { passive: false, signal });
   svg.addEventListener("mousedown", (ev) => {
     if (window.LivingWorldTerrain && typeof window.LivingWorldTerrain.isEditingWorld === "function" && window.LivingWorldTerrain.isEditingWorld()) {
       if (ev.button === 0 && typeof window.LivingWorldTerrain.handleCanvasClick === "function") {
@@ -4306,7 +5113,7 @@ function bindMapInteractions() {
       moved: false, clickedBlank
     };
     svg.classList.add("panning");
-  });
+  }, { signal });
   window.addEventListener("mousemove", (ev) => {
     if (dragSession) {
       if (!dragSession.moved && Math.hypot(ev.clientX - dragSession.startX, ev.clientY - dragSession.startY) <= 4) return;
@@ -4332,7 +5139,7 @@ function bindMapInteractions() {
       mapViewBox.y = panSession.origVbY - (pt.y - panSession.startSvgPt.y);
       applyMapViewBox(true);
     }
-  });
+  }, { signal });
   window.addEventListener("mouseup", () => {
     if (panSession) {
       const pSess = panSession;
@@ -4363,7 +5170,7 @@ function bindMapInteractions() {
     if (selectedCity === session.name) return;
     if (isFormDirty("city") && !confirm(`当前城市表单有未提交修改，切换到【${session.name}】将覆盖表单，是否继续？`)) return;
     selectCity(session.name, true); switchSidebarState("city");
-  });
+  }, { signal });
 }
 
 function refreshImportedWorldMap(cities) {
@@ -4376,9 +5183,63 @@ function refreshImportedWorldMap(cities) {
   renderMap();
 }
 
+const worldRouteStyles = {
+  air: { label: "空航", color: "#a5e7ff", edge: "#345a86", dash: "1,6" },
+  rail: { label: "铁路", color: "#d4dce8", edge: "#303846", dash: "2,6" },
+  land: { label: "陆路", color: "#ffd094", edge: "#8c4829" },
+  sea: { label: "水路", color: "#24a8ff", edge: "#153e71", dash: "9,5" }
+};
+let allMobileTracks = false;
+let mobileTrackSelection = "";
+
+function setWideWorldMapSize() {
+  if (pack.pack_meta?.world_map_image_ref) {
+    showToast("已关联自定义底图，请按底图的原始坐标范围设置宽高。", "info");
+    return;
+  }
+  document.getElementById("packMapWidth").value = 3200;
+  document.getElementById("packMapHeight").value = 2000;
+  syncMeta();
+  mapViewBox = { x: 0, y: 0, w: 3200, h: 2000 };
+  applyMapViewBox(true);
+  renderMap();
+}
+
+function worldRouteKind(route, modes) {
+  const classify = value => {
+    const name = String(value ?? "").toLowerCase().replace(/[_-]/g, " ");
+    if (/飞行|空艇|飞艇|航空|空航|空运|\b(?:air\w*|flight|aviation)\b/u.test(name)) return "air";
+    if (/铁路|列车|铁道|轨道交通|\b(?:rail\w*|train\w*)\b/u.test(name)) return "rail";
+    if (/海运|水路|航船|轮渡|渡轮|海路|\b(?:sea|ship\w*|ferry|waterway|maritime)\b/u.test(name)) return "sea";
+    if (/公路|陆路|陆行|马车|步行|\b(?:road|land|walk|carriage)\b/u.test(name)) return "land";
+    return "";
+  };
+  const explicit = classify(route.route_type);
+  if (explicit && explicit !== "land") return explicit;
+  const services = (Array.isArray(route.services) ? route.services : [])
+    .filter(service => service?.enabled !== false)
+    .map(service => modes.get(service?.mode_id) || { id: service?.mode_id });
+  const kinds = services.map(mode => classify(mode.name) || classify(mode.id) || classify(mode.route_type));
+  if (explicit === "land") return kinds.includes("rail") ? "rail" : "land";
+  return kinds.find(Boolean) || "land";
+}
+
+function setWorldMobileTrackSelection(name) {
+  mobileTrackSelection = (pack?.world_config?.cities || []).some(city => city.name === name && city.is_mobile) ? name : "";
+}
+
+function worldMobileTrackState(city, presence) {
+  const base = presence.subject === "mobile_base" && city.name === pack.pack_meta.base_name;
+  const focused = city.name === mobileTrackSelection || (!mobileTrackSelection && base);
+  return { focused, visible: focused || allMobileTracks || (mobileOrbitPickMode && selectedCity === city.name) };
+}
+
 function mountWorldMapControls(svg) {
   const stage = svg.closest(".world-map-stage");
   if (!stage || stage.querySelector(".world-map-dock")) return;
+  worldMapControlBinding?.abort();
+  worldMapControlBinding = new AbortController();
+  const { signal } = worldMapControlBinding;
   const dock = document.createElement("div");
   dock.className = "world-map-dock";
   Object.assign(dock.style, {
@@ -4390,6 +5251,111 @@ function mountWorldMapControls(svg) {
   const nav = document.createElement("div");
   nav.className = "toolbar";
   nav.setAttribute("aria-label", "地图导航");
+  const fullscreen = document.createElement("button");
+  fullscreen.type = "button";
+  nav.appendChild(fullscreen);
+  let changingFullscreen = false;
+  let refreshFrame = 0;
+  const preview = document.getElementById("mobilePreviewBar");
+  const previewSlot = document.createComment("mobile preview");
+  preview?.before(previewSlot);
+  const updateFullscreen = () => {
+    const expanded = document.fullscreenElement === stage || stage.classList.contains("world-map-fullscreen");
+    fullscreen.textContent = expanded ? "退出全屏" : "⛶ 全屏看图";
+    fullscreen.setAttribute("aria-pressed", String(expanded));
+    if (preview) {
+      if (expanded && preview.parentNode !== dock) dock.append(preview);
+      if (!expanded && preview.parentNode === dock) previewSlot.after(preview);
+    }
+    cancelAnimationFrame(refreshFrame);
+    refreshFrame = requestAnimationFrame(() => {
+      applyMapViewBox(true);
+      window.dispatchEvent(new Event("resize"));
+    });
+  };
+  fullscreen.onclick = async () => {
+    if (changingFullscreen) return;
+    changingFullscreen = true;
+    try {
+      if (stage.classList.contains("world-map-fullscreen")) stage.classList.remove("world-map-fullscreen");
+      else if (document.fullscreenElement === stage) await document.exitFullscreen();
+      else {
+        try {
+          await stage.requestFullscreen();
+        } catch {
+          stage.classList.add("world-map-fullscreen");
+        }
+      }
+    } finally {
+      changingFullscreen = false;
+      updateFullscreen();
+    }
+  };
+  document.addEventListener("fullscreenchange", updateFullscreen, { signal });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !stage.classList.contains("world-map-fullscreen")) return;
+    stage.classList.remove("world-map-fullscreen");
+    updateFullscreen();
+    fullscreen.focus();
+  }, { signal });
+  updateFullscreen();
+
+  const routeLegend = document.createElement("details");
+  routeLegend.className = "world-route-legend";
+  const summary = document.createElement("summary");
+  summary.textContent = "交通图例";
+  routeLegend.append(summary);
+  for (const [kind, style] of Object.entries(worldRouteStyles)) {
+    const row = document.createElement("div");
+    const swatch = document.createElement("i");
+    swatch.className = `world-route-swatch world-route-swatch-${kind}`;
+    swatch.style.setProperty("--route-color", style.color);
+    swatch.style.setProperty("--route-edge", style.edge);
+    row.append(swatch, style.label);
+    routeLegend.append(row);
+  }
+  stage.append(routeLegend);
+
+  if (typeof ResizeObserver === "function") {
+    const resize = new ResizeObserver(([entry]) => {
+      stage.style.setProperty("--world-spatial-tools-height", `${entry.target.offsetHeight}px`);
+    });
+    let observedTools;
+    const observeTools = () => {
+      const tools = stage.querySelector(".studio-spatial-tools");
+      if (tools === observedTools) return;
+      resize.disconnect();
+      observedTools = tools;
+      if (tools) {
+        stage.style.setProperty("--world-spatial-tools-height", `${tools.offsetHeight}px`);
+        resize.observe(tools);
+      } else {
+        stage.style.removeProperty("--world-spatial-tools-height");
+      }
+    };
+    new MutationObserver(observeTools).observe(stage, { childList: true, subtree: true });
+    observeTools();
+  }
+
+  const tracks = document.createElement("label");
+  tracks.className = "world-mobile-tracks-control";
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.onchange = () => {
+    allMobileTracks = checkbox.checked;
+    renderMap();
+  };
+  tracks.append(checkbox, "显示全部移动轨迹");
+  dock.append(tracks);
+
+  let press;
+  svg.addEventListener("pointerdown", event => { press = [event.clientX, event.clientY]; });
+  svg.addEventListener("click", event => {
+    if (!mobileTrackSelection || !press || Math.hypot(event.clientX - press[0], event.clientY - press[1]) > 5
+        || event.target.closest(".city-node-group, .route-hit-area, a, button")) return;
+    setWorldMobileTrackSelection("");
+    renderMap();
+  });
   const toolbar = document.querySelector("#worldMapCard .map-toolbar");
   for (const action of ["zoomMapBy(1.25)", "zoomMapBy(0.8)", "fitAllCitiesInView()", "focusCurrentTravelOnMap()"]) {
     const button = toolbar?.querySelector(`button[onclick="${action}"]`);
@@ -4413,7 +5379,11 @@ function mountWorldMapControls(svg) {
   quickRow.style.cssText = "display:grid; grid-template-columns:1fr auto; gap:4px; margin:2px 0;";
   const quickStyleSel = document.createElement("select");
   quickStyleSel.id = "mapQuickStyleSelect";
-  quickStyleSel.title = "快速切换 7 套大地图画风（不改动地形与城市数据）";
+  quickStyleSel.title = "切换自定义底图或预览内置画风（不改动地形与城市数据）";
+  const customOpt = document.createElement("option");
+  customOpt.value = "custom";
+  customOpt.hidden = customOpt.disabled = true;
+  quickStyleSel.appendChild(customOpt);
   const autoOpt = document.createElement("option");
   autoOpt.value = "auto";
   autoOpt.textContent = "画风：自动";
@@ -4424,7 +5394,7 @@ function mountWorldMapControls(svg) {
     opt.textContent = st.label;
     quickStyleSel.appendChild(opt);
   });
-  quickStyleSel.value = window.LivingWorldStudioMapEngine?.getThemeChoice() || "auto";
+  window.LivingWorldStudioMapEngine?.syncBackdropStyle(quickStyleSel);
   quickStyleSel.onchange = () => window.LivingWorldStudioMapEngine?.setThemeStyle?.(quickStyleSel.value);
 
   const quickQualityBtn = document.createElement("select");
@@ -4464,6 +5434,181 @@ function mountWorldMapControls(svg) {
   stage.appendChild(dock);
 }
 
+function isWorldWaterRoute(type) {
+  return ["sea", "水路", "海运", "航船"].includes(String(type || "").trim().toLowerCase());
+}
+
+function worldRouteWaypoints(values) {
+  if (!Array.isArray(values)) return [];
+  return values.flatMap(value => {
+    const [x, y] = Array.isArray(value) ? value : [value?.x, value?.y];
+    if (x == null || y == null || x === "" || y === "") return [];
+    const point = { x: Number(x), y: Number(y) };
+    return Number.isFinite(point.x) && Number.isFinite(point.y) ? [point] : [];
+  });
+}
+
+function sampleWorldRouteCubic(a, b, c, d) {
+  const distance = (p, q) => Math.hypot(q.x - p.x, q.y - p.y);
+  const count = Math.max(12, Math.min(512, Math.ceil((distance(a, b) + distance(b, c) + distance(c, d)) / 6)));
+  return Array.from({ length: count + 1 }, (_, i) => {
+    const t = i / count, s = 1 - t;
+    return {
+      x: s ** 3 * a.x + 3 * s * s * t * b.x + 3 * s * t * t * c.x + t ** 3 * d.x,
+      y: s ** 3 * a.y + 3 * s * s * t * b.y + 3 * s * t * t * c.y + t ** 3 * d.y
+    };
+  });
+}
+
+function worldRouteLandDistance(points, inspect) {
+  let distance = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.ceil(length / 8));
+    for (let step = 0; step < steps; step++) {
+      const t = (step + .5) / steps;
+      if (inspect(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)?.isWater === false) {
+        distance += length / steps;
+      }
+    }
+  }
+  return distance;
+}
+
+function findWorldWaterDetour(from, to, dims, inspect) {
+  const cols = 40, rows = 28;
+  const width = dims.w / (cols - 1), height = dims.h / (rows - 1);
+  const gridIndex = point => (
+    Math.max(0, Math.min(cols - 1, Math.round(point.x / width)))
+    + cols * Math.max(0, Math.min(rows - 1, Math.round(point.y / height)))
+  );
+  const start = gridIndex(from), finish = gridIndex(to);
+  if (start === finish) return [from, to];
+  const points = Array.from({ length: cols * rows }, (_, i) => ({
+    x: i % cols * width, y: Math.floor(i / cols) * height
+  }));
+  points[start] = from;
+  points[finish] = to;
+  const land = points.map(point => inspect(point.x, point.y)?.isWater !== true);
+  const cost = new Float64Array(points.length).fill(Infinity);
+  const previous = new Int32Array(points.length).fill(-1);
+  const closed = new Uint8Array(points.length);
+  const open = new Set([start]);
+  const steps = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
+  cost[start] = 0;
+  while (open.size) {
+    let current, best = Infinity;
+    for (const index of open) {
+      const point = points[index];
+      const estimate = cost[index] + Math.hypot(point.x - to.x, point.y - to.y);
+      if (estimate < best) {
+        current = index;
+        best = estimate;
+      }
+    }
+    if (current === finish) break;
+    open.delete(current);
+    closed[current] = 1;
+    const x = current % cols, y = Math.floor(current / cols);
+    const a = points[current];
+    for (const [dx, dy] of steps) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+      const next = ny * cols + nx;
+      if (closed[next]) continue;
+      const b = points[next];
+      const distance = Math.hypot(b.x - a.x, b.y - a.y);
+      const crossesLand = land[current] || land[next]
+        || inspect((a.x + b.x) / 2, (a.y + b.y) / 2)?.isWater !== true;
+      const nextCost = cost[current] + distance * (crossesLand ? 20 : 1);
+      if (nextCost >= cost[next]) continue;
+      cost[next] = nextCost;
+      previous[next] = current;
+      open.add(next);
+    }
+  }
+  if (previous[finish] < 0) return [from, to];
+  const path = [];
+  for (let index = finish; index !== -1; index = previous[index]) path.push(points[index]);
+  path.reverse();
+
+  const result = [from];
+  const toward = (a, b) => ({ x: .75 * a.x + .25 * b.x, y: .75 * a.y + .25 * b.y });
+  for (let i = 1; i < path.length - 1; i++) {
+    const point = path[i];
+    const entry = toward(point, path[i - 1]), exit = toward(point, path[i + 1]);
+    const rounded = sampleWorldRouteCubic(entry, toward(point, entry), toward(point, exit), exit);
+    if (worldRouteLandDistance(rounded, inspect) === 0) result.push(...rounded);
+    else result.push(point);
+  }
+  result.push(to);
+  return result;
+}
+
+function sampleWorldWaterRoute(from, to, route, center, dims, inspect) {
+  const waypoints = worldRouteWaypoints(route.waypoints);
+  if (waypoints.length) {
+    const anchors = [from, ...waypoints, to];
+    const samples = [from];
+    for (let i = 0; i < anchors.length - 1; i++) {
+      const a = anchors[i], b = anchors[i + 1];
+      const prev = anchors[i - 1] || a, next = anchors[i + 2] || b;
+      const lead = { x: a.x + (b.x - prev.x) / 6, y: a.y + (b.y - prev.y) / 6 };
+      const tail = { x: b.x - (next.x - a.x) / 6, y: b.y - (next.y - a.y) / 6 };
+      samples.push(...sampleWorldRouteCubic(a, lead, tail, b).slice(1));
+    }
+    return samples;
+  }
+
+  const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy);
+  if (length < 1) return [from, to];
+  const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+  const nx = -dy / length, ny = dx / length;
+  const sign = Math.sign((mid.x - center.x) * nx + (mid.y - center.y) * ny) || 1;
+  const midOnLand = inspect(mid.x, mid.y)?.isWater === false;
+  const base = Math.max(32, length * (midOnLand ? .68 : .34));
+  const bend = Math.max(-2.5, Math.min(2.5, Number(route.sea_curve) || 0));
+  const curve = (side, extent) => {
+    const control = t => ({
+      x: Math.max(0, Math.min(dims.w, from.x + dx * t + nx * side * extent)),
+      y: Math.max(0, Math.min(dims.h, from.y + dy * t + ny * side * extent))
+    });
+    return sampleWorldRouteCubic(from, control(.18), control(.82), to);
+  };
+  if (bend) return curve(Math.sign(bend), base * Math.abs(bend));
+
+  if (inspect.backdrop?.landMask) {
+    const shared = window.LivingWorldStudioMapEngine.backdropSeaPath(inspect.backdrop, from, to, dims, inspect.wrap);
+    if (shared.length) return [from, ...shared, to];
+  }
+
+  let best, bestScore = Infinity;
+  for (const side of [sign, -sign]) {
+    for (const scale of [1, 1.45, 2, 2.8, 4]) {
+      const points = curve(side, base * scale);
+      let score = (scale - 1) * 3 + (side === sign ? 0 : 6);
+      for (let i = 1; i < points.length - 1; i++) {
+        const point = points[i], previous = points[i - 1];
+        const fraction = i / (points.length - 1);
+        const land = inspect(point.x, point.y)?.isWater === false;
+        const step = Math.hypot(point.x - previous.x, point.y - previous.y);
+        if (land) score += step * Math.min(1, 8 * fraction, 8 * (1 - fraction));
+      }
+      if (score < bestScore) {
+        best = points;
+        bestScore = score;
+      }
+    }
+  }
+  const landDistance = worldRouteLandDistance(best, inspect);
+  if (dims.w > 0 && dims.h > 0 && landDistance > Math.max(24, length * .12)) {
+    const detour = findWorldWaterDetour(from, to, dims, inspect);
+    if (worldRouteLandDistance(detour, inspect) + 8 < landDistance) return detour;
+  }
+  return best;
+}
+
 function syncWorldMapLighting(svg) {
   if (!svg) return;
   const view = window.LivingWorldStudioMapEngine?.getVisualState();
@@ -4479,12 +5624,14 @@ function buildOrganicTerritories(cities, nations, dims, getCityKnow, isRoleView)
     return Boolean(getDisplayNodePos(c.name));
   });
   const terrain = window.LivingWorldStudioMapEngine?.getState?.()?.terrain || null;
+  const backdrop = window.LivingWorldStudioMapEngine?.getBackdrop();
+  const customTerrain = backdrop?.field;
   const view = window.LivingWorldStudioMapEngine?.getVisualState?.();
   const isSpace = view?.theme === "stellaris_stars" || view?.theme === "deep_space";
   const sig = JSON.stringify([
-    dims.w, dims.h, terrain?.signature || "", view?.theme || "",
+    dims.w, dims.h, customTerrain ? backdrop.ref : (terrain?.signature || ""), terrain?.dims?.w || 0, terrain?.dims?.h || 0, view?.theme || "",
     nations.map(n => [n.id, n.name, n.color, n.capital]),
-    fixedCities.map(c => { const p = getDisplayNodePos(c.name); return [c.name, c.nation_id, p?.x, p?.y]; })
+    fixedCities.map(c => { const p = getDisplayNodePos(c.name); return [c.name, c.nation_id, c.region, Boolean(c.unassigned_nation), p?.x, p?.y]; })
   ]);
   if (cachedTerritoryResult && cachedTerritoryResult.sig === sig) return cachedTerritoryResult;
 
@@ -4493,8 +5640,17 @@ function buildOrganicTerritories(cities, nations, dims, getCityKnow, isRoleView)
   const costGrid = new Float32Array(total).fill(Infinity);
   const seaSteps = new Uint8Array(total);
   const nationIndexById = new Map(nations.map((n, i) => [n.id, i]));
+  const nationIndexByName = new Map(nations.map((n, i) => [n.name, i]));
 
   const sampleCostAt = (gx, gy) => {
+    if (customTerrain) {
+      const { columns, rows, landMask, coastDistance, values } = customTerrain;
+      const x = Math.min(columns - 1, Math.floor((gx + .5) * columns / GW));
+      const y = Math.min(rows - 1, Math.floor((gy + .5) * rows / GH));
+      const i = y * columns + x;
+      if (landMask[i]) return { cost: 1 + values[i] * 2.5, isWater: false };
+      return { cost: coastDistance[i] <= 2 ? 8 : Infinity, isWater: true };
+    }
     if (!terrain || isSpace) return { cost: 1.0, isWater: false };
     const { columns, rows, values, seaLevel } = terrain;
     const tx = Math.min(columns - 1, Math.max(0, Math.round((gx / (GW - 1)) * (columns - 1))));
@@ -4536,13 +5692,16 @@ function buildOrganicTerritories(cities, nations, dims, getCityKnow, isRoleView)
     return top;
   };
 
+  const nationCityPts = nations.map(() => []);
   fixedCities.forEach((city) => {
-    const natIdx = nationIndexById.get(city.nation_id);
+    if (city.unassigned_nation) return;
+    const natIdx = nationIndexById.get(city.nation_id) ?? nationIndexByName.get(String(city.region || "").trim());
     if (natIdx === undefined) return;
     const pos = getDisplayNodePos(city.name);
     if (!pos) return;
-    const gx = Math.max(0, Math.min(GW - 1, Math.round((pos.x / dims.w) * (GW - 1))));
-    const gy = Math.max(0, Math.min(GH - 1, Math.round((pos.y / dims.h) * (GH - 1))));
+    nationCityPts[natIdx].push(pos);
+    const gx = Math.max(0, Math.min(GW - 1, Math.floor((pos.x / Math.max(1, dims.w)) * GW)));
+    const gy = Math.max(0, Math.min(GH - 1, Math.floor((pos.y / Math.max(1, dims.h)) * GH)));
     const idx = gy * GW + gx;
     if (costGrid[idx] > 0) {
       costGrid[idx] = 0;
@@ -4556,7 +5715,7 @@ function buildOrganicTerritories(cities, nations, dims, getCityKnow, isRoleView)
   const dirs = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.414], [-1, 1, 1.414], [1, -1, 1.414], [-1, -1, 1.414]];
   while (heap.length) {
     const cur = popHeap();
-    if (cur.c > costGrid[cur.idx]) continue;
+    if (cur.c > costGrid[cur.idx] + .00001) continue;
     const cx = cur.idx % GW, cy = Math.floor(cur.idx / GW);
     const curOwner = ownerGrid[cur.idx];
     const curSea = seaSteps[cur.idx];
@@ -4566,7 +5725,7 @@ function buildOrganicTerritories(cities, nations, dims, getCityKnow, isRoleView)
       const nIdx = ny * GW + nx;
       const cellInfo = sampleCostAt(nx, ny);
       const nextSea = cellInfo.isWater ? curSea + 1 : 0;
-      if (!isSpace && cellInfo.isWater && nextSea > 3) continue;
+      if (cellInfo.isWater && nextSea > (customTerrain ? 1 : 3)) continue;
       const nextCost = cur.c + stepLen * cellInfo.cost;
       if (nextCost > maxBudget || nextCost >= costGrid[nIdx]) continue;
       costGrid[nIdx] = nextCost;
@@ -4576,20 +5735,36 @@ function buildOrganicTerritories(cities, nations, dims, getCityKnow, isRoleView)
     }
   }
 
-  // 计算每个国家的最大内聚重心（供水印放置）
+  // 严格按该国实际所属城市的坐标簇重心 + 疆域内部安全度计算水印锚点，绝不错位
+  const nationCentroids = nations.map((nat, ow) => {
+    const pts = nationCityPts[ow];
+    if (!pts.length) return null;
+    const sum = pts.reduce((acc, p) => ({ x: acc.x + p.x, y: acc.y + p.y }), { x: 0, y: 0 });
+    return { x: sum.x / pts.length, y: sum.y / pts.length };
+  });
+  const allVisibleCityPts = fixedCities.map(c => getDisplayNodePos(c.name)).filter(Boolean);
+  const mapDiag = Math.max(1, Math.hypot(dims.w, dims.h));
   const anchors = nations.map(() => null);
-  const bestScore = new Float32Array(nations.length).fill(-1);
-  for (let gy = 1; gy < GH - 1; gy += 1) {
-    for (let gx = 1; gx < GW - 1; gx += 1) {
+  const bestScore = new Float32Array(nations.length).fill(-Infinity);
+  for (let gy = 0; gy < GH; gy += 1) {
+    for (let gx = 0; gx < GW; gx += 1) {
       const idx = gy * GW + gx;
       const ow = ownerGrid[idx];
       if (ow < 0) continue;
-      const sameNeighbors = (ownerGrid[idx - 1] === ow ? 1 : 0) + (ownerGrid[idx + 1] === ow ? 1 : 0)
-        + (ownerGrid[idx - GW] === ow ? 1 : 0) + (ownerGrid[idx + GW] === ow ? 1 : 0);
-      const score = sameNeighbors * 10 - costGrid[idx] * 0.45;
+      const centroid = nationCentroids[ow];
+      if (!centroid) continue;
+      const wx = ((gx + 0.5) / GW) * dims.w;
+      const wy = ((gy + 0.5) / GH) * dims.h;
+      const same4 = (gx > 0 && ownerGrid[idx - 1] === ow ? 1 : 0)
+        + (gx < GW - 1 && ownerGrid[idx + 1] === ow ? 1 : 0)
+        + (gy > 0 && ownerGrid[idx - GW] === ow ? 1 : 0)
+        + (gy < GH - 1 && ownerGrid[idx + GW] === ow ? 1 : 0);
+      const distPenalty = (Math.hypot(wx - centroid.x, wy - centroid.y) / mapDiag) * 52;
+      const nearCityPenalty = allVisibleCityPts.some(p => Math.abs(p.x - wx) < 56 && Math.abs(p.y - wy) < 42) ? 26 : 0;
+      const score = same4 * 10 - costGrid[idx] * 0.2 - distPenalty - nearCityPenalty;
       if (score > bestScore[ow]) {
         bestScore[ow] = score;
-        anchors[ow] = { x: ((gx + 0.5) / GW) * dims.w, y: ((gy + 0.5) / GH) * dims.h };
+        anchors[ow] = { x: wx, y: wy };
       }
     }
   }
@@ -4724,7 +5899,7 @@ function renderOrganicTerritoriesLayer(svg, cities, dims, getCityKnow, isRoleVie
     nations.forEach((nat, idx) => {
       let anchor = anchors[idx];
       if (!anchor) {
-        const mem = cities.find(c => (c.nation_id === nat.id || c.region === nat.name) && (!isRoleView || getCityKnow(c.name) !== "unknown"));
+        const mem = cities.find(c => !c.unassigned_nation && (c.nation_id === nat.id || c.region === nat.name) && (!isRoleView || getCityKnow(c.name) !== "unknown"));
         const mp = mem ? getDisplayNodePos(mem.name) : null;
         if (mp) anchor = { x: mp.x, y: mp.y - 42 };
       }
@@ -4792,10 +5967,33 @@ let worldBackdropChange = 0;
 async function changeWorldBackdrop(input) {
   const field = "world_map_image_ref";
   const seq = ++worldBackdropChange, draft = pack;
+  const uploadBtn = document.getElementById("btnUploadWorldBackdrop");
+  const resetBtn = document.getElementById("btnResetWorldBackdrop");
+  const statusWrap = document.getElementById("worldBackdropStatus");
+  const progressEl = document.getElementById("worldBackdropProgress");
+  const statusText = document.getElementById("worldBackdropStatusText");
+  const setBackdropStatus = (text, percent = null, tone = "") => {
+    if (!statusWrap || !statusText) return;
+    statusWrap.hidden = !text;
+    statusText.style.color = tone === "err" ? "var(--danger)" : tone === "ok" ? "var(--ok)" : "";
+    statusText.textContent = text || "";
+    if (progressEl) {
+      if (percent === null) progressEl.hidden = true;
+      else { progressEl.hidden = false; progressEl.value = percent; }
+    }
+  };
   try {
     if (input && !input.files?.length) return;
-    const blob = input ? await prepareStudioImage(input.files[0], 3072) : null;
-    const ref = blob && hostConnected ? await uploadStudioImage(blob) : "";
+    if (uploadBtn) uploadBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    if (input) setBackdropStatus("正在预处理地图底图…", 0);
+    const blob = input ? await prepareStudioImage(input.files[0]) : null;
+    const ref = blob && hostConnected ? await uploadStudioImage(blob, "map", ({ phase, percent }) => {
+      if (phase === "encoding") setBackdropStatus("正在编码地图底图…", 2);
+      else if (phase === "uploading") setBackdropStatus(`正在上传底图… ${percent}%`, percent);
+      else if (phase === "saving") setBackdropStatus("服务器保存中…", 100);
+      else if (phase === "done") setBackdropStatus("上传成功！", 100, "ok");
+    }) : "";
     if (seq !== worldBackdropChange || draft !== pack) return;
     const local = studioLocalImages.get(draft)?.get(field);
     if (local?.startsWith("blob:")) URL.revokeObjectURL(local);
@@ -4809,16 +6007,27 @@ async function changeWorldBackdrop(input) {
     const text = document.getElementById("packWorldMapImageRef");
     if (text) text.value = ref;
     if (hostConnected) markPackDirty();
+    cachedTerritoryResult = null;
+    window.LivingWorldStudioMapEngine?.syncFromPack?.();
     renderMap();
-    showToast(blob ? (hostConnected ? "已应用自定义底图，请保存世界包。" : "已临时应用自定义底图。") : "已恢复随机生成底图。", "ok");
+    const okMsg = blob ? (hostConnected ? "上传成功！已应用自定义底图，请保存世界包。" : "已临时应用自定义底图。") : "已恢复随机生成底图。";
+    setBackdropStatus(blob ? okMsg : "", null, "ok");
+    showToast(okMsg, "ok");
   } catch (error) {
-    if (seq === worldBackdropChange) showToast(error.message || String(error), "err");
+    if (seq === worldBackdropChange) {
+      const errMsg = error.message || String(error);
+      setBackdropStatus(`上传失败：${errMsg}`, null, "err");
+      showToast(errMsg, "err");
+    }
   } finally {
+    if (uploadBtn) uploadBtn.disabled = false;
+    if (resetBtn) resetBtn.disabled = false;
     if (input) input.value = "";
   }
 }
 
 function renderMap() {
+  if (!document.getElementById("mapSvg")?.getClientRects().length) return;
   ensureNodePositions(); bindMapInteractions(); updateCitySearchDatalist(); syncPreviewBanner(); syncWorldMapWorkspaceButtons();
   const svg = document.getElementById("mapSvg");
   if (!svg) return;
@@ -4849,14 +6058,30 @@ function renderMap() {
   }
 
   const dims = getActiveMapWorldSize();
-  const backdropRef = window.LivingWorldStudioMapEngine?.getMapQuality() !== "3d" && studioImageRef("world_map_image_ref");
+  const studioEngine = window.LivingWorldStudioMapEngine;
+  const declaredBackdrop = studioEngine?.activeBackdropRef() ?? studioImageRef("world_map_image_ref");
+  const backdropRecord = studioEngine?.preloadBackdrop(declaredBackdrop);
+  if (backdropRecord?.status === "loading") {
+    window.LivingWorldStudioSpatial?.stop();
+    studioEngine.backdropLoadingLayer(svg, dims, studioEngine.getMapQuality() === "3d");
+    return;
+  }
+  const rawBackdropRef = backdropRecord?.status === "error" ? "" : declaredBackdrop;
+  const backdropRef = window.LivingWorldStudioMapEngine?.getMapQuality() !== "3d"
+    && (backdropRecord?.status === "ready" ? backdropRecord.url : rawBackdropRef);
   svg.classList.remove("has-custom-backdrop");
-  if (backdropRef) {
-    const image = document.createElementNS(svg.namespaceURI, "image");
-    for (const [attr, value] of Object.entries({ width: dims.w, height: dims.h, preserveAspectRatio: "none", "pointer-events": "none" })) image.setAttribute(attr, value);
-    svg.querySelector("defs").after(image);
-    image.addEventListener("load", () => { if (image.isConnected) svg.classList.add("has-custom-backdrop"); }, { once: true });
-    studioImageSrc(backdropRef).then(source => { if (source && image.isConnected) image.setAttribute("href", source); });
+  if (declaredBackdrop) svg.classList.add("has-custom-backdrop");
+  if (rawBackdropRef) {
+    if (backdropRef && !(studioEngine?.isBackdropVector() && backdropRecord?.field)) {
+      const image = document.createElementNS(svg.namespaceURI, "image");
+      for (const [attr, value] of Object.entries({ width: dims.w, height: dims.h, preserveAspectRatio: "none", "pointer-events": "none" })) image.setAttribute(attr, value);
+      image.dataset.worldBackdrop = "1";
+      svg.querySelector("defs").after(image);
+      image.addEventListener("load", () => { if (image.isConnected) svg.classList.add("has-custom-backdrop"); }, { once: true });
+      studioImageSrc(backdropRef).then(source => { if (source && image.isConnected) image.setAttribute("href", source); });
+    } else if (!backdropRef && !studioAssetResolved.has(rawBackdropRef) && studioAssetPattern.test(rawBackdropRef)) {
+      studioImageSrc(rawBackdropRef).then(source => { if (source && svg.isConnected) renderMap(); });
+    }
   }
   const cities = pack.world_config.cities || [], deg = getDegreeMap(), isLocal = pack.pack_meta.travel_mode === "local_daily";
   const presence = studioPresence();
@@ -4881,7 +6106,8 @@ function renderMap() {
   cities.forEach((c) => {
     if (!c.is_mobile) return;
     if (isRoleView && getCityKnow(c.name) === "unknown") return;
-    const isFocusedOrbit = selectedCity === c.name || detailCityName === c.name || mobilePreviewDays > 0 || mobileOrbitPickMode;
+    const { focused: isFocusedOrbit, visible } = worldMobileTrackState(c, presence);
+    if (!visible) return;
     const orbit = isPlainObj(c.mobile_orbit) ? c.mobile_orbit : {};
     const wps = Array.isArray(orbit.waypoints) ? orbit.waypoints.filter(p => Array.isArray(p) && p.length >= 2) : [];
     if (!wps.length || !isFocusedOrbit) return;
@@ -4921,10 +6147,15 @@ function renderMap() {
   });
 
   // 海陆空弧形航线（若相连城市有移动城市，随着位置移动实时重算橡皮筋连线距离与估算天数）
+  if (studioEngine?.getMapQuality() !== "3d") {
+    studioEngine?.drawBackdropTerrain(svg, dims, backdropRecord?.field,
+      studioEngine.isBackdropVector() ? "vector" : pack.pack_meta?.backdrop_terrain_layer);
+  }
   const mapVisual = window.LivingWorldStudioMapEngine?.getVisualState?.();
   const spatial = window.LivingWorldStudioMapEngine?.getMapQuality() === "3d";
   const spatialRoutes = spatial ? [] : null;
   const spatialNodes = spatial ? [] : null;
+  const transportModes = new Map((pack.world_config.transport_modes || []).map(mode => [mode.id, mode]));
   const worldGeography = window.LivingWorldLoaderWizard?.readMapProfile?.(pack)?.geography || pack.pack_meta.geography;
   const routeTheme = worldGeography || mapVisual?.theme;
   const skyRoutes = mapVisual?.theme === "cloud_sky_islands" || mapVisual?.theme === "cloud_sea";
@@ -4932,6 +6163,32 @@ function renderMap() {
   const personRoutes = new Map(travelers.size ? studioPersonRoutes().filter(row => travelers.has(row.name)).map(row => [row.name, row]) : []);
   const personCurves = new Map();
   let cruisingCurvePts = null;
+  const routeDimensions = getActiveMapWorldSize();
+  const cityPositions = (pack.world_config.cities || []).filter(city => !city.is_mobile)
+    .map(city => getDisplayNodePos(city.name)).filter(Boolean);
+  const routeCenterOfLand = cityPositions.length
+    ? cityPositions.reduce((center, pos) => ({
+      x: center.x + pos.x / cityPositions.length, y: center.y + pos.y / cityPositions.length
+    }), { x: 0, y: 0 })
+    : { x: routeDimensions.w / 2, y: routeDimensions.h / 2 };
+  const inspectRouteTerrain = (() => {
+    const backdrop = window.LivingWorldStudioMapEngine?.preloadBackdrop?.();
+    const customTerrain = backdrop?.field;
+    if (customTerrain?.landMask) {
+      const { columns, rows, landMask, coastDistance } = customTerrain;
+      const dims = routeDimensions;
+      const inspect = (x, y) => {
+        const gx = Math.max(0, Math.min(columns - 1, Math.floor((x / dims.w) * columns)));
+        const gy = Math.max(0, Math.min(rows - 1, Math.floor((y / dims.h) * rows)));
+        const i = gy * columns + gx;
+        return { isWater: !landMask[i], nearCoast: coastDistance[i] <= 2 };
+      };
+      inspect.backdrop = customTerrain;
+      inspect.wrap = window.LivingWorldStudioMapEngine.normalizeBackdropMode(pack.pack_meta?.backdrop_3d_mode) === "full_planet";
+      return inspect;
+    }
+    return (x, y) => window.LivingWorldStudioMapEngine?.inspectTerrainAt?.(x, y);
+  })();
   (pack.world_config.routes || []).forEach(r => {
     const p1 = getDisplayNodePos(r.from), p2 = getDisplayNodePos(r.to);
     if (!p1 || !p2) return;
@@ -4946,7 +6203,12 @@ function renderMap() {
     if (isRoleView && (getCityKnow(r.from) === "unknown" || getCityKnow(r.to) === "unknown")) return;
     const personLeg = [...personRoutes.values()].some(row => (row.from === r.from && row.to === r.to) || (!r.one_way && row.from === r.to && row.to === r.from));
     if (!(showAllMapRoutes || linkMode || isCruisingEdge || isPlannedEdge || isSelRoute || isSelNeighbor || personLeg || (mobilePreviewDays > 0 && hasMobileEnd))) return;
-    if (spatial) spatialRoutes.push({ from: p1, to: p2, type: r.route_type });
+    const routeKind = isWorldWaterRoute(r.route_type) ? "sea" : worldRouteKind(r, transportModes);
+    const routeStyle = worldRouteStyles[routeKind];
+    const samples = routeKind === "sea"
+      ? sampleWorldWaterRoute(p1, p2, r, routeCenterOfLand, routeDimensions, inspectRouteTerrain)
+      : null;
+    if (spatial) spatialRoutes.push({ from: p1, to: p2, type: routeKind, style: routeStyle, samples });
 
     let x1 = p1.x, y1 = p1.y, x2 = p2.x, y2 = p2.y;
     const dx = x2 - x1, dy = y2 - y1, len = Math.max(1, Math.hypot(dx, dy));
@@ -4960,10 +6222,22 @@ function renderMap() {
       }
     }
     const isAirshipLane = crossesCloud || (rt === "air" && (skyRoutes || ["sky_islands", "cloud_sea", "cloud_sky_islands"].includes(routeTheme)));
-    const bend = (isAirshipLane ? -0.26 : rt === "air" ? -0.18 : rt === "sea" ? 0.14 : 0.08) * Math.min(360, len);
-    const cpx = (x1 + x2) / 2 + (-dy / len) * bend;
-    const cpy = (y1 + y2) / 2 + (dx / len) * bend;
-    const pathD = `M ${x1.toFixed(1)},${y1.toFixed(1)} Q ${cpx.toFixed(1)},${cpy.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
+    const bend = (isAirshipLane ? -0.26 : rt === "air" ? -0.18 : 0.08) * Math.min(360, len);
+    const mid = samples?.[Math.floor(samples.length / 2)];
+    const cpx = mid ? 2 * mid.x - (x1 + x2) / 2 : (x1 + x2) / 2 - dy / len * bend;
+    const cpy = mid ? 2 * mid.y - (y1 + y2) / 2 : (y1 + y2) / 2 + dx / len * bend;
+    const pathD = samples
+      ? samples.map(({ x, y }, i) => {
+        const prev = samples[i - 1];
+        if (!prev) return `M${x.toFixed(2)},${y.toFixed(2)}`;
+        if (inspectRouteTerrain.wrap && Math.abs(x - prev.x) > routeDimensions.w / 2
+          && Math.abs(y - prev.y) < .001) {
+          const edge = x < prev.x ? routeDimensions.w : 0;
+          return `L${edge},${y.toFixed(2)} M${routeDimensions.w - edge},${y.toFixed(2)} L${x.toFixed(2)},${y.toFixed(2)}`;
+        }
+        return `L${x.toFixed(2)},${y.toFixed(2)}`;
+      }).join(" ")
+      : `M ${x1.toFixed(1)},${y1.toFixed(1)} Q ${cpx.toFixed(1)},${cpy.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
     if (personLeg) {
       personCurves.set(JSON.stringify([r.from, r.to]), [cpx, cpy]);
       if (!r.one_way) personCurves.set(JSON.stringify([r.to, r.from]), [cpx, cpy]);
@@ -4977,13 +6251,20 @@ function renderMap() {
     hit.setAttribute("d", pathD); hit.setAttribute("class", "route-hit-area");
     hit.onmousedown = (ev) => { if (!(window.LivingWorldTerrain && typeof window.LivingWorldTerrain.isEditingWorld === "function" && window.LivingWorldTerrain.isEditingWorld())) ev.stopPropagation(); };
     hit.onclick = (ev) => { ev.stopPropagation(); selectRouteDetails(r.from, r.to, r.one_way); };
+    const routeCenter = routeKind === "air"
+      ? { x: (x1 + x2) / 2, y: (y1 + y2) / 2 - Math.min(220, Math.max(20, len * .32)) }
+      : { x: cpx, y: cpy };
+    const styledPath = routeKind === "air"
+      ? `M ${x1} ${y1} Q ${routeCenter.x} ${routeCenter.y} ${x2} ${y2}`
+      : pathD;
+    hit.setAttribute("d", styledPath);
     svg.appendChild(hit);
 
     const isSuspended = Array.isArray(r.services) && r.services.length === 0;
     const isDisrupted = disruptions.some(d => d && d.active !== false && Number(d.remaining_days || 0) > 0 && ((d.from === r.from && d.to === r.to) || (d.from === r.to && d.to === r.from)));
     const isJumpLane = !skyRoutes && rt === "air" && (routeTheme === "deep_space" || mapVisual?.theme === "stellaris_stars");
     const isOperating = !isDisrupted && !isSuspended;
-    let strokeCol = rt === "sea" ? "#0284c7" : (rt === "air" ? "#8b5cf6" : "#78716c");
+    let strokeCol = routeStyle.color;
     if (isJumpLane) strokeCol = "#a5edff";
     if (isAirshipLane) strokeCol = mapVisual?.light?.night > 0.4 ? "#fff2ce" : "#a86c24";
     if (!isAirshipLane && hasMobileEnd && mobilePreviewDays > 0) strokeCol = "#0ea5e9";
@@ -4992,22 +6273,42 @@ function renderMap() {
     if (isCruisingEdge) strokeCol = "#16a34a";
     if (isSuspended || isDisrupted) strokeCol = "#dc2626";
 
-    let dash = "none";
+    let dash = routeStyle.dash || "none";
     if (isDisrupted || isSuspended) dash = "4,5";
     else if (isAirshipLane) dash = "9,5,2,5";
-    else if (rt === "sea") dash = "8,5";
+    else if (routeKind === "sea") dash = routeStyle.dash;
     else if (isJumpLane) dash = r.one_way ? "12,5,2,5" : "none";
-    else if (rt === "air") dash = "3,6";
-    else if (r.one_way) dash = "6,4";
+    else if (routeKind === "air") dash = routeStyle.dash;
+    else if (r.one_way && routeKind === "land") dash = "6,4";
 
     const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    line.setAttribute("d", pathD); line.setAttribute("fill", "none"); line.setAttribute("stroke", strokeCol);
+    line.setAttribute("d", styledPath); line.setAttribute("fill", "none"); line.setAttribute("stroke", strokeCol);
     const routeFocus = isCruisingEdge || isPlannedEdge || isSelRoute || isSelNeighbor || personLeg;
-    const lineWidth = routeFocus ? 2.6 : 1.25;
+    const lineWidth = routeFocus ? 3.4 : 2.2;
     line.setAttribute("stroke-width", String(lineWidth));
-    line.setAttribute("stroke-opacity", routeFocus ? ".88" : ".42");
+    line.setAttribute("stroke-opacity", routeFocus ? "1" : ".84");
     line.setAttribute("pointer-events", "none");
-    if (dash !== "none" || !routeFocus) line.setAttribute("stroke-dasharray", dash === "none" ? "6,5" : dash);
+    if (dash !== "none") line.setAttribute("stroke-dasharray", dash);
+    if (isOperating) {
+      const casing = line.cloneNode(false);
+      casing.setAttribute("stroke", routeStyle.edge);
+      casing.setAttribute("stroke-opacity", routeFocus ? ".92" : ".74");
+      casing.setAttribute("stroke-width", String(lineWidth + (routeKind === "rail" ? 3 : 2.4)));
+      if (routeKind === "land" || routeKind === "rail") casing.removeAttribute("stroke-dasharray");
+      if (routeKind === "rail") line.setAttribute("stroke-width", String(lineWidth + 1.4));
+      if (routeKind === "air") {
+        line.setAttribute("stroke-linecap", "round");
+        casing.style.filter = "drop-shadow(0 2px 1px #18304c)";
+        const arrow = line.cloneNode(false);
+        const x = .25 * x1 + .5 * routeCenter.x + .25 * x2, y = .25 * y1 + .5 * routeCenter.y + .25 * y2;
+        const angle = Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI;
+        arrow.setAttribute("d", "M-5,-3 L1,0 L-5,3");
+        arrow.setAttribute("transform", `translate(${x} ${y}) rotate(${angle})`);
+        arrow.removeAttribute("stroke-dasharray");
+        svg.append(arrow);
+      }
+      svg.append(casing);
+    }
     if (routeFocus && isOperating && (isJumpLane || isAirshipLane)) {
       line.setAttribute("stroke-linecap", "round");
       const widths = isJumpLane && mapVisual?.quality === "hd" ? [10, 5] : [4];
@@ -5030,8 +6331,8 @@ function renderMap() {
     }
 
     if (!routeFocus && !isDisrupted && !isSuspended) return;
-    const midX = 0.25 * x1 + 0.5 * cpx + 0.25 * x2;
-    const midY = 0.25 * y1 + 0.5 * cpy + 0.25 * y2;
+    const midX = mid?.x ?? 0.25 * x1 + 0.5 * routeCenter.x + 0.25 * x2;
+    const midY = mid?.y ?? 0.25 * y1 + 0.5 * routeCenter.y + 0.25 * y2;
     const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
     txt.setAttribute("x", midX); txt.setAttribute("y", midY - 7);
     txt.setAttribute("font-size", (isCruisingEdge || isSelNeighbor || isSelRoute || isDisrupted) ? "12" : "10.5");
@@ -5044,20 +6345,24 @@ function renderMap() {
       txt.setAttribute("stroke-linejoin", "round");
     }
     const d = safeRange(r.days, 2, 4);
-    let dMin = d[0], dMax = d[d.length - 1];
+    const service = (r.services || []).find(s => s && s.enabled !== false && transportModes.has(typeof s === "string" ? s : s.mode_id));
+    const mode = transportModes.get(typeof service === "string" ? service : service?.mode_id);
+    let ratio = 1;
     let dynamicTag = "";
     if (hasMobileEnd) {
       const bp1 = getBaseNodePos(r.from), bp2 = getBaseNodePos(r.to);
       const baseLen = bp1 && bp2 ? Math.max(40, Math.hypot(bp2.x - bp1.x, bp2.y - bp1.y)) : len;
-      const ratio = Math.max(0.4, Math.min(3.5, len / baseLen));
+      ratio = Math.max(0.4, Math.min(3.5, len / baseLen));
       if (Math.abs(ratio - 1) > 0.06) {
-        dMin = Math.max(1, Math.round(dMin * ratio));
-        dMax = Math.max(dMin, Math.round(dMax * ratio));
         dynamicTag = " · 实时重算";
       }
     }
-    const rtLabel = isJumpLane ? "跃迁 " : isAirshipLane ? "空艇 " : rt === "sea" ? "水路 " : rt === "air" ? "空航 " : "";
-    txt.textContent = `${isDisrupted ? "封锁 " : (isSuspended ? "停运 " : (isCruisingEdge ? "行进中 " : ""))}${rtLabel}${dMin}-${dMax}天${dynamicTag}`;
+    const rtLabel = isJumpLane ? "跃迁 " : isAirshipLane ? "空艇 " : `${routeStyle.label} `;
+    const mobile = (tr.subject || pack.pack_meta.travel_subject) === "mobile_base";
+    const estimate = window.LivingWorldTransportUI?.estimateRouteDays(d.map(day => day * ratio), mode, r.route_type,
+      mobile ? pack.pack_meta.carrier_type : "", service?.days);
+    const duration = estimate?.label || `${d[0]}-${d[1]}天`;
+    txt.textContent = `${isDisrupted ? "封锁 " : (isSuspended ? "停运 " : (isCruisingEdge ? "行进中 " : ""))}${rtLabel}${duration}${service?.days || estimate?.instant ? "" : dynamicTag}`;
     svg.appendChild(txt);
   });
 
@@ -5068,15 +6373,30 @@ function renderMap() {
   const cityStylePatch = window.LivingWorldMapStyles?.getCityNodeStylePatch?.(mapVisual?.theme, ws) || { shape: "modern_3d" };
   const isTechWorld = ["modern", "scifi", "future"].includes(ws) || ["modern_hd_3d", "stellaris_stars", "anime_terraced"].includes(mapVisual?.theme);
 
+  const hiNation = highlightedNationId ? (pack.world_config.nations || []).find(n => n.id === highlightedNationId) : null;
   cities.forEach(c => {
     const p = getDisplayNodePos(c.name); if (!p) return;
     const know = getCityKnow(c.name);
     if (isRoleView && know === "unknown") return;
-    if (spatial) spatialNodes.push({ ...p, name: c.name, capital: c.is_capital, open: () => {
+    const isNationHi = Boolean(hiNation && !c.unassigned_nation && (c.nation_id === hiNation.id || c.region === hiNation.name));
+    if (spatial) spatialNodes.push({ ...p, name: c.name, capital: c.is_capital, mobile: c.is_mobile,
+      track: c.is_mobile ? c.mobile_orbit : null,
+      worldName: pack.pack_meta.name,
+      trackState: () => worldMobileTrackState(c, presence),
+      preview: c.is_mobile ? day => day > 0 ? computeMobileCityPosAtDay(c, day) || p : getBaseNodePos(c.name) || p : null,
+      clearTrack: () => {
+        if (!mobileTrackSelection) return;
+        setWorldMobileTrackSelection("");
+        renderMap();
+      },
+      open: () => {
       if (selectedCity !== c.name && isFormDirty("city") && !confirm("切换城市将覆盖当前表单未提交的输入，是否继续？")) return;
       if (worldSidebarCollapsed) toggleWorldSidebarCollapsed();
+      setWorldMobileTrackSelection(c.name);
       openCityDetailCard(c.name);
+  setWorldMobileTrackSelection(arguments[0]);
       if (selectedCity !== c.name) selectCity(c.name, true);
+  setWorldMobileTrackSelection(arguments[0]);
       switchSidebarState("city");
     } });
     const isRumored = isRoleView && know === "rumored";
@@ -5108,6 +6428,14 @@ function renderMap() {
       g.appendChild(orbitRing);
     }
 
+    if (isNationHi) {
+      const nHalo = document.createElementNS(svg.namespaceURI, "circle");
+      nHalo.setAttribute("cx", p.x); nHalo.setAttribute("cy", p.y); nHalo.setAttribute("r", "26");
+      nHalo.setAttribute("fill", hiNation.color || "#2563eb"); nHalo.setAttribute("fill-opacity", "0.22");
+      nHalo.setAttribute("stroke", hiNation.color || "#2563eb"); nHalo.setAttribute("stroke-width", "2.6");
+      nHalo.setAttribute("pointer-events", "none");
+      g.appendChild(nHalo);
+    }
     if (isCur || isNext || isSel) {
       const halo = document.createElementNS("http://www.w3.org/2000/svg", "circle");
       halo.setAttribute("cx", p.x); halo.setAttribute("cy", p.y); halo.setAttribute("r", isSel ? 23 : 20); halo.setAttribute("fill", "none");
@@ -5230,10 +6558,8 @@ function renderMap() {
     if (tr.status === "cruising" && leg) {
       const tot = Math.max(1, Number(tr.total_days || 1));
       const dCur = Math.max(1, Math.min(tot, Number(tr.day || 1)));
-      const t = Math.max(0.14, Math.min(0.86, (dCur - 0.35) / tot));
-      const u = 1 - t;
-      mx = u * u * leg.x1 + 2 * u * t * leg.cpx + t * t * leg.x2;
-      my = u * u * leg.y1 + 2 * u * t * leg.cpy + t * t * leg.y2;
+      ({ x: mx, y: my } = residenceTravelPoint(leg, dCur, tot));
+      if (cruisingCurvePts) residenceRoute = { pack, from: cruisingFrom, to: cruisingTo, leg: cruisingCurvePts };
       moverTag = `${subj === "mobile_base" ? (pack.pack_meta.base_name || "行进中") : "出行中"} · ${dCur}/${tot}天`;
       showMover = true;
     } else if (tr.status === "docked" && activeCity && subj === "mobile_base") {
@@ -5306,8 +6632,43 @@ function renderMap() {
   if (window.LivingWorldTerrain && typeof window.LivingWorldTerrain.renderWorldFogLayer === "function") {
     window.LivingWorldTerrain.renderWorldFogLayer(svg, { perspective: mapPerspectiveMode, knowledgeMap });
   }
+  const stationedPeople = [];
+  if (showStudioPeople) {
+    const activeNames = new Set(studioPeople().map(r => r.name));
+    const leadName = getSubjectDisplayInfo().charName;
+    if (leadName) activeNames.add(leadName);
+    (pack?.world_config?.roster || []).forEach(r => {
+      if (!r || !r.name || activeNames.has(r.name)) return;
+      if (Number(r.weight ?? 1) <= 0) return;
+      const ref = studioPersonRef(r.name);
+      if (!ref) return;
+      const onlyCities = safeStrArr(r.only_cities);
+      if (!onlyCities.length) return;
+      onlyCities.forEach(cityName => {
+        if (!cityName || !citiesByName.has(cityName)) return;
+        if (isRoleView && getCityKnow(cityName) === "unknown") return;
+        stationedPeople.push({
+          name: r.name,
+          role: r.role || "驻留干员",
+          city: cityName,
+          spot: "地区常驻",
+          status: r.identity || r.faction || "常驻城邦",
+          presence_tag: "地区常驻",
+          weight: r.weight ?? 1,
+          intimacy: r.intimacy,
+          appearance_priority: r.appearance_priority,
+          ref,
+          _stationedCity: cityName
+        });
+      });
+    });
+  }
   drawStudioPeople(svg, 10, row => {
     const mapPoint = name => name && citiesByName.has(name) && (!isRoleView || getCityKnow(name) !== "unknown") ? getDisplayNodePos(name) : null;
+    if (row._stationedCity) {
+      const point = mapPoint(row._stationedCity);
+      return point ? [point.x + 12, point.y - 32, row._stationedCity] : null;
+    }
     const leg = row.location_type === "in_transit" && personRoutes.get(row.name);
     if (leg?.from && leg.to) {
       const start = mapPoint(leg.from), end = mapPoint(leg.to);
@@ -5321,7 +6682,7 @@ function renderMap() {
     const city = studioPersonCity(row, presence);
     const point = mapPoint(city);
     return point ? [point.x + 12, point.y - 32, city] : null;
-  });
+  }, svg.id, stationedPeople);
   if (selectedRouteKey || document.getElementById("sbRouteTerrainPreview")) renderSelectedRouteTerrain();
   if (spatial && svg.clientWidth && svg.clientHeight) {
     const travel = svg.querySelector(".studio-travel-button[data-studio-anchor]");
@@ -5330,10 +6691,19 @@ function renderMap() {
       const [x, y] = travel.dataset.studioAnchor.split(",").map(Number);
       attendance.push({ x, y, place: "studio-travel", label: travel.getAttribute("aria-label"), glyph: "⌂", onOpen: travel.openStudioTravel });
     }
+    const backdropRef = declaredBackdrop;
+    const backdropUrl = backdropRef ? (studioAssetPattern.test(backdropRef) ? (studioAssetResolved.get(backdropRef) || "") : backdropRef) : "";
+    if (backdropRecord?.status === "ready") studioEngine.backdropLoadingLayer(svg, dims, true, true);
     window.LivingWorldStudioSpatial?.update(svg, {
       scope: "world", dims, mode: activeSandboxMode(), visual: mapVisual, nodes: spatialNodes, routes: spatialRoutes,
       surface: window.LivingWorldStudioMapEngine.getFlatSurface(), people: attendance,
       territory,
+      backdrop: backdropRecord?.status === "ready" ? {
+        url: backdropRecord.url || backdropUrl,
+        mode: studioEngine?.normalizeBackdropMode(pack.pack_meta?.backdrop_3d_mode),
+        record: backdropRecord,
+        reliefGain: Number(pack.pack_meta?.backdrop_relief_gain ?? 1.0)
+      } : null,
       editing: !mapEditLocked || linkMode || mobileOrbitPickMode || window.LivingWorldTerrain?.isEditingWorld?.(),
       close: () => {
         closeStudioPeople(svg);
@@ -5556,7 +6926,7 @@ function selectCity(name, skipConfirm = false) {
 
 function saveCity() {
   const newName = document.getElementById("cityName").value.trim();
-  if (!newName) return alert("请输入城市名称");
+  if (!newName) return studioAlert("请输入城市名称");
   const s1 = safeInt(document.getElementById("cityStayMin").value, 2, 1, 365), s2 = safeInt(document.getElementById("cityStayMax").value, 4, 1, 365);
   const cities = pack.world_config.cities, existingObj = selectedCity ? cities.find(x => x.name === selectedCity) : null;
   const preservedPos = normalizeCityPos((selectedCity && hasOwnProp(nodePos, selectedCity) && nodePos[selectedCity]) || (hasOwnProp(nodePos, newName) && nodePos[newName]) || (existingObj && existingObj.pos));
@@ -5564,6 +6934,7 @@ function saveCity() {
   const isMobile = Boolean(document.getElementById("cityIsMobile")?.checked);
   const isCapital = Boolean(document.getElementById("cityIsCapital")?.checked);
   const nextRegion = document.getElementById("cityRegion").value.trim() || "默认地区";
+  const isUnassigned = nextRegion === "无归属" || nextRegion === "独立领地";
   const mergedObj = {
     ...(existingObj || {}), name: newName, region: nextRegion,
     climate: document.getElementById("cityClimate").value || "temperate", landmarks: safeStrArr(document.getElementById("cityLandmarks").value),
@@ -5571,8 +6942,9 @@ function saveCity() {
     local_npcs: existingObj ? safeStrArr(existingObj.local_npcs) : [], stay_days: [Math.min(s1, s2), Math.max(s1, s2)],
     buildings: existingObj ? normalizeCityBuildings(existingObj.buildings) : [],
     is_mobile: isMobile,
-    is_capital: isCapital
+    is_capital: isUnassigned ? false : isCapital
   };
+  if (isUnassigned) mergedObj.unassigned_nation = true; else delete mergedObj.unassigned_nation;
   if (isMobile) {
     const oldOrbit = isPlainObj(existingObj?.mobile_orbit) ? existingObj.mobile_orbit : {};
     mergedObj.mobile_orbit = {
@@ -5589,20 +6961,21 @@ function saveCity() {
 
   // 若设为首都，同步更新所属国家首都字段
   const nations = syncNationsFromPack();
-  let targetNat = nations.find(n => n.name === nextRegion || (existingObj && n.id === existingObj.nation_id && n.name === nextRegion));
+  let targetNat = isUnassigned ? null : nations.find(n => n.name === nextRegion || (existingObj && n.id === existingObj.nation_id && n.name === nextRegion));
   if (targetNat) {
+    delete mergedObj.unassigned_nation;
     mergedObj.nation_id = targetNat.id;
     if (isCapital) {
       targetNat.capital = newName;
       cities.forEach(other => { if (other !== existingObj && (other.nation_id === targetNat.id || other.region === targetNat.name)) other.is_capital = false; });
     }
   } else {
-    delete mergedObj.nation_id;
+    mergedObj.nation_id = "";
   }
 
   if (selectedCity) {
     const oldIdx = cities.findIndex(x => x.name === selectedCity);
-    if (newName !== selectedCity && cities.some(x => x.name === newName)) return alert(`已存在名为【${newName}】的城市，无法重命名覆盖！`);
+    if (newName !== selectedCity && cities.some(x => x.name === newName)) return studioAlert(`已存在名为【${newName}】的城市，无法重命名覆盖！`);
     if (oldIdx >= 0) {
       cities[oldIdx] = mergedObj;
       if (newName !== selectedCity) {
@@ -5621,7 +6994,7 @@ function saveCity() {
       }
     } else cities.push(mergedObj);
   } else {
-    if (cities.some(x => x.name === newName)) return alert(`已存在名为【${newName}】的城市，请先点击该城市进入编辑！`);
+    if (cities.some(x => x.name === newName)) return studioAlert(`已存在名为【${newName}】的城市，请先点击该城市进入编辑！`);
     cities.push(mergedObj);
   }
   selectedCity = newName; setFormDirty("city", false);
@@ -5668,12 +7041,13 @@ function deleteSelectedCity() {
   if (linkFirstCity === delName) linkFirstCity = null;
   delete nodePos[delName]; if (layoutPreviewPos) delete layoutPreviewPos[delName];
   if (detailCityName === delName) closeCityDetailCard();
+  cachedTerritoryResult = null;
   setFormDirty("city", false); markPackDirty(); clearCitySelection(true); renderAll(); renderOverview(); validateWorld();
 }
 
 function addRoute() {
   const err = tryAddRoute(document.getElementById("routeFrom").value, document.getElementById("routeTo").value, safeInt(document.getElementById("routeMin").value, 2, 1, 365), safeInt(document.getElementById("routeMax").value, 4, 1, 365), document.getElementById("routeOneWay").checked);
-  if (err) return alert(err);
+  if (err) return studioAlert(err);
   renderRoutes(); renderMap(); validateWorld();
 }
 
@@ -5692,13 +7066,33 @@ function renderRoutes() {
     const d = safeRange(r.days, 2, 4), arrow = r.one_way ? "➔(单向)" : "↔";
     const rtTag = r.route_type === "sea" ? "[海]" : (r.route_type === "air" ? "[空]" : "[陆]");
     const srvTag = Array.isArray(r.services) ? (r.services.length ? ` · ${r.services.length}项服务` : " · 已停运") : " · 默认通行";
-    listEl.appendChild(makeListCard(`${rtTag} ${r.from} ${arrow} ${r.to} (${d[0]}~${d[1]}天${srvTag})`, "", () => {
+    const card = makeListCard(`${rtTag} ${r.from} ${arrow} ${r.to} (${d[0]}~${d[1]}天${srvTag})`, "", () => {
       const removed = pack.world_config.routes.splice(i, 1)[0];
       markPackDirty();
       if (removed && selectedRouteKey === `${removed.from}->${removed.to}`) closeRouteDetailSidebar();
       renderRoutes(); renderMap(); validateWorld();
       if (removed && detailCityName && (detailCityName === removed.from || detailCityName === removed.to)) renderCityDetailCard();
-    }, () => selectRouteDetails(r.from, r.to, r.one_way)));
+    }, () => selectRouteDetails(r.from, r.to, r.one_way));
+    if (isWorldWaterRoute(r.route_type) && !worldRouteWaypoints(r.waypoints).length) {
+      const label = document.createElement("label");
+      const curve = document.createElement("input");
+      curve.type = "range";
+      curve.min = "-2.5";
+      curve.max = "2.5";
+      curve.step = ".1";
+      curve.value = String(r.sea_curve || 0);
+      label.append("水路弯曲（中间为自动）", curve);
+      label.addEventListener("click", event => event.stopPropagation());
+      curve.oninput = () => {
+        const amount = Number(curve.value);
+        if (amount) r.sea_curve = amount;
+        else delete r.sea_curve;
+        markPackDirty();
+        renderMap();
+      };
+      card.append(label);
+    }
+    listEl.append(card);
   });
 }
 
@@ -5892,16 +7286,42 @@ function refreshCityPolishView(cityObj) {
 function upgradeSelectedAmbient() {
   const cityObj = getActiveInteriorCityObj(), building = cityObj?.buildings?.find(item => item.id === selectedBuildingId);
   if (!building?.is_ambient) return;
-  const upgradedName = (window.prompt("请输入地标名称", building.name || "街区地标") || "").trim();
-  if (!upgradedName) return;
-  if (cityObj.buildings.some(item => item !== building && item.name === upgradedName)) return showToast("已有同名建筑，请更换地标名称。", "err");
-  building.name = upgradedName; building.is_ambient = false; building.type = "地标建筑";
-  building.source_landmark = true;
-  cityObj.landmarks = [...new Set([...safeStrArr(cityObj.landmarks), upgradedName])];
-  if (!building.events?.length) building.events = [`${upgradedName}举办邻里开放日`];
-  building.desc = building.desc || `${cityObj.name}的特色地标。`;
-  ensureCityInteriorSkeleton(building);
-  markPackDirty(); selectCityBuilding(building.id, true);
+  const dialog = document.getElementById("landmarkNameDialog");
+  if (dialog.open) return;
+  const input = document.getElementById("landmarkNameInput");
+  const status = dialog.querySelector('[role="status"]');
+  const save = dialog.querySelector("[data-save]");
+  input.value = building.name || "街区地标";
+  status.textContent = "";
+  dialog.querySelector("[data-cancel]").onclick = () => dialog.close();
+  dialog.onclose = () => { if (!dialog.open) save.onclick = null; };
+  input.onkeydown = event => {
+    if (event.code !== "Enter" && event.code !== "NumpadEnter" || event.isComposing) return;
+    event.preventDefault();
+    save.click();
+  };
+  save.onclick = () => {
+    if (getActiveInteriorCityObj() !== cityObj || !cityObj.buildings.includes(building) || !building.is_ambient) {
+      dialog.close();
+      return;
+    }
+    const upgradedName = input.value.trim();
+    if (!upgradedName || cityObj.buildings.some(item => item !== building && item.name === upgradedName)) {
+      status.textContent = upgradedName ? "已有同名建筑，请更换地标名称。" : "请输入地标名称。";
+      input.focus();
+      return;
+    }
+    building.name = upgradedName; building.is_ambient = false; building.type = "地标建筑";
+    building.source_landmark = true;
+    cityObj.landmarks = [...new Set([...safeStrArr(cityObj.landmarks), upgradedName])];
+    if (!building.events?.length) building.events = [`${upgradedName}举办邻里开放日`];
+    building.desc = building.desc || `${cityObj.name}的特色地标。`;
+    ensureCityInteriorSkeleton(building);
+    dialog.close();
+    markPackDirty(); selectCityBuilding(building.id, true);
+  };
+  dialog.showModal();
+  input.select();
 }
 
 function ensureCityInteriorSkeleton(building) {
@@ -6244,7 +7664,10 @@ function selectCityBuilding(bId, skipConfirm = false) {
   const b = (cityObj.buildings || []).find(item => item.id === bId); if (!b) return;
   if (cityInspectorCollapsed && selectedBuildingId === b.id) toggleCityInspectorCollapsed();
   if (!skipConfirm && selectedBuildingId === b.id && isFormDirty("building")) return;
-  if (!skipConfirm && isFormDirty("building") && selectedBuildingId !== b.id && !confirm(`切换到「${b.name}」将覆盖当前建筑表单未提交输入，是否继续？`)) return;
+  if (!skipConfirm && isFormDirty("building") && selectedBuildingId !== b.id) {
+    showToast("请先提交当前建筑的修改，再切换建筑。", "warn");
+    return;
+  }
   if (selectedBuildingId && selectedBuildingId !== b.id && window.LivingWorldFloorEditor && typeof window.LivingWorldFloorEditor._closeBuildingEditor === "function") {
     window.LivingWorldFloorEditor._closeBuildingEditor();
   }
@@ -6276,7 +7699,7 @@ function selectCityBuilding(bId, skipConfirm = false) {
 function saveCityBuilding() {
   const cityObj = getActiveInteriorCityObj(); if (!cityObj) return;
   const name = (document.getElementById("bName")?.value || "").trim();
-  if (!name) return alert("请输入建筑名称");
+  if (!name) return studioAlert("请输入建筑名称");
   const type = document.getElementById("bType")?.value || "其他场所", desc = (document.getElementById("bDesc")?.value || "").trim();
   const characters = [...new Set(safeStrArr(document.getElementById("bChars")?.value || ""))], events = safeLineArr(document.getElementById("bEvents")?.value || "");
   const imgRef = (document.getElementById("bImageRef")?.value || "").trim(), locked = Boolean(document.getElementById("bLocked")?.checked);
@@ -6289,7 +7712,7 @@ function saveCityBuilding() {
   const list = cityObj.buildings;
   if (selectedBuildingId) {
     const idx = list.findIndex(b => b.id === selectedBuildingId); if (idx < 0) return;
-    if (list.some(b => b.name === name && b.id !== selectedBuildingId)) return alert(`本城已存在名为【${name}】的建筑！`);
+    if (list.some(b => b.name === name && b.id !== selectedBuildingId)) return studioAlert(`本城已存在名为【${name}】的建筑！`);
     const old = list[idx], updated = { ...old, name, type, desc, characters, events, w, h };
     if (isAmbient) updated.is_ambient = true; else delete updated.is_ambient;
     if (shapeCells) updated.shape_cells = shapeCells; else delete updated.shape_cells;
@@ -6318,7 +7741,7 @@ function saveCityBuilding() {
       return;
     }
   } else {
-    if (list.some(b => b.name === name)) return alert(`本城已存在名为【${name}】的建筑，请点击列表卡片编辑。`);
+    if (list.some(b => b.name === name)) return studioAlert(`本城已存在名为【${name}】的建筑，请点击列表卡片编辑。`);
     const newId = `b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const item = { id: newId, name, type, desc, characters, events, w, h };
     if (isAmbient) item.is_ambient = true;
@@ -7277,12 +8700,14 @@ function editCityFeature(svg, feature) {
   };
   showStudioDrawer(svg.parentElement, [panel], "风物编辑");
 }
-
 function bindCityMapInteractions() {
-  if (cityMapInteractionBound) return;
-  const svg = document.getElementById("cityMapSvg"); if (!svg) return;
-  cityMapInteractionBound = true;
-  svg.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomCityMapBy(ev.deltaY < 0 ? 1.18 : 0.85, clientToCitySvgPoint(svg, ev.clientX, ev.clientY)); }, { passive: false });
+  const svg = document.getElementById("cityMapSvg");
+  if (!svg || cityMapInteractionBinding?.svg === svg) return;
+  cityMapInteractionBinding?.controller.abort();
+  const controller = new AbortController();
+  cityMapInteractionBinding = { svg, controller };
+  const { signal } = controller;
+  svg.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomCityMapBy(ev.deltaY < 0 ? 1.18 : 0.85, clientToCitySvgPoint(svg, ev.clientX, ev.clientY)); }, { passive: false, signal });
   svg.addEventListener("mousedown", (ev) => {
     if (window.LivingWorldTerrain && typeof window.LivingWorldTerrain.isEditingCity === "function" && window.LivingWorldTerrain.isEditingCity()) {
       if (ev.button === 0 && typeof window.LivingWorldTerrain.handleCanvasClick === "function") {
@@ -7295,7 +8720,7 @@ function bindCityMapInteractions() {
     const inv = captureSvgInverseMatrix(svg);
     cityPanSession = { startX: ev.clientX, startY: ev.clientY, origVbX: cityViewBox.x, origVbY: cityViewBox.y, invMatrix: inv, startSvgPt: mapClientWithInverseMatrix(svg, inv, ev.clientX, ev.clientY, cityViewBox.x, cityViewBox.y, cityViewBox.w, cityViewBox.h), moved: false };
     svg.classList.add("panning");
-  });
+  }, { signal });
   window.addEventListener("mousemove", (ev) => {
     if (buildingDragSession) {
       const cityObj = getActiveInteriorCityObj(); if (!cityObj) return;
@@ -7318,7 +8743,7 @@ function bindCityMapInteractions() {
       cityViewBox.y = cityPanSession.origVbY - (pt.y - cityPanSession.startSvgPt.y);
       applyCityMapViewBox();
     }
-  });
+  }, { signal });
   window.addEventListener("mouseup", event => {
     if (cityPanSession) {
       const select = !cityPanSession.moved && event.target.closest?.("#cityMapSvg") === svg;
@@ -7332,7 +8757,7 @@ function bindCityMapInteractions() {
     if (!buildingDragSession) return;
     const sess = buildingDragSession; buildingDragSession = null;
     if (!sess.moved) selectCityBuilding(sess.id);
-  });
+  }, { signal });
 }
 
 function renderCityInterior() {
@@ -7454,6 +8879,8 @@ function renderCityInteriorMap(visualOnly = false) {
     skin.finish();
     const presence = studioPresence();
     const base = pack.pack_meta.base_name;
+    const buildingPoint = site => [(site.lay.x + site.lay.w / 2) * CITY_CELL_SIZE,
+      Math.max(13, site.lay.y * CITY_CELL_SIZE + 2)];
     const homeHere = presence.subject === "character_solo" ? presence.home === cityObj.name : !presence.cruising && presence.city === cityObj.name;
     const homeSite = homeHere && (plotted.find(({ b }) => base && b.name === base)
       || plotted.find(({ b }) => /^(?:住所|基地|住宅)$/u.test(b.type || "") && !b.is_ambient));
@@ -7464,25 +8891,27 @@ function renderCityInteriorMap(visualOnly = false) {
     if (!presence.cruising && presence.city === cityObj.name) {
       const site = plotted.find(({ b }) => b.name && presence.parts.includes(b.name)) || (presence.indoors || !presence.area ? homeSite : null);
       const feature = !site && (cityObj.city_terrains || []).find(item => item.name && presence.parts.includes(item.name) && item.points?.length);
-      const point = site ? site.cells[0].map(value => (value + 0.47) * CITY_CELL_SIZE)
+      const point = site ? buildingPoint(site)
         : feature ? feature.points.reduce(([x, y], [a, b]) => [x + a / feature.points.length, y + b / feature.points.length], [0, 0]) : null;
       if (point) studioBadge(svg, point[0], point[1], 11, `${presence.area || site?.b.name || cityObj.name} · ${presence.status}`, false, svg, "", site?.b.id || feature?.id);
     }
     const buildingsByObject = new Map(plotted.map(site => [site.b, site]));
     const features = (cityObj.city_terrains || []).filter(item => item?.points?.length);
     const destinations = [...buildings, ...features];
+    const regulars = plotted.flatMap(({ b }) => studioCityBuildingPeople(cityObj, b)
+      .filter(row => row.presence_tag === "常出现"));
     drawStudioPeople(svg, 8, row => {
       if (row.location_type === "in_transit" || studioPersonCity(row, presence) !== cityObj.name) return null;
       if (row.location_type === "indoor") {
-        return homeSite ? [...homeSite.cells[0].map(value => (value + 0.47) * CITY_CELL_SIZE), homeSite.b.id] : null;
+        return homeSite ? [...buildingPoint(homeSite), homeSite.b.id] : null;
       }
       const spot = String(row.spot || "").split(/\s*[·／/]\s*/u).filter(part => part.trim() !== cityObj.name).join("·");
       const place = studioPlace(destinations, spot, row.building_id);
       const site = buildingsByObject.get(place);
-      if (site) return [...site.cells[0].map(value => (value + 0.47) * CITY_CELL_SIZE), site.b.id];
+      if (site) return [...buildingPoint(site), site.b.id];
       if (!features.includes(place)) return null;
       return [...place.points.reduce(([x, y], [a, b]) => [x + a / place.points.length, y + b / place.points.length], [0, 0]), place.id];
-    }, cityObj.name);
+    }, cityObj.name, regulars);
     const engine = window.LivingWorldStudioMapEngine;
     const quality = document.getElementById("citySceneQuality");
     if (quality) quality.value = engine.getMapQuality();
@@ -7504,6 +8933,29 @@ function renderCityInteriorMap(visualOnly = false) {
   }
 
   if (visualOnly) return;
+  const buildingPeople = document.getElementById("buildingFormTitle")?.closest(".card");
+  buildingPeople?.querySelector(".studio-building-people")?.remove();
+  if (selB && buildingPeople) {
+    const rows = studioCityBuildingPeople(cityObj, selB);
+    if (rows.length) {
+      const section = document.createElement("section");
+      section.className = "studio-building-people";
+      const heading = document.createElement("strong");
+      heading.textContent = "在场与常出现人物";
+      section.append(heading);
+      for (const row of rows) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = row.name;
+        button.onclick = () => {
+          const svg = document.getElementById("cityMapSvg");
+          if (svg) showStudioPersonDetail(svg, row);
+        };
+        section.append(button);
+      }
+      buildingPeople.append(section);
+    }
+  }
   const poolEl = document.getElementById("unplacedBuildingsPool");
   if (poolEl) {
     poolEl.innerHTML = "";
@@ -7540,9 +8992,16 @@ function renderCityInteriorMap(visualOnly = false) {
 }
 
 // ---------- Tab 2 / 3 / 4 / 5 表单与列表（含同伴按需追踪与软偏好） ----------
+let readZoneRoomFields = () => ({});
+function fillZoneRoomFields(room) {
+  const host = document.getElementById("zoneRoomSemantics");
+  if (host) readZoneRoomFields = window.LivingWorldRooms.mountFields(host, room, pack.world_config.roster || [], () => setFormDirty("zone", true));
+}
+
 function clearZoneForm(skipConfirm = false) {
   if (!skipConfirm && isFormDirty("zone") && !confirm("清空住所房间表单将丢弃未提交输入，是否继续？")) return;
   editingZoneName = null; setFormDirty("zone", false);
+  fillZoneRoomFields(null);
   ["zoneName", "zoneAttr", "zoneTags", "zoneImageRef"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
   if (document.getElementById("zoneWeight")) document.getElementById("zoneWeight").value = 2;
   if (document.getElementById("zoneNoiseLevel")) document.getElementById("zoneNoiseLevel").value = "normal";
@@ -7555,39 +9014,54 @@ function clearEventForm(skipConfirm = false) {
   if (document.getElementById("evWeight")) document.getElementById("evWeight").value = 3;
 }
 function clearFestForm() { setFormDirty("fest", false); ["festDate", "festName", "festFoods"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; }); }
-function clearMutexForm() { setFormDirty("mutex", false); ["mTarget", "mMutexWith", "mNote"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; }); }
+let editingMutexRule = null;
+
+function clearMutexForm() {
+  editingMutexRule = null;
+  setFormDirty("mutex", false);
+  for (const id of ["mTarget", "mMutexWith", "mNote"]) document.getElementById(id).value = "";
+  document.getElementById("mutexFormError").textContent = "";
+  document.getElementById("mutexSaveButton").textContent = "添加互斥规则";
+  document.getElementById("mutexCancelButton").hidden = true;
+  document.querySelector("#mutexList .mutex-card-editing")?.classList.remove("mutex-card-editing");
+  document.querySelector('#mutexList button[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+}
 
 function addZone() {
-  const name = document.getElementById("zoneName").value.trim(); if (!name) return alert("请输入房间名称");
+  const name = document.getElementById("zoneName").value.trim(); if (!name) return studioAlert("请输入房间名称");
   const list = pack.world_config.indoor_zones, imgRef = (document.getElementById("zoneImageRef")?.value || "").trim(), locked = Boolean(document.getElementById("zoneLocked")?.checked);
   const noiseLevel = (document.getElementById("zoneNoiseLevel")?.value || "normal").trim();
+  const roomFields = readZoneRoomFields();
+  if (roomFields.room_owner_mode === "roster" && !roomFields.room_owner_name) return showToast("请选择专属常驻人物。", "err");
   if (editingZoneName) {
-    if (name !== editingZoneName && list.some(z => z.name === name)) return alert(`已存在名为【${name}】的房间！`);
+    if (name !== editingZoneName && list.some(z => z.name === name)) return studioAlert(`已存在名为【${name}】的房间！`);
     const idx = list.findIndex(z => z.name === editingZoneName), old = idx >= 0 ? list[idx] : {};
     const obj = { ...old, name, noise_level: noiseLevel, attr: document.getElementById("zoneAttr").value.trim(), tags: safeStrArr(document.getElementById("zoneTags").value), weight: safeNum(document.getElementById("zoneWeight").value, 2, 0.1) };
     if (imgRef) obj.image_ref = imgRef; else delete obj.image_ref;
     if (locked) obj.locked = true; else delete obj.locked;
+    Object.assign(obj, roomFields);
     if (idx >= 0) list[idx] = obj; else list.push(obj);
   } else {
-    if (list.some(z => z.name === name)) return alert(`房间【${name}】已存在，请点击列表卡片编辑。`);
+    if (list.some(z => z.name === name)) return studioAlert(`房间【${name}】已存在，请点击列表卡片编辑。`);
     const obj = { id: `z_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`, name, noise_level: noiseLevel, attr: document.getElementById("zoneAttr").value.trim(), tags: safeStrArr(document.getElementById("zoneTags").value), weight: safeNum(document.getElementById("zoneWeight").value, 2, 0.1) };
     if (imgRef) obj.image_ref = imgRef;
     if (locked) obj.locked = true;
+    Object.assign(obj, roomFields);
     list.push(obj);
   }
   clearZoneForm(true); markPackDirty(); renderZonesAndEvents();
 }
 
 function addEventSeed() {
-  const name = document.getElementById("evName").value.trim(); if (!name) return alert("请输入事件类型名");
+  const name = document.getElementById("evName").value.trim(); if (!name) return studioAlert("请输入事件类型名");
   const list = pack.world_config.event_seeds;
   if (editingEventName) {
-    if (name !== editingEventName && list.some(e => e.name === name)) return alert(`已存在名为【${name}】的事件类型！`);
+    if (name !== editingEventName && list.some(e => e.name === name)) return studioAlert(`已存在名为【${name}】的事件类型！`);
     const idx = list.findIndex(e => e.name === editingEventName), old = idx >= 0 ? list[idx] : {};
     const obj = { ...old, name, weight: safeNum(document.getElementById("evWeight").value, 2, 0.1), desc: document.getElementById("evDesc").value.trim() };
     if (idx >= 0) list[idx] = obj; else list.push(obj);
   } else {
-    if (list.some(e => e.name === name)) return alert(`事件类型【${name}】已存在，请点击列表卡片编辑。`);
+    if (list.some(e => e.name === name)) return studioAlert(`事件类型【${name}】已存在，请点击列表卡片编辑。`);
     list.push({ name, weight: safeNum(document.getElementById("evWeight").value, 2, 0.1), desc: document.getElementById("evDesc").value.trim() });
   }
   clearEventForm(true); markPackDirty(); renderZonesAndEvents();
@@ -7602,6 +9076,7 @@ function renderZonesAndEvents() {
     }, () => {
       if (isFormDirty("zone") && editingZoneName !== z.name && !confirm(`切换到「${z.name}」将覆盖未提交输入，是否继续？`)) return;
       editingZoneName = z.name; document.getElementById("zoneName").value = z.name || ""; document.getElementById("zoneAttr").value = z.attr || "";
+      fillZoneRoomFields(z);
       document.getElementById("zoneTags").value = (z.tags || []).join(","); document.getElementById("zoneWeight").value = safeNum(z.weight, 2, 0.1);
       const nl = document.getElementById("zoneNoiseLevel"); if (nl) nl.value = z.noise_level || "normal";
       const im = document.getElementById("zoneImageRef"); if (im) im.value = z.image_ref || "";
@@ -7625,7 +9100,7 @@ function renderZonesAndEvents() {
 
 function addFestival() {
   const d = document.getElementById("festDate").value.trim(), n = document.getElementById("festName").value.trim();
-  if (!isValidMonthDay(d)) return alert("节日日期必须为 MM-DD"); if (!n) return alert("请输入节日名称");
+  if (!isValidMonthDay(d)) return studioAlert("节日日期必须为 MM-DD"); if (!n) return studioAlert("请输入节日名称");
   pack.world_config.festivals[d] = { name: n, foods: [...new Set(safeStrArr(document.getElementById("festFoods").value))] };
   clearFestForm(); markPackDirty(); renderFestivals();
 }
@@ -7720,7 +9195,7 @@ function loadRosterIntoForm(r) {
 }
 function addOrUpdateRoster() {
   ensureRosterTrackingControls();
-  const name = document.getElementById("rName").value.trim(); if (!name) return alert("请输入人物名");
+  const name = document.getElementById("rName").value.trim(); if (!name) return studioAlert("请输入人物名");
   const list = pack.world_config.roster, oldObj = editingRosterName ? list.find(x => x.name === editingRosterName) : null;
   const obj = {
     ...(oldObj || {}), name,
@@ -7732,26 +9207,50 @@ function addOrUpdateRoster() {
     track_away: Boolean(document.getElementById("rTrackAway")?.checked)
   };
   if (editingRosterName) {
-    if (name !== editingRosterName && list.some(x => x.name === name)) return alert(`人物【${name}】已存在！`);
+    if (name !== editingRosterName && list.some(x => x.name === name)) return studioAlert(`人物【${name}】已存在！`);
     const idx = list.findIndex(x => x.name === editingRosterName); if (idx >= 0) list[idx] = obj; else list.push(obj);
     if (name !== editingRosterName) cleanupMutexRulesForRosterChange(editingRosterName, name);
   } else {
-    if (list.some(x => x.name === name)) return alert(`人物【${name}】已存在，请点击列表卡片编辑！`);
+    if (list.some(x => x.name === name)) return studioAlert(`人物【${name}】已存在，请点击列表卡片编辑！`);
     list.push(obj);
   }
   setFormDirty("roster", false); markPackDirty(); clearRosterSelection(true); renderRosterAndDict(); validateWorld();
   if (!hostConnected) renderOverview();
 }
 
+function loadMutexIntoForm(rule, card, edit) {
+  if (editingMutexRule === rule) {
+    document.getElementById("mTarget").focus();
+    return;
+  }
+  clearMutexForm();
+  editingMutexRule = rule;
+  const target = document.getElementById("mTarget");
+  target.value = rule.target;
+  document.getElementById("mMutexWith").value = safeStrArr(rule.mutex_with).join(",");
+  document.getElementById("mNote").value = rule.note || "";
+  document.getElementById("mutexSaveButton").textContent = "保存规则修改";
+  document.getElementById("mutexCancelButton").hidden = false;
+  card.classList.add("mutex-card-editing");
+  edit.setAttribute("aria-pressed", "true");
+  target.focus();
+}
+
 function addMutex() {
   const target = document.getElementById("mTarget").value.trim(), mutex_with = [...new Set(safeStrArr(document.getElementById("mMutexWith").value).filter(x => x !== target))], note = document.getElementById("mNote").value.trim();
-  if (!target) return alert("请填写目标人物");
+  const error = document.getElementById("mutexFormError");
+  const fail = message => { error.textContent = message; };
+  if (!target) return fail("请填写目标人物。");
   const rSet = new Set((pack.world_config.roster || []).map(r => r.name));
-  if (!rSet.has(target)) return alert(`目标人物【${target}】不在 roster 中。`);
-  const bad = mutex_with.find(x => !rSet.has(x)); if (bad) return alert(`互斥对象【${bad}】不在 roster 中。`);
-  if (!mutex_with.length && !note) return alert("请填写互斥对象或说明");
-  if (pack.world_config.mutex_rules.some(m => m.target === target)) return alert(`目标人物【${target}】已有互斥规则。`);
-  pack.world_config.mutex_rules.push({ target, mutex_with, note });
+  if (!rSet.has(target)) return fail(`目标人物【${target}】不在人物池中。`);
+  const bad = mutex_with.find(x => !rSet.has(x));
+  if (bad) return fail(`互斥对象【${bad}】不在人物池中。`);
+  if (!mutex_with.length && !note) return fail("请填写互斥对象或说明。");
+  const rules = pack.world_config.mutex_rules;
+  if (editingMutexRule && !rules.includes(editingMutexRule)) return fail("原规则已变更，请重新选择。");
+  if (rules.some(rule => rule !== editingMutexRule && rule.target === target)) return fail(`目标人物【${target}】已有互斥规则。`);
+  if (editingMutexRule) Object.assign(editingMutexRule, { target, mutex_with, note });
+  else rules.push({ target, mutex_with, note });
   clearMutexForm(); markPackDirty(); renderRosterAndDict(); validateWorld();
 }
 
@@ -7768,55 +9267,68 @@ function loadCharDictIntoForm(c) {
   document.getElementById("cName").value = c.name || ""; document.getElementById("cAliases").value = (c.aliases || []).join(","); document.getElementById("cDesc").value = c.desc || "";
 }
 function addCharDict() {
-  const name = document.getElementById("cName").value.trim(); if (!name) return alert("请填写标准名");
+  const name = document.getElementById("cName").value.trim(); if (!name) return studioAlert("请填写标准名");
   const list = pack.characters_dict, oldObj = editingCharDictName ? list.find(x => x.name === editingCharDictName) : null;
   const obj = { ...(oldObj || {}), name, aliases: [...new Set(safeStrArr(document.getElementById("cAliases").value))], desc: document.getElementById("cDesc").value.trim() };
   if (editingCharDictName) {
-    if (name !== editingCharDictName && list.some(x => x.name === name)) return alert(`词条【${name}】已存在！`);
+    if (name !== editingCharDictName && list.some(x => x.name === name)) return studioAlert(`词条【${name}】已存在！`);
     const idx = list.findIndex(x => x.name === editingCharDictName); if (idx >= 0) list[idx] = obj; else list.push(obj);
   } else {
-    if (list.some(x => x.name === name)) return alert(`词条【${name}】已存在，请点击列表卡片编辑！`);
+    if (list.some(x => x.name === name)) return studioAlert(`词条【${name}】已存在，请点击列表卡片编辑！`);
     list.push(obj);
   }
   setFormDirty("charDict", false); markPackDirty(); clearCharDictSelection(true); renderRosterAndDict();
 }
 
-function studioPersonActions(entry, entries) {
+function studioPersonActions(entry, entries, field = "avatar_ref") {
   const editingPack = pack;
   const actions = document.createElement("div");
   actions.className = "studio-person-actions";
-  const ref = studioPersonRef(entry.name);
+  const chibi = field === "chibi_ref";
+  const portrait = field === "portrait_ref";
+  const title = chibi ? "Q 版小人" : portrait ? "全身立绘" : "头像";
+  const profile = studioPersonProfile(entry.name);
+  const ref = chibi ? profile.chibi_ref : portrait ? profile.portrait_ref : studioPersonRef(entry.name);
   const picker = document.createElement("input");
   picker.type = "file";
-  picker.accept = ".png,.jpg,.jpeg,.webp";
+  picker.accept = ".png,.jpg,.jpeg,.webp,.gif";
   picker.hidden = true;
   const upload = document.createElement("button");
   upload.type = "button";
-  upload.textContent = "↥";
-  upload.title = "上传头像";
-  upload.setAttribute("aria-label", "上传头像");
+  upload.textContent = chibi ? "Q↥" : portrait ? "立↥" : "↥";
+  upload.title = `上传${title}（12 MiB）`;
+  upload.setAttribute("aria-label", upload.title);
   upload.disabled = !hostConnected;
-  if (!hostConnected) upload.title = "连接宿主后可上传头像";
+  if (!hostConnected) upload.title = `连接宿主后可上传${title}`;
   upload.onclick = () => picker.click();
   const clear = document.createElement("button");
   clear.type = "button";
   clear.textContent = "⊘";
-  clear.title = "清除头像";
-  clear.setAttribute("aria-label", "清除头像");
+  clear.title = `清除${title}`;
+  clear.setAttribute("aria-label", clear.title);
   clear.disabled = !ref;
+  const statusEl = document.createElement("span");
+  statusEl.className = "hint";
+  statusEl.style.cssText = "font-size:11px;margin:0;white-space:nowrap;";
+  statusEl.hidden = true;
+  const setActionStatus = (msg, tone = "") => {
+    statusEl.hidden = !msg;
+    statusEl.style.color = tone === "err" ? "var(--danger)" : tone === "ok" ? "var(--ok)" : "var(--muted)";
+    statusEl.textContent = msg || "";
+  };
   const update = nextRef => {
     if (pack !== editingPack || !entries.includes(entry)) throw new Error("人物已变更，请重新选择。");
     for (const list of [pack.world_config.roster, pack.characters_dict]) {
       const person = list.find(row => row.name === entry.name);
       if (!person) continue;
-      if (nextRef) person.avatar_ref = nextRef;
-      else delete person.avatar_ref;
+      if (nextRef) person[field] = nextRef;
+      else delete person[field];
     }
     markPackDirty();
     renderRosterAndDict();
     renderStudioPeopleList();
     refreshStudioPresence(true);
-    showToast(nextRef ? "头像已更新，请保存世界包。" : "头像已清除，请保存世界包。", "ok");
+    showToast(`${title}已${nextRef ? "更新" : "清除"}，请保存世界包。`, "ok");
   };
   clear.onclick = () => update("");
   picker.onchange = async () => {
@@ -7824,17 +9336,31 @@ function studioPersonActions(entry, entries) {
     picker.value = "";
     if (!file) return;
     upload.disabled = clear.disabled = true;
+    setActionStatus(`准备${title}…`);
     try {
-      const blob = await prepareStudioImage(file, 384);
-      update(await uploadStudioImage(blob));
+      const blob = await prepareStudioImage(file);
+      const nextRef = await uploadStudioImage(blob, chibi ? "chibi" : portrait ? "portrait" : "avatar", ({ phase, percent }) => {
+        if (phase === "encoding") setActionStatus("编码中…");
+        else if (phase === "uploading") setActionStatus(`上传中 ${percent}%`);
+        else if (phase === "saving") setActionStatus("保存中…");
+        else if (phase === "done") setActionStatus("上传成功！", "ok");
+      });
+      update(nextRef);
     } catch (err) {
-      showToast(err.message || "头像上传失败。", "err");
+      const errMsg = err.message || `${title}上传失败。`;
+      setActionStatus(`失败：${errMsg}`, "err");
+      showToast(errMsg, "err");
     } finally {
       upload.disabled = !hostConnected;
       clear.disabled = !ref;
     }
   };
-  actions.append(upload, clear, picker);
+  actions.append(upload, clear, statusEl, picker);
+  if (chibi && ref) actions.prepend(studioPersonAvatar(entry.name, ref));
+  if (field === "avatar_ref") {
+    actions.append(studioPersonActions(entry, entries, "portrait_ref"));
+    actions.append(studioPersonActions(entry, entries, "chibi_ref"));
+  }
   return actions;
 }
 
@@ -7845,13 +9371,53 @@ function journalBadge(text, tone = "") {
   return badge;
 }
 
-function renderRosterAndDict() {
+let rosterBatchMode = false;
+
+function toggleRosterBatchMode() {
+  rosterBatchMode = !rosterBatchMode;
+  document.getElementById("rosterBatchToggle").setAttribute("aria-pressed", String(rosterBatchMode));
+  document.getElementById("rosterBatchBar").hidden = !rosterBatchMode;
+  renderRosterList();
+  if (!rosterBatchMode) document.getElementById("rosterBatchToggle").focus();
+}
+
+function updateRosterTracking(rows, checked) {
+  const changed = rows.filter(row => Boolean(row.track_away) !== checked);
+  if (!changed.length) return;
+  for (const row of changed) {
+    row.track_away = checked;
+    if (row.name === editingRosterName) document.getElementById("rTrackAway").checked = checked;
+  }
+  markPackDirty();
+  showToast("有未保存修改，可点「保存世界包」。", "info");
+  updateRosterBatchCount();
+}
+
+function updateRosterBatchCount() {
+  const roster = pack.world_config.roster || [];
+  const selected = roster.filter(row => row.track_away).length;
+  document.getElementById("rosterBatchCount").textContent = `已勾选 ${selected} / ${roster.length} 人`;
+}
+
+function setFilteredRosterTracking(checked) {
+  const rows = [];
+  for (const checkbox of document.querySelectorAll("#rosterList .roster-batch-check input")) {
+    if (checkbox.closest(".list-item").style.display === "none") continue;
+    checkbox.checked = checked;
+    rows.push(pack.world_config.roster[Number(checkbox.value)]);
+  }
+  updateRosterTracking(rows, checked);
+}
+
+function renderRosterList() {
   ensureRosterTrackingControls();
-  const rEl = document.getElementById("rosterList"); rEl.innerHTML = "";
+  const rEl = document.getElementById("rosterList");
+  const scrollTop = rEl.scrollTop;
+  rEl.replaceChildren();
   const tones = ["journal-indigo", "ok-tag", "warn-tag", "journal-rose"];
   (pack.world_config.roster || []).forEach((r, i) => {
     const oc = (r.only_cities && r.only_cities.length) ? `限定: ${r.only_cities.join(",")}` : "常驻住所";
-    const trk = r.track_away ? " ｜ 已开行程追踪" : "";
+    const trk = !rosterBatchMode && r.track_away ? " ｜ 已开行程追踪" : "";
     const pf = (r.transport_preferences && r.transport_preferences.length) ? ` ｜ 偏好: ${r.transport_preferences.join(",")}` : "";
     const group = r.group || "常驻";
     const badges = document.createElement("span"); badges.className = "journal-chips";
@@ -7860,14 +9426,35 @@ function renderRosterAndDict() {
     const card = makeListCard(r.name, `${oc}${trk}${pf}`, () => {
       if (editingRosterName === r.name) clearRosterSelection(true);
       pack.world_config.roster.splice(i, 1); cleanupMutexRulesForRosterChange(r.name, null); markPackDirty(); renderRosterAndDict(); validateWorld();
-    }, () => loadRosterIntoForm(r), studioPersonActions(r, pack.world_config.roster));
+    }, rosterBatchMode ? null : () => loadRosterIntoForm(r), studioPersonActions(r, pack.world_config.roster));
     const avatar = studioPersonAvatar(r.name, studioPersonRef(r.name));
     avatar.classList.add(tone);
     card.classList.add("journal-leading");
     card.prepend(avatar);
     card.append(badges);
+    if (rosterBatchMode) {
+      const label = document.createElement("label");
+      label.className = "roster-batch-check";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = i;
+      checkbox.checked = Boolean(r.track_away);
+      checkbox.setAttribute("aria-label", `${r.name}的行程追踪`);
+      checkbox.onchange = () => updateRosterTracking([r], checkbox.checked);
+      label.onclick = event => event.stopPropagation();
+      label.append(checkbox, "追踪行程");
+      card.prepend(label);
+    }
     rEl.append(card);
   });
+  filterRosterList(document.getElementById("rosterSearchInput").value);
+  rEl.scrollTop = scrollTop;
+  if (rosterBatchMode) updateRosterBatchCount();
+}
+
+function renderRosterAndDict() {
+  renderRosterList();
+  if (editingMutexRule && !(pack.world_config.mutex_rules || []).includes(editingMutexRule)) clearMutexForm();
   const mEl = document.getElementById("mutexList"); mEl.innerHTML = "";
   (pack.world_config.mutex_rules || []).forEach((m, i) => {
     const title = document.createElement("span"); title.className = "journal-chips";
@@ -7879,7 +9466,21 @@ function renderRosterAndDict() {
       separator.setAttribute("aria-label", "互斥");
       title.append(separator, ...m.mutex_with.map(person => journalBadge(person, "journal-rose")));
     } else title.append(journalBadge("隔离说明"));
-    mEl.appendChild(makeListCard(title, m.note || "", () => { pack.world_config.mutex_rules.splice(i, 1); markPackDirty(); renderRosterAndDict(); validateWorld(); }));
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.textContent = "编辑";
+    edit.setAttribute("aria-pressed", String(m === editingMutexRule));
+    const select = () => loadMutexIntoForm(m, card, edit);
+    const card = makeListCard(title, m.note || "", () => {
+      if (m === editingMutexRule) clearMutexForm();
+      pack.world_config.mutex_rules.splice(i, 1);
+      markPackDirty();
+      renderRosterAndDict();
+      validateWorld();
+    }, select, edit);
+    edit.onclick = event => { event.stopPropagation(); select(); };
+    card.classList.toggle("mutex-card-editing", m === editingMutexRule);
+    mEl.appendChild(card);
   });
   const cEl = document.getElementById("charDictList"); cEl.innerHTML = "";
   (pack.characters_dict || []).forEach((c, i) => {
@@ -7921,7 +9522,7 @@ function clearLoreSelection(skipConfirm = false) {
 }
 function addLore() {
   const name = (document.getElementById("lName")?.value || "").trim(), content = (document.getElementById("lContent")?.value || "").trim();
-  if (!name || !content) return alert("条目名和注入内容不能为空");
+  if (!name || !content) return studioAlert("条目名和注入内容不能为空");
   const list = pack.lore_entries, oldIdx = editingLoreId ? list.findIndex(x => x && x.id === editingLoreId) : -1, oldObj = oldIdx >= 0 ? list[oldIdx] : null;
   const rawKeys = document.getElementById("lKeys")?.value || "", rawSec = document.getElementById("lSecKeys")?.value || "";
   const keys = (editingLoreId && rawKeys === editingLoreOrigKeysStr) ? [...editingLoreOrigKeysArr] : safeStrArr(rawKeys);
@@ -8216,6 +9817,7 @@ function validateWorld(options = {}) {
 }
 
 function renderAll() {
+  if (!document.getElementById("zoneRoomSemantics")?.childElementCount) fillZoneRoomFields(null);
   const pm = pack.pack_meta || {};
   const outdoor = document.getElementById("residenceOutdoor");
   if (outdoor) outdoor.value = pm.residence_outdoor || "auto";
@@ -8318,8 +9920,8 @@ document.getElementById("fileInput")?.addEventListener("change", (ev) => {
     if (!canApplyImport()) return;
     try {
       const parsed = JSON.parse(e.target.result), err = validateFullPackStructure(parsed);
-      if (err) return alert(`导入失败：${err}`);
-      const merged = deepNormalizePack(parsed); if (!merged) return alert("导入失败：JSON 根结构无效。");
+      if (err) return studioAlert(`导入失败：${err}`);
+      const merged = deepNormalizePack(parsed); if (!merged) return studioAlert("导入失败：JSON 根结构无效。");
       const wizard = window.LivingWorldLoaderWizard;
       const layout = wizard?.chooseImportLayout ? await wizard.chooseImportLayout(merged) : "preserve";
       if (!layout) return;
@@ -8333,7 +9935,7 @@ document.getElementById("fileInput")?.addEventListener("change", (ev) => {
       clearCitySelection(true); clearZoneForm(true); clearEventForm(true); clearFestForm(); clearRosterSelection(true); clearMutexForm(); clearCharDictSelection(true); clearLoreSelection(true);
       markPackDirty(); renderAll(); fitAllCitiesInView(true); renderOverview(); validateWorld();
       showToast("已载入本地 JSON 到画布；请点「保存并应用世界包」写入服务器。", "ok");
-    } catch (err) { alert("导入 JSON 失败：" + err); }
+    } catch (err) { studioAlert("导入 JSON 失败：" + err); }
   };
   reader.readAsText(file, "utf-8"); ev.target.value = "";
 });
@@ -8342,7 +9944,7 @@ function exportPack() {
   if (window.LivingWorldStudioResidenceEngine) {
     window.LivingWorldStudioResidenceEngine.sanitizeDraft();
     const residenceCheck = window.LivingWorldStudioResidenceEngine.validateDraft();
-    if (!residenceCheck.ok) return alert(`住所导出已阻止：\n${residenceCheck.errors.join("\n")}`);
+    if (!residenceCheck.ok) return studioAlert(`住所导出已阻止：\n${residenceCheck.errors.join("\n")}`);
   }
   if (layoutPreviewPos) {
     if (confirm("当前有地区排布预览未应用，是否在导出前立即应用到草稿？\n（点【取消】将中止导出，方便你先核对）")) {
@@ -8364,7 +9966,7 @@ function exportPack() {
       return;
     }
   }
-  const res = validateWorld(); if (res.level === "error") return alert(`导出已阻止：\n${res.message}`);
+  const res = validateWorld(); if (res.level === "error") return studioAlert(`导出已阻止：\n${res.message}`);
   syncPackPosFromNodePos();
   const blob = new Blob([JSON.stringify(pack, null, 2)], { type: "application/json;charset=utf-8" });
   const url = URL.createObjectURL(blob), a = document.createElement("a");
@@ -8481,7 +10083,7 @@ const MOBILE_CARRIER_OPTIONS = [
   { value: "space_station", label: "空间站" },
   { value: "rv", label: "旅行房车" },
   { value: "train", label: "长途列车" },
-  { value: "carrier", label: "四层移动母舰" }
+  { value: "carrier", label: "移动基地" }
 ];
 
 const FIXED_CARRIER_OPTIONS = [
@@ -8534,6 +10136,12 @@ function getCarrierOptionsForSubject(subj) {
 function normalizeResidenceCarrier(value) {
   const key = String(value ?? "").trim().toLowerCase();
   switch (key) {
+    case "四层移动母舰":
+    case "4层移动母舰基地":
+    case "移动母舰基地":
+    case "移动基地":
+    case "mobile_base":
+    case "mothership": return "carrier";
     case "fantasy":
     case "octagon": return "tower";
     case "fuselage": return "airship";
@@ -8781,11 +10389,12 @@ window.generateResidenceFromBlueprint = function (blueprintId) {
     if (success) {
       if (window.LivingWorldFloorEditor && typeof window.LivingWorldFloorEditor.refresh === "function") {
         window.LivingWorldFloorEditor.refresh();
+        window.LivingWorldFloorEditor.previewRelayout(false);
+        window.LivingWorldFloorEditor.applyRelayout();
       }
       if (window.LivingWorldStudioResidenceEngine && typeof window.LivingWorldStudioResidenceEngine.refresh === "function") {
         window.LivingWorldStudioResidenceEngine.refresh();
       }
-      showToast(`已按「${blueprintId}」蓝图生成房间到 indoor_zones，请在楼层编辑器中排布。`, "ok");
       return true;
     }
   }
@@ -8837,6 +10446,7 @@ document.getElementById("cityMapStyle")?.addEventListener("change", () => window
 document.getElementById("residenceOutdoor")?.addEventListener("change", event => {
   pack.pack_meta.residence_outdoor = event.currentTarget.value;
   markPackDirty();
+  saveOfflineWorldDraft();
   window.LivingWorldFloorEditor?.refreshView?.();
 });
 let lastResidenceLight = "";
@@ -8852,7 +10462,8 @@ setInterval(() => {
   }
   if (!document.hidden && document.getElementById("feSvg")?.getClientRects().length) {
     const view = window.LivingWorldStudioMapEngine.getVisualState();
-    const nextLight = `${view.season}/${view.hour}/${view.theme}`;
+    const liveOutdoor = pack.pack_meta.residence_outdoor === "map_live" ? getResidenceMapScene().revision : "";
+    const nextLight = `${view.season}/${view.hour}/${view.theme}/${liveOutdoor}`;
     if (lastResidenceLight !== nextLight) {
       lastResidenceLight = nextLight;
       window.LivingWorldFloorEditor?.refreshView?.();

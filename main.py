@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import datetime as dt
 import hashlib
 import inspect
 import time
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -26,8 +27,10 @@ for _mod in ("astrbot.api.star", "astrbot.core.star.star_tools"):
     except Exception:
         continue
 
-from .daily_context_contract import validate_companion_context
+from .companion_snapshot_store import CompanionSnapshotStore
+from .daily_context_contract import API_FAMILY, API_VERSION, SCHEMA_VERSION, _hash, persona_scope_hash, validate_companion_context
 from .engine import LivingWorldEngine, clean_ai_city_choice
+from .schedule_ai_service import ScheduleAIService
 from .service import OpenWorldBridge
 
 try:
@@ -90,9 +93,14 @@ class LivingWorldPlugin(Star):
         self._last_umo = ""
         self._last_recent_msg = ""
         self._web_api_registered = False
+        self._companion_projection_cache: tuple[Any, tuple, float, dict[str, Any] | None, str] | None = None
+        self._companion_snapshot_store = CompanionSnapshotStore(self.data_dir)
+        self._companion_members_cache: tuple[Any, int, float, dict[str, Any]] | None = None
+        self.companion_snapshot_status = "尚未检查陪伴日程"
         self._memory_suggestion_capabilities: dict[int, Any] = {}
         self._memory_suggestion_timeout: float = 1.5
         self.open_world_bridge = OpenWorldBridge(self.engine)
+        self.schedule_ai = ScheduleAIService(self)
         self._register_web_api_once()
         logger.info(f"[astrbot_plugin_living_world] 给TA的世界 · 动态世界引擎已加载，数据目录：{self.data_dir}")
 
@@ -156,12 +164,14 @@ class LivingWorldPlugin(Star):
                     umo=self._last_umo,
                     recent_msg=self._last_recent_msg,
                 )
+                self.refresh_companion_context()
             self._daily_refresh_task = asyncio.create_task(self._daily_refresh_loop())
 
     async def terminate(self):
         async with self._lifecycle_lock:
             self._stopping = True
             await self._cancel_daily_refresh_task()
+            await self.schedule_ai.close()
             self.engine.flush_sessions(force=True)
 
     async def _cancel_daily_refresh_task(self) -> None:
@@ -187,6 +197,9 @@ class LivingWorldPlugin(Star):
                         umo=self._last_umo,
                         recent_msg=self._last_recent_msg,
                     )
+                    projection = self.refresh_companion_context()
+                    self.schedule_ai.request(self.engine.get_schedule_ready_snapshot(),
+                                             companion_active=self.companion_owns_schedule(projection))
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -215,7 +228,7 @@ class LivingWorldPlugin(Star):
     def today_sync_enabled(self) -> bool:
         return self.engine._cfg_bool("companion_bridge", "sync_companion_today", False)
 
-    def _active_companion_apis(self):
+    def _active_companion_apis(self, *, relationships: bool = False, diagnostics: list[str] | None = None):
         candidates = []
         lookup = getattr(self.context, "get_registered_star", None)
         if callable(lookup):
@@ -224,6 +237,7 @@ class LivingWorldPlugin(Star):
                     candidates.append(lookup(name))
                 except Exception:
                     continue
+        registered_count = len(candidates)
         lookup_all = getattr(self.context, "get_all_stars", None)
         if callable(lookup_all):
             try:
@@ -232,20 +246,38 @@ class LivingWorldPlugin(Star):
                 pass
 
         seen = set()
-        for entry in candidates:
-            if entry is None or not getattr(entry, "activated", True):
+        for index, entry in enumerate(candidates):
+            if entry is None:
+                continue
+            registered = index < registered_count
+            if not getattr(entry, "activated", True):
+                if registered and diagnostics is not None:
+                    diagnostics.append("陪伴插件未启用")
                 continue
             instance = getattr(entry, "star_cls", entry)
-            if instance is None or id(instance) in seen:
+            if instance is None:
+                if registered and diagnostics is not None:
+                    diagnostics.append("陪伴插件已注册，实例尚未加载")
+                continue
+            if id(instance) in seen:
                 continue
             seen.add(id(instance))
             api = getattr(instance, "extension_api", None)
             identify = getattr(api, "daily_context_identity", None)
             lifecycle = getattr(api, "bridge_lifecycle_status", None)
             if not callable(identify) or not callable(lifecycle):
+                if registered and diagnostics is not None:
+                    diagnostics.append("陪伴插件实例缺少日程桥接接口")
                 continue
             try:
                 if lifecycle().get("active") is not True:
+                    if diagnostics is not None:
+                        diagnostics.append("陪伴插件桥接尚未就绪")
+                    continue
+                if relationships:
+                    data = getattr(instance, "data", None)
+                    if isinstance(data, dict) and not getattr(instance, "enable_proactive_only_mode", False):
+                        yield api, data
                     continue
                 identity = identify()
                 if (
@@ -254,33 +286,212 @@ class LivingWorldPlugin(Star):
                     and isinstance(identity.get("timezone"), str)
                 ):
                     yield api, identity
+                elif diagnostics is not None:
+                    diagnostics.append("陪伴端未提供桥接身份，请检查陪伴端日程共享设置")
             except Exception:
+                if diagnostics is not None:
+                    diagnostics.append("读取陪伴桥接身份失败")
                 continue
+
+    def _companion_relationship_source(self) -> tuple[Any, dict] | None:
+        if not self.engine.enabled or self._stopping:
+            return None
+        if not self.engine._cfg_bool("companion_bridge", "companion_integration", True):
+            return None
+        return next(self._active_companion_apis(relationships=True), None)
+
+    def companion_relationship_linked(self) -> bool:
+        return self._companion_relationship_source() is not None
+
+    def companion_relationship_data(self, *, user_id: str | None = None) -> dict[str, Any] | None:
+        source = self._companion_relationship_source()
+        if source is None:
+            self._companion_members_cache = None
+            return None
+        api, data = source
+        now = time.monotonic()
+        cached = self._companion_members_cache
+        if cached and cached[0] is api and cached[1] == id(data) and now < cached[2]:
+            profiles = cached[3]
+        elif user_id is not None:
+            return self.engine.companion_member_profiles(data, user_id=user_id)
+        else:
+            profiles = self.engine.companion_member_profiles(data)
+            self._companion_members_cache = (api, id(data), now + 12.0, profiles)
+        if user_id is not None:
+            return {user_id: profiles[user_id]} if user_id in profiles else {}
+        return profiles
+
+    @staticmethod
+    def _resident_companion_plan(
+        api: Any, identity: dict[str, Any], date: str, sync: bool, now: dt.datetime, issues: list[str]
+    ) -> dict[str, Any] | None:
+        # 直接读已加载实例的数据。分段助手也会检查陪伴端日期，故只复用其时间计算方法。
+        peer = getattr(api, "_plugin", None)
+        data = getattr(peer, "data", None)
+        get_persona = getattr(peer, "_primary_persona_id", None)
+        get_starts = getattr(peer, "_normalized_plan_item_starts", None)
+        get_end = getattr(peer, "_plan_item_end_minutes", None)
+        if not isinstance(data, dict) or not all(map(callable, (get_persona, get_starts, get_end))):
+            issues.append("陪伴端内存日程接口尚未就绪")
+            return None
+        scope = identity["persona_scope_hash"]
+        if persona_scope_hash(str(get_persona() or "default")) != scope:
+            issues.append("内存日程字段校验未通过：persona_scope_hash")
+            return None
+        plan = data.get("daily_plan")
+        if not isinstance(plan, dict) or plan.get("date") != date:
+            issues.append(f"陪伴端内存没有 {date} 的日程")
+            return None
+        if plan.get("target_user_id") or str(plan.get("source") or "").startswith(("living_world", "world_")):
+            issues.append("内存日程字段校验未通过：daily_plan.source 或日程归属")
+            return None
+        if not isinstance(plan.get("items"), list) or not plan["items"]:
+            issues.append("内存日程字段校验未通过：daily_plan.items 为空或格式错误")
+            return None
+        raw_items = plan["items"]
+        timed_items = [(start, item) for start, item in zip(get_starts(raw_items), raw_items)
+                       if type(start) is int and isinstance(item, dict)]
+        items = []
+        for index, (start, item) in enumerate(timed_items):
+            ref = item.get("schedule_ref")
+            if (item.get("target_user_id") or item.get("subject_actor_id") not in (None, "", "bot_self")
+                    or item.get("actor_type") not in (None, "", "bot")
+                    or (isinstance(ref, dict) and ref.get("target_user_id"))):
+                continue
+            next_start = timed_items[index + 1][0] if index + 1 < len(timed_items) else None
+            items.append({
+                "source": "private_companion",
+                "start_minute": start,
+                "end_minute": get_end(start, item, next_start=next_start),
+                "status": item.get("lifecycle_status") or "planned",
+                "activity": item.get("activity") or item.get("title"),
+                **{field: item.get(field) for field in ("location", "description")},
+            })
+        if not items:
+            issues.append("内存日程字段校验未通过：daily_plan.items 无可共享的时段")
+            return None
+        captured = now.astimezone(dt.timezone.utc)
+        schedule = {"owner": "private_companion", "plan_date": date, "items": items}
+        return {
+            "api_family": API_FAMILY, "api_version": API_VERSION, "schema_version": SCHEMA_VERSION,
+            "owner": "private_companion", "persona_scope_hash": scope, "timezone": identity["timezone"],
+            "effective_date": now.date().isoformat(), "sync_today": sync, "schedule": schedule,
+            "revision": _hash(schedule), "captured_at": captured.isoformat(),
+            "stale_after": (captured + dt.timedelta(seconds=90)).isoformat(),
+        }
 
     def _get_active_companion_daily_context(self) -> dict[str, Any] | None:
         if not self.daily_context_bridge_enabled or not self.bridge_lifecycle_status()["active"]:
+            self.companion_snapshot_status = "世界插件未启用" if not self.bridge_lifecycle_status()["active"] else "世界侧未启用陪伴日程桥接"
             return None
-        for api, identity in self._active_companion_apis():
+        diagnostics: list[str] = []
+        world_day = self.engine.effective_day_key()
+        for api, identity in self._active_companion_apis(diagnostics=diagnostics):
             try:
                 scope = identity["persona_scope_hash"]
                 sync = self.today_sync_enabled and identity.get("sync_today") is True
                 if not sync and not self.engine._cfg_bool("companion_bridge", "enable_daily_context_bridge", False):
+                    diagnostics.append("陪伴端未开启今日同步，世界侧也未启用每日上下文桥接")
                     continue
-                # Only pass the flag to a peer that advertises support and opted in.
+                timezone_name = identity["timezone"]
+                now = dt.datetime.now(ZoneInfo(timezone_name))
+                today = now.date().isoformat()
+                yesterday = (now.date() - dt.timedelta(days=1)).isoformat()
+                previous_day = yesterday if world_day == yesterday else ""
+                stamp = (scope, timezone_name, today, world_day, sync)
+                read_at = time.monotonic()
+                cached = self._companion_projection_cache
+                if cached and cached[0] is api and cached[1] == stamp and read_at < cached[2]:
+                    if cached[3] is not None:
+                        self.companion_snapshot_status = cached[4]
+                        return cached[3]
+                    diagnostics.append(cached[4])
+                    continue
                 options = {"sync_today": True} if sync else {}
+                raw = None
+                issues: list[str] = []
+                try:
+                    raw = api.get_daily_context_v1(persona_scope=scope, **options)
+                except Exception:
+                    issues.append("调用陪伴端 v1 日程接口失败")
+                invalid: list[str] = []
                 projection = validate_companion_context(
-                    api.get_daily_context_v1(persona_scope=scope, **options),
+                    raw,
                     expected_scope=scope,
-                    expected_timezone=identity["timezone"],
+                    expected_timezone=timezone_name,
+                    previous_plan_date=previous_day,
+                    invalid=invalid,
                 )
-                if projection is not None and bool(projection.get("sync_today")) == sync:
+                if projection and projection["sync_today"] != sync:
+                    issues.append("字段校验未通过：sync_today")
+                    projection = None
+                if projection and projection["schedule"]["plan_date"] != world_day:
+                    issues.append(f"陪伴端接口日程日期与世界日 {world_day} 不一致")
+                    projection = None
+                if raw is not None and invalid:
+                    issues.append(f"字段校验未通过：{invalid[-1]}")
+                if projection and not projection["schedule"]["items"]:
+                    issues.append("字段校验未通过：schedule.items 无有效日程项")
+                    projection = None
+                status = "已同步陪伴日程"
+                if projection is None and world_day in (today, yesterday):
+                    try:
+                        memory_plan = self._resident_companion_plan(api, identity, world_day, sync, now, issues)
+                        invalid.clear()
+                        projection = validate_companion_context(
+                            memory_plan,
+                            expected_scope=scope,
+                            expected_timezone=timezone_name,
+                            previous_plan_date=previous_day,
+                            invalid=invalid,
+                        )
+                        if memory_plan is not None and invalid:
+                            issues.append(f"内存日程字段校验未通过：{invalid[-1]}")
+                        if projection and not projection["schedule"]["items"]:
+                            issues.append("内存日程字段校验未通过：schedule.items 无有效日程项")
+                            projection = None
+                    except Exception:
+                        issues.append("读取陪伴端内存日程失败")
+                    if projection:
+                        status = f"已读取陪伴端内存中的 {world_day} 日程"
+                if projection:
+                    self._companion_snapshot_store.save(world_day, projection)
+                elif world_day in (today, yesterday):
+                    projection = self._companion_snapshot_store.restore(world_day, scope, timezone_name, sync, now)
+                    if projection:
+                        status = f"陪伴端暂未提供有效日程，正在续用 {world_day} 历史快照"
+                max_age = 12.0
+                if projection is not None:
+                    max_age = min(max_age, (dt.datetime.fromisoformat(projection["stale_after"]) - now).total_seconds())
+                else:
+                    if raw is None:
+                        issues.append(f"陪伴端 {today} 未提供计划")
+                    issues.append(f"无可用的 {world_day} 世界日历史快照")
+                    status = "；".join(issues)
+                self._companion_projection_cache = (api, stamp, read_at + max_age, projection, status)
+                if projection is not None:
+                    self.companion_snapshot_status = status
                     return projection
+                diagnostics.append(status)
             except Exception:
+                diagnostics.append("陪伴桥接字段校验未通过：timezone 或身份信息")
                 continue
+        self.companion_snapshot_status = "；".join(dict.fromkeys(diagnostics)) or "未找到陪伴插件实例"
         return None
 
     def refresh_companion_context(self) -> dict[str, Any] | None:
-        return self._get_active_companion_daily_context()
+        projection = self._get_active_companion_daily_context()
+        if projection and self.companion_owns_schedule(projection):
+            self.engine.remember_companion_schedule(projection["schedule"])
+        return projection
+
+    def companion_owns_schedule(self, projection: dict[str, Any] | None) -> bool:
+        """判断已校验的陪伴快照是否接管当日展示。"""
+        return bool(projection and self.daily_context_bridge_enabled
+                    and projection["schedule"]["items"]
+                    and (projection.get("sync_today") is True or self.engine._cfg_bool(
+                        "companion_bridge", "consume_companion_schedule", False)))
 
     # ================= 记忆建议双向接口（第 7 项） =================
 
@@ -708,16 +919,25 @@ class LivingWorldPlugin(Star):
             uid = str(event.get_sender_id() or "")
             gid = str(event.get_group_id() or "")
             is_group = bool(gid)
-            nickname = group_name = ""
-            if is_group:
-                incoming = getattr(event, "message_obj", None)
-                raw = getattr(incoming, "raw_message", None)
-                raw = raw if isinstance(raw, dict) else {}
-                sender = raw.get("sender")
-                sender = sender if isinstance(sender, dict) else {}
-                member = getattr(incoming, "sender", None)
-                nickname = str(sender.get("card") or getattr(member, "nickname", "") or sender.get("nickname") or "").strip()
-                group_name = str(getattr(incoming, "group_name", "") or raw.get("group_name") or "").strip()
+            incoming = getattr(event, "message_obj", None)
+            raw = getattr(incoming, "raw_message", None)
+            raw = raw if isinstance(raw, dict) else {}
+            sender = raw.get("sender")
+            sender = sender if isinstance(sender, dict) else {}
+            member = getattr(incoming, "sender", None)
+            sender_name = await _event_str(event, "get_sender_name")
+            nickname = next(
+                (name for value in (
+                    sender.get("card"), getattr(member, "card", ""), sender.get("nickname"),
+                    sender_name, getattr(member, "nickname", ""),
+                ) if (name := str(value or "").strip()) and name != uid),
+                "",
+            )
+            group_name = (
+                str(getattr(incoming, "group_name", "") or raw.get("group_name") or "").strip()
+                if is_group
+                else ""
+            )
             contexts = getattr(req, "contexts", None) or []
 
             raw_prompt = getattr(req, "prompt", None)
@@ -744,6 +964,9 @@ class LivingWorldPlugin(Star):
                     f"{suggestion_lines}"
                 ).strip()
 
+            if not nickname and is_group:
+                peer = (self.companion_relationship_data(user_id=uid) or {}).get(uid, {})
+                nickname = peer.get("last_nickname", "")
             new_sys, new_prompt = self.engine.process_llm_request(
                 session_id=umo,
                 user_id=uid,
@@ -756,6 +979,7 @@ class LivingWorldPlugin(Star):
                 prompt_writable=prompt_writable,
                 nickname=nickname,
                 group_name=group_name,
+                companion_linked=companion_data is not None,
             )
             req.system_prompt = new_sys
             if prompt_writable:
@@ -841,6 +1065,9 @@ class LivingWorldPlugin(Star):
         async with self._daily_advance_lock:
             self.engine.ensure_today_state(force_reroll=True, advance_route=advance)
             state_ok, seed_ok = self.engine.last_save_status
+        projection = self.refresh_companion_context()
+        self.schedule_ai.request(self.engine.get_schedule_ready_snapshot(),
+                                 companion_active=self.companion_owns_schedule(projection))
         tip = "（已同步推进一次行程路线）" if advance else "（保持当前所在城市与行程进度）"
         save_warn = ""
         if not state_ok:

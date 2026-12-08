@@ -151,7 +151,7 @@
       { id: "rv", label: "旅行房车 · 移动住所", subject: "mobile_base" },
       { id: "train", label: "长途列车 · 移动住所", subject: "mobile_base" },
       { id: "airship", label: "梭形飞空艇 / 海船 · 移动住所", subject: "mobile_base" },
-      { id: "carrier", label: "四层移动母舰 · 移动住所", subject: "mobile_base" }
+      { id: "carrier", label: "移动基地", subject: "mobile_base" }
     ],
     q7_scope: [
       { id: "local_daily", label: "同城与近郊日常 · 当日往返悠闲生活", city_count: 3 },
@@ -759,11 +759,11 @@
     );
   }
 
-  function confirmOverwriteDraft(actionLabel) {
+  async function confirmOverwriteDraft(actionLabel) {
     if (!hasUnsavedDraftChanges()) return true;
     const dirtyForms = (typeof window.getDirtyFormNames === "function") ? window.getDirtyFormNames() : [];
     const extra = dirtyForms.length ? `\n未提交表单：${dirtyForms.join("、")}` : "";
-    return confirm(
+    return await window.studioConfirm(
       `检测到当前画布或表单有尚未保存的修改${extra}。\n\n` +
       `继续执行「${actionLabel}」将会替换当前世界并丢弃这些未保存草稿。\n` +
       `建议先点「取消」返回顶部保存世界包，或点「确定」直接覆盖草稿。`
@@ -812,8 +812,8 @@
         promptAskEl.style.display = "none";
         openWizard();
       };
-      promptAskEl.querySelector("#lwAskModernBtn").onclick = () => {
-        if (!confirmOverwriteDraft("载入现代都市日常体验")) return;
+      promptAskEl.querySelector("#lwAskModernBtn").onclick = async () => {
+        if (!await confirmOverwriteDraft("载入现代都市日常体验")) return;
         markWizardPrompted();
         promptAskEl.classList.remove("open");
         promptAskEl.style.display = "none";
@@ -1230,10 +1230,17 @@
       .map(t => ({ ...site(t.points), altitude: 0.18, coast: 0, river: 0, slope: 0 })) : [];
     if (biome === "normal") {
       const { columns, rows, values, seaLevel, coastDistance } = terrain;
-      const floodedAreas = [...(terrain.lakes || []).map(lake => lake.map(([x, y]) => [x * dims.w, y * dims.h])),
-        ...existing.filter(t => t && ["ocean", "lake"].includes(t.kind) && t.shape === "polygon" &&
-          Array.isArray(t.points) && t.points.length >= 3 && t.points.every(p =>
-            Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]))).map(t => t.points)];
+      const floodedAreas = [];
+      const lakePolygonPoints = window.LivingWorldTerrain.lakePolygonPoints;
+      for (const lake of Array.isArray(terrain.lakes) ? terrain.lakes : []) {
+        const points = lakePolygonPoints(lake);
+        if (points.length) floodedAreas.push(points.map(([x, y]) => [x * dims.w, y * dims.h]));
+      }
+      for (const feature of existing) {
+        if (!["ocean", "lake"].includes(feature?.kind) || feature.shape !== "polygon") continue;
+        const points = lakePolygonPoints(feature);
+        if (points.length) floodedAreas.push(points);
+      }
       for (let row = 3; row < rows - 3; row += 2) {
         for (let col = 3; col < columns - 3; col += 2) {
           const nx = col / (columns - 1), ny = row / (rows - 1);
@@ -2266,7 +2273,7 @@
     return {
       pack_meta: {
         name: ans.world_name || `${eraInfo.label.split("/")[0].trim()}世界`,
-        version: "1.0.0",
+        version: "1.1.0",
         author: "给TA的世界 · 向导构建",
         desc: `题材：${eraInfo.label}；地理：${ans.geography}；气候：${ans.climate}；载体：${ans.carrier}`,
         world_template: eraInfo.template_id,
@@ -2279,11 +2286,7 @@
         character_name: ans.character_name || ""
       },
       world_config: {
-        base_floors: [{ id: "f_1", name: "1层", level: 1, grid_cols: 16, grid_rows: 12, corridors: [{ id: "cor_1", label: "主走廊", x: 1, y: 5, w: 14, h: 2 }], entrance: { x: 1, y: 5, side: "left", label: "主入户大门" }, stairs: [] }],
-        indoor_zones: [
-          { id: "z_1", floor_id: "f_1", name: "客厅", attr: "喝茶聊天", tags: ["social"], weight: 3, w: 5, h: 4, layout: { x: 2, y: 1, w: 5, h: 4 }, door: { x: 4, y: 4, side: "bottom" } },
-          { id: "z_2", floor_id: "f_1", name: "静谧卧室", attr: "休整看书", tags: ["quiet"], noise_level: "quiet", weight: 3, w: 5, h: 4, layout: { x: 2, y: 7, w: 5, h: 4 }, door: { x: 4, y: 7, side: "top" } }
-        ],
+        ...presets.starterResidence(),
         cities,
         routes: [],
         world_terrains: [],
