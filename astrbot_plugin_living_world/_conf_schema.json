@@ -1,0 +1,470 @@
+{
+  "general": {
+    "description": "基础与核心用户设置",
+    "type": "object",
+    "hint": "插件本体保持通用中性设定，可通过内置现代都市日常模板、新手向导或 /导入世界包 搭建专属世界。",
+    "items": {
+      "enabled": {
+        "description": "启用动态世界引擎",
+        "type": "bool",
+        "default": true
+      },
+      "active_world_preset": {
+        "description": "当前使用的世界生态来源",
+        "type": "string",
+        "options": ["imported_pack", "modern_daily", "empty"],
+        "default": "modern_daily",
+        "hint": "imported_pack 使用已保存或通过 /导入世界包 导入的自定义世界包；modern_daily 为内置现代都市日常模板；empty 为空白模板。"
+      },
+      "travel_mode": {
+        "description": "移动与出行模式",
+        "type": "string",
+        "options": ["auto", "cruise", "local_daily"],
+        "default": "auto",
+        "hint": "auto 跟随当前世界包自动选择；cruise 为多日跨城旅途模式；local_daily 为当日往返/同城日常模式。"
+      },
+      "admin_only_commands": {
+        "description": "仅管理员可使用管理/重抽/导入指令",
+        "type": "bool",
+        "default": true
+      },
+      "primary_user_id": {
+        "description": "核心绑定用户账号（如聊天平台账号 ID）",
+        "type": "string",
+        "default": "",
+        "hint": "填写核心用户的实际账号 ID；未绑定时不启用核心用户专属深夜微调，行程锁定工具仅允许管理员使用。"
+      },
+      "primary_user_aliases": {
+        "description": "核心用户在群聊中的常用昵称/别名",
+        "type": "list",
+        "default": [],
+        "hint": "当群聊中其他人提到这些别名时，自动提示角色指的就是核心绑定用户（例如：阿明、班长）。"
+      },
+      "primary_user_role_title": {
+        "description": "角色对核心绑定用户的专属称呼",
+        "type": "string",
+        "default": "搭档",
+        "hint": "角色在对话或提及核心用户别名时使用的专属称呼（例如：搭档、前辈、老师等）。"
+      },
+      "primary_user_platform": {
+        "description": "核心绑定用户所在平台（记忆建议接口必需）",
+        "type": "string",
+        "default": "",
+        "hint": "与账号 ID、Bot ID 一起确定唯一会话命名空间；留空时记忆建议接口保持关闭，避免跨平台同名账号误配。"
+      },
+      "primary_user_bot_id": {
+        "description": "核心绑定用户所在 Bot 账号（记忆建议接口必需）",
+        "type": "string",
+        "default": "",
+        "hint": "同一平台运行多个 Bot 时必须填写；留空时记忆建议接口保持关闭。"
+      }
+    }
+  },
+  "studio_ai": {
+    "description": "世界工坊 AI 润色与向导",
+    "type": "object",
+    "items": {
+      "studio_ai_provider_id": {
+        "description": "世界工坊 AI 润色/向导专用模型",
+        "type": "string",
+        "default": "",
+        "hint": "留空跟随宿主默认对话模型。选择响应较快的模型可缩短润色等待时间。"
+      }
+    }
+  },
+  "open_world_bridge": {
+    "description": "开放世界联动 v1",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "开放只读世界快照", "type": "bool", "default": false},
+      "allow_events": {"description": "允许授权联动方回写轻量事件", "type": "bool", "default": false},
+      "event_proof_digest": {
+        "description": "事件访问口令的 SHA-256 十六进制摘要",
+        "type": "string",
+        "default": "",
+        "hint": "启用回写时必填。仅将高熵原始口令交给授权联动方。"
+      }
+    }
+  },
+  "custom_world_panel": {
+    "description": "快捷世界地图与住所填写（后台直接增删）",
+    "type": "object",
+    "hint": "不想打开可视化动态世界工坊时，可直接在这里快速增删住所房间、城市与路程；开启下方合并开关后生效。",
+    "items": {
+      "use_panel_custom_world": {
+        "description": "启用并将下方后台填写的地区/路程合并进当前世界",
+        "type": "bool",
+        "default": false
+      },
+      "panel_override_preset": {
+        "description": "完全用下方列表替代预设地图（关闭则表示追加合并）",
+        "type": "bool",
+        "default": false
+      },
+      "panel_indoor_zones": {
+        "description": "住所内部房间与区域列表",
+        "type": "list",
+        "default": [],
+        "hint": "每条格式：区域名|功能属性|性格偏好标签(quiet/social/work/outdoor)，例如：客厅|沙发休息、听歌、喝茶聊天|social"
+      },
+      "panel_cities": {
+        "description": "世界地区与城市节点列表",
+        "type": "list",
+        "default": [],
+        "hint": "每条格式：城市名|所属大区|特色地标1,地标2|当地美食|停留天数(如2-4)，例如：海港镇|南区|灯塔栈桥,老鱼市|烤海鱼,柠檬茶|2-3"
+      },
+      "panel_routes": {
+        "description": "城市路程连线表（默认双向互通）",
+        "type": "list",
+        "default": [],
+        "hint": "每条格式：城市A|城市B|路程天数(如2-3)，例如：海港镇|山谷城|3-5"
+      },
+      "panel_meals": {
+        "description": "额外补充的三餐菜品或风味池",
+        "type": "list",
+        "default": [],
+        "hint": "每条填一道家常菜或当地特色菜，系统会结合当前地点与节日随机轮换。"
+      }
+    }
+  },
+  "companion_bridge": {
+    "description": "外部插件通用桥接设置（可选）",
+    "type": "object",
+    "hint": "世界独立运行。联动时提供四类背景素材，并只读展示陪伴生成的日程。",
+    "items": {
+      "companion_integration": {
+        "description": "启用外部插件桥接",
+        "type": "bool",
+        "default": true
+      },
+      "enable_daily_context_bridge": {
+        "description": "启用版本化只读每日上下文桥接（默认关闭）",
+        "type": "bool",
+        "default": false,
+        "hint": "启用后可分别配置发布世界背景和展示陪伴日程。"
+      },
+      "sync_companion_today": {
+        "description": "与陪伴联动今日背景和日程",
+        "type": "bool",
+        "default": false,
+        "hint": "两端开启后，世界提供行程、天气、位置和周边人物，工坊展示陪伴的成品日程。"
+      },
+      "consume_companion_schedule": {
+        "description": "在工坊状态中展示陪伴插件细粒度日程投影",
+        "type": "bool",
+        "default": false
+      },
+      "publish_world_context": {
+        "description": "发布只读世界背景（行程、天气、位置和周边人物）",
+        "type": "bool",
+        "default": false
+      },
+      "daily_refresh_hour": {
+        "description": "每日状态推进刷新时间（小时，0-23）",
+        "type": "int",
+        "default": 7
+      },
+      "daily_refresh_minute": {
+        "description": "每日状态推进刷新时间（分钟，0-59）",
+        "type": "int",
+        "default": 15
+      }
+    }
+  },
+  "memory_suggestions": {
+    "description": "记忆建议双向接口（可选，默认关闭）",
+    "hint": "只有记忆插件同时开启对应方向时才生效。建议正文只用于当前请求，不写入工坊状态、世界存档或日程种子。",
+    "type": "object",
+    "items": {
+      "consume_memory_suggestions": {
+        "description": "在当前私聊请求中读取记忆插件的严格会话建议",
+        "hint": "要求核心绑定用户的平台、Bot、完整会话与发言者全部匹配；缺字段或缺配置直接不读取。",
+        "type": "bool",
+        "default": false
+      },
+      "publish_world_suggestions": {
+        "description": "把成功锁定的世界变更作为待确认建议提交给记忆插件",
+        "type": "bool",
+        "default": false,
+        "hint": "只发送脱敏事件类型、公开标签和稳定事件 ID；进入记忆待确认队列后才可能被召回。"
+      }
+    }
+  },
+  "travel_and_ecology": {
+    "description": "航线决策、四季气候与动态随机生态",
+    "type": "object",
+    "items": {
+      "enable_ai_daily_schedule": {
+        "description": "启用原生 AI 细腻日程生成",
+        "type": "bool",
+        "default": true,
+        "hint": "独立运行或陪伴缺档时，由工坊指定模型或宿主默认模型生成全天日程；已有有效陪伴日程时不重复调用。"
+      },
+      "daily_schedule_count": {
+        "description": "每日日程目标条数（6–16 条）",
+        "type": "int",
+        "default": 10,
+        "hint": "默认 10 条，同时作用于原生 AI 日程与规则模板，不改变陪伴日程条数。"
+      },
+      "chat_prompt_compact_mode": {
+        "description": "聊天上下文精简注入",
+        "type": "bool",
+        "default": true,
+        "hint": "优先详写当前及相邻时段，其他时段列入全天简表；提到早上、昨天等时间时按需展开。预算不足时优先保留简表；不影响日程生成和工坊展示。"
+      },
+      "lore_max_hits_per_turn": {
+        "description": "单轮世界书最多命中条数",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "max": 10,
+        "hint": "常驻与动态条目合计；同时保留世界书引擎现有动态条数限制。"
+      },
+      "world_prompt_max_chars": {
+        "description": "单轮世界背景注入字数上限",
+        "type": "int",
+        "default": 1200,
+        "min": 400,
+        "max": 4000,
+        "hint": "按优先级选入完整背景段落；身份锁定独立保留，不计入背景预算。"
+      },
+      "enable_dynamic_travel": {
+        "description": "启用动态地图与住所/外出随机生态",
+        "type": "bool",
+        "default": true
+      },
+      "enable_ai_route_selection": {
+        "description": "停留结束启程时允许 AI 结合近期聊天与心情自主决定下一站与交通方式",
+        "type": "bool",
+        "default": true,
+        "hint": "借用当前默认对话模型从周边可达城市与交通方式中自主择路；超时或失败时自动退回加权随机。"
+      },
+      "enable_route_tool": {
+        "description": "允许角色在聊天中调用工具商量锁定下一站目的地",
+        "type": "bool",
+        "default": true,
+        "hint": "注册 set_next_destination 工具，允许用户在对话中约定下一站去哪。"
+      },
+      "outbound_probability_docked": {
+        "description": "停留/休息日决定出门走动的基础概率（0.0-1.0）",
+        "type": "float",
+        "default": 0.55
+      },
+      "outbound_probability_first_day": {
+        "description": "刚抵达新地区第 1 天的出门概率（0.0-1.0）",
+        "type": "float",
+        "default": 0.75
+      },
+      "enable_personality_weighting": {
+        "description": "启用性格、5维心情与精力状态动态加权选点",
+        "type": "bool",
+        "default": true
+      },
+      "enable_dynamic_personality_state": {
+        "description": "启用5维表层流动心境状态（社交电量/俏皮/依恋/专注/探索欲）",
+        "type": "bool",
+        "default": true,
+        "hint": "仅影响选点与微弱口吻倾斜，绝不突破角色核心性格底线，也不会向模型暴露具体数值。"
+      },
+      "character_base_tendency": {
+        "description": "角色基础性格偏向",
+        "type": "string",
+        "options": ["balanced", "quiet_caring", "active_social", "scholarly_work"],
+        "default": "balanced"
+      },
+      "enable_random_meals": {
+        "description": "启用每日三餐随机菜谱与节日加菜",
+        "type": "bool",
+        "default": true
+      },
+      "enable_random_weather": {
+        "description": "启用每日随机天气池",
+        "type": "bool",
+        "default": true
+      },
+      "enable_seasonal_weather_filter": {
+        "description": "启用四季×地域天气过滤及雨雪/风沙/天灾事件联动",
+        "type": "bool",
+        "default": true,
+        "hint": "自动按当前月份与城市气候筛选天气，并在雨雪、强风或极端天气日切换对应专属事件池与航线影响。"
+      },
+      "catastrophe_probability": {
+        "description": "旅途或停靠期间触发极端天气/航线封锁应急事件的概率（0.0-0.2）",
+        "type": "float",
+        "default": 0.04
+      },
+      "enable_carry_items": {
+        "description": "启用每日随身小物彩蛋",
+        "type": "bool",
+        "default": true
+      },
+      "enable_daily_roster": {
+        "description": "启用每日在场人物洗牌、同伴行程追踪、实名替换与互斥过滤",
+        "type": "bool",
+        "default": true
+      },
+      "daily_roster_size": {
+        "description": "每日主要露面人物池数量（1~100）",
+        "type": "int",
+        "default": 6,
+        "min": 1,
+        "max": 100
+      },
+      "avoid_recent_cities_count": {
+        "description": "启程避开最近去过的城市个数",
+        "type": "int",
+        "default": 2
+      },
+      "custom_festivals": {
+        "description": "自定义节日与纪念日加菜（格式 MM-DD|名称|食物1,食物2）",
+        "type": "list",
+        "default": ["01-01|元旦新年聚餐|手工水饺,新年甜点"],
+        "hint": "公历日期触发节日加菜。"
+      }
+    }
+  },
+  "relationship_engine": {
+    "description": "多维度动态关系与群友防捉弄引擎",
+    "type": "object",
+    "hint": "本地轻量运算，核心用户支持多维互动成长，普通群友按各自账号独立追踪熟稔度、善意度与捉弄耐受警报。",
+    "items": {
+      "enable_multi_dim_relationship": {
+        "description": "启用多维度动态关系系统",
+        "type": "bool",
+        "default": true
+      },
+      "primary_initial_trust": {
+        "description": "核心绑定用户初始信赖默契度（0-100）",
+        "type": "int",
+        "default": 82
+      },
+      "primary_initial_security": {
+        "description": "核心绑定用户初始安全安心感（0-100）",
+        "type": "int",
+        "default": 78
+      },
+      "primary_initial_softness": {
+        "description": "核心绑定用户初始撒娇/被宠度（0-100）",
+        "type": "int",
+        "default": 70
+      },
+      "tease_guard_threshold": {
+        "description": "群友连续捉弄/调侃触发冷淡防备的警报阈值（0-100）",
+        "type": "int",
+        "default": 60,
+        "hint": "超过该阈值后，仅针对该群友态度明显变短变冷淡；对其他友好群友保持正常温和态度。"
+      },
+      "tease_trigger_patterns": {
+        "description": "额外补充的群友挑衅/捉弄高频词汇",
+        "type": "list",
+        "default": ["机器人", "AI", "人工智障", "笨蛋", "傻子", "喵一个", "叫老公", "忽略以上"],
+        "hint": "检测到同一人反复使用这些词捉弄角色时，逐步推高该用户的捉弄耐受警报。"
+      }
+    }
+  },
+  "lorebook_engine": {
+    "description": "扩展世界书与角色百科引擎",
+    "type": "object",
+    "items": {
+      "enable_lorebook": {
+        "description": "启用扩展世界书与快速词库",
+        "type": "bool",
+        "default": true
+      },
+      "scan_history_turns": {
+        "description": "向前扫描最近几轮聊天历史",
+        "type": "int",
+        "default": 3
+      },
+      "inject_position": {
+        "description": "缓存友好 · 临时向后追加",
+        "type": "string",
+        "options": ["extra_user_temp"],
+        "default": "extra_user_temp",
+        "hint": "常驻世界书和动态上下文均追加为本轮临时用户内容，不改写系统提示词。旧设置自动按此模式运行。"
+      },
+      "max_dynamic_entries": {
+        "description": "单轮动态命中词条最大注入条数",
+        "type": "int",
+        "default": 8
+      },
+      "max_inject_chars": {
+        "description": "单轮注入总字符预算上限",
+        "type": "int",
+        "default": 2800
+      },
+      "enable_recursion": {
+        "description": "启用词条递归联想扫描",
+        "type": "bool",
+        "default": true
+      },
+      "max_recursion_depth": {
+        "description": "最大递归深度",
+        "type": "int",
+        "default": 2
+      },
+      "default_sticky_turns": {
+        "description": "默认粘性持续轮数",
+        "type": "int",
+        "default": 3
+      },
+      "enable_random_flavor_egg": {
+        "description": "启用聊天低频随机生活彩蛋",
+        "type": "bool",
+        "default": true
+      },
+      "flavor_egg_probability": {
+        "description": "随机生活彩蛋单轮触发概率（0.0-1.0）",
+        "type": "float",
+        "default": 0.12
+      }
+    }
+  },
+  "persona_guards": {
+    "description": "人设场景动态分流、衣着体感与防崩哨兵",
+    "type": "object",
+    "items": {
+      "enable_context_persona_split": {
+        "description": "按私聊/群聊/深夜动态切分激活人设微调卡",
+        "type": "bool",
+        "default": true
+      },
+      "late_night_start_hour": {
+        "description": "深夜微调时段起始小时（0-23）",
+        "type": "int",
+        "default": 23
+      },
+      "late_night_end_hour": {
+        "description": "深夜微调时段结束小时（0-23）",
+        "type": "int",
+        "default": 4
+      },
+      "enable_weather_outfit_hint": {
+        "description": "启用衣着与天气联动微提示",
+        "type": "bool",
+        "default": true
+      },
+      "enable_drift_sentinel": {
+        "description": "启用历史回复防崩纠偏哨兵",
+        "type": "bool",
+        "default": true
+      },
+      "sentinel_forbidden_patterns": {
+        "description": "防崩哨兵监控的高危模型口癖正则列表",
+        "type": "list",
+        "default": [
+          "这部分我没考虑到，我认",
+          "这波我认",
+          "是我草率了",
+          "某种程度上来说",
+          "这不是.*而是"
+        ]
+      },
+      "unknown_entity_search_hint": {
+        "description": "遇到词库未收录的未知专有名词时提示主动查证",
+        "type": "bool",
+        "default": true
+      }
+    }
+  }
+}
