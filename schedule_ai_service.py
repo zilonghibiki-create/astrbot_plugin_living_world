@@ -12,6 +12,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from . import npc_schedule_service as npc
 from . import room_semantics as rooms_api
 from .daily_context_contract import NAMED_COMPANION_GUIDANCE
 
@@ -60,6 +61,21 @@ def _build_context(engine, state: dict[str, Any]) -> dict[str, Any]:
         "移动基地停靠" if trip.get("status") == "docked" and state.get("travel_subject") == "mobile_base"
         else "常驻城市或住所"
     )
+    schedules = engine.npc_schedules_for(state)
+    profiles = {row["name"]: row for row in wc.get("roster", [])}
+    npc_context = []
+    for person, plan in schedules.items():
+        if person in mutex.get(name, set()):
+            continue
+        line = {"name": person, **{field: str(profiles.get(person, {}).get(field) or "")[:26]
+                                   for field in ("personality", "hobbies", "speech_style")
+                                   if profiles.get(person, {}).get(field)},
+                "periods": [[slot["start"], slot["location"][:32], slot["activity"][:24]]
+                            for slot in plan if slot["room_name"] or slot["building_name"]]}
+        if line["periods"]:
+            npc_context.append(line)
+        if len(npc_context) == 6:
+            break
     return {
         "date": state["date"], "base": base, "character": name, "persona": persona[:4],
         "persona_notes": {field: str(meta[field])[:400] for field in ("character_desc", "character_personality", "personality", "persona") if meta.get(field)},
@@ -78,8 +94,8 @@ def _build_context(engine, state: dict[str, Any]) -> dict[str, Any]:
                          for row in (yesterday.get("daily_schedule") or [])[:16]],
             "ledger": state.get("yesterday_ledger_summary"), "outbound": state.get("yesterday_outbound_note")},
         "rooms": rooms, "room_summary": rooms_api.room_summary(rooms), "sleep_room": bedroom,
-        "companions": sorted(present), "known_people": people,
-        "在场人物（地点 → 姓名）": engine.presence_summary(state, bedroom.get("name") if bedroom else ""),
+        "companions": [row["name"] for row in npc_context], "known_people": people,
+        "npc_schedules": schedules, "今日人物（时段起点、所在地点、活动）": npc_context,
         "mutex_pairs": sorted({tuple(sorted((left, right))) for left, others in mutex.items() for right in others}),
     }
 
@@ -184,6 +200,13 @@ def _validate_schedule(raw: str, count: int, context: dict[str, Any]) -> list[di
                 raise ValueError("室内地点未绑定房间")
             if room:
                 location = f"{context['base']} · {room['name']}"
+        if "npc_schedules" in context:
+            for person in present - {context["character"]}:
+                plan = context["npc_schedules"].get(person, [])
+                times_to_check = [start, *(boundary for boundary, _ in npc.PERIODS if start < boundary < end)]
+                if any(not (current := npc.resolve_npc_slot_at(plan, moment)) or
+                       not npc.same_place(current, location, (room or {}).get("id")) for moment in times_to_check):
+                    raise ValueError("同伴未在该时段同地出现")
         slots.append({"start": start, "end": end, "area": location, "location": location,
                       "title": title, "desc": detail, "detail": detail, "participants": participants,
                       "source": "indoor" if room else "world_ai",
@@ -271,11 +294,15 @@ class ScheduleAIService:
                                 "地点与正文只写 sleep_room（无卧室则写住所）；其他室内时段填真实房间及匹配地点，室外房间字段留空。"
                                 "不要在非睡眠段描写睡眠行为。只用今日在场同伴，participants 写同段出场同伴的原名（独处留空）。"
                                 "互斥对绝不能同段同框，也不要同时写进地点、标题或正文。不要擅入他人专属房间。"
+                                "写偶遇、交接或结伴时，从对应时段实际在同一地点的今日人物中选取，言行、话题和语气贴合性格、爱好与语风；"
+                                "跨时段时也必须全程同地；无合适对象就写独处。夜间段跨午夜至 06:00。"
                                 "三餐、天气、衣物与预算以资料为准，在途不要提前抵达。若有昨日未完成的小事，可自然接续。"
                                  "每段用一至两句具体动作、可感知的细节或自然过渡，避免套话与重复，不编造重大事件。\n"
                                  + NAMED_COMPANION_GUIDANCE + "\n"
                                  + json.dumps({field: value for field, value in context.items()
-                                               if field not in {"companions", "known_people", "mutex_pairs"}}, ensure_ascii=False)),
+                                               if field not in {"companions", "known_people", "npc_schedules", "mutex_pairs"}}
+                                               | {"硬互斥人名对": [(a, b) for a, b in context["mutex_pairs"]
+                                                                    if {a, b} <= set(context["companions"])]}, ensure_ascii=False)),
                     )
                     result = _validate_schedule(getattr(response, "completion_text", response), count, context)
         except Exception as exc:

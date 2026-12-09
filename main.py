@@ -124,6 +124,14 @@ class LivingWorldPlugin(Star):
         return self.open_world_bridge.submit(event, proof=proof)
 
     def _build_world_context(self, identity: dict[str, Any] | None) -> dict[str, Any] | None:
+        """按原有授权发布只读背景；人物位置由引擎按世界时钟即时投影。
+
+        Args:
+            identity: 已接入的陪伴身份；未接入时为空。
+
+        Returns:
+            当前只读世界背景，或未授权时返回 None。
+        """
         if not identity or not self.bridge_lifecycle_status()["active"] or not self.daily_context_bridge_enabled:
             return None
         sync = self.today_sync_enabled and identity.get("sync_today") is True
@@ -944,7 +952,9 @@ class LivingWorldPlugin(Star):
             prompt_writable = isinstance(raw_prompt, str)
             cur_prompt = raw_prompt if prompt_writable else ""
             raw_system = getattr(req, "system_prompt", "")
-            if raw_system is not None and not isinstance(raw_system, str):
+            if raw_system is None:
+                raw_system = ""
+            elif not isinstance(raw_system, str):
                 return
 
             memory_suggestions = await self._fetch_memory_suggestions(event, msg)
@@ -974,12 +984,12 @@ class LivingWorldPlugin(Star):
                 is_group=is_group,
                 current_msg=msg,
                 contexts=contexts,
-                system_prompt=raw_system or "",
+                system_prompt=raw_system,
                 prompt=cur_prompt,
                 prompt_writable=prompt_writable,
                 nickname=nickname,
                 group_name=group_name,
-                companion_linked=companion_data is not None,
+                companion_linked=self.companion_relationship_linked(),
             )
             req.system_prompt = new_sys
             if prompt_writable:

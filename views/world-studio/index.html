@@ -18,11 +18,11 @@
 <script>
 (function () {
   try {
-    var cachedTheme = localStorage.getItem("lw_local_theme") || localStorage.getItem("lw_theme");
+    var cachedTheme = window.localStorage.getItem("lw_local_theme") || window.localStorage.getItem("lw_theme");
     if (cachedTheme === "dark" || cachedTheme === "light") {
       document.documentElement.setAttribute("data-theme", cachedTheme);
     }
-    var rawMeta = localStorage.getItem("lw_loader_cache_v1") || localStorage.getItem("lw_loader_cache");
+    var rawMeta = window.localStorage.getItem("lw_loader_cache_v1") || window.localStorage.getItem("lw_loader_cache");
     var ov = document.getElementById("lwLoadingOverlay");
     if (rawMeta && ov) {
       var info = JSON.parse(rawMeta);
@@ -509,6 +509,7 @@
               <button type="button" id="btnBorderMode" onclick="cycleWorldBorderMode()" title="切换国家疆域显示模式">🗺️ 国界：虚线</button>
               <button type="button" id="btnNationManager" onclick="openNationManager()" title="打开国家 / 势力管理抽屉">🏛️ 国家/势力</button>
               <button type="button" id="btnMapEditLock" class="warn-btn" onclick="toggleMapEditLock()">城市位置已锁定</button>
+              <details class="world-label-size"><summary>Aa 字号</summary><div class="world-label-size-pop"><label>国家名字号 <input type="range" min="60" max="220" value="100" data-world-label-size="nation" oninput="setWorldLabelScale('nation',this.value)"></label><label>地形名字号 <input type="range" min="60" max="220" value="100" data-world-label-size="terrain" oninput="setWorldLabelScale('terrain',this.value)"></label><label>城市名字号 <input type="range" min="60" max="220" value="100" data-world-label-size="city" oninput="setWorldLabelScale('city',this.value)"></label></div></details>
               <button type="button" id="btnExpandWorldMap" onclick="toggleWorldMapExpanded()">放大编辑</button>
               <button type="button" id="btnToggleWorldSidebar" aria-controls="worldMapSidebar" aria-expanded="false" onclick="toggleWorldSidebarCollapsed()">展开下方属性</button>
               <div class="terrain-toggle-slot" data-terrain-toggle="world"></div>
@@ -1172,7 +1173,7 @@
         <h3>
           <span id="rosterTitle">日程轮换人物池</span>
           <div class="toolbar">
-            <input id="rosterSearchInput" style="width:140px;" placeholder="🔍 搜索人物…" oninput="filterRosterList(this.value)" />
+            <input id="rosterSearchInput" style="width:140px;" placeholder="🔍 搜索人物…" oninput="filterRosterList()" />
             <button type="button" id="rosterBatchToggle" aria-pressed="false" aria-controls="rosterBatchBar" onclick="toggleRosterBatchMode()">☑️ 批量选择追踪</button>
             <button type="button" onclick="clearRosterSelection()">切回新建</button>
           </div>
@@ -1190,7 +1191,16 @@
         <div class="checks">
           <label class="lw-switch"><input type="checkbox" id="rTrackAway" /><span>模拟并追踪该人物外出行程</span></label>
         </div>
-        <button type="button" class="primary" style="margin-top:8px;" onclick="addOrUpdateRoster()">保存/更新人物</button>
+        <div class="row">
+          <div><label for="rPersonality">性格特点</label><input id="rPersonality" maxlength="200" /></div>
+          <div><label for="rHobbies">兴趣爱好</label><input id="rHobbies" maxlength="200" /></div>
+          <div><label for="rSpeechStyle">语言风格</label><input id="rSpeechStyle" maxlength="200" /></div>
+        </div>
+        <div class="toolbar" style="margin-top:8px;">
+          <button type="button" class="primary" onclick="addOrUpdateRoster()">保存/更新人物</button>
+          <button type="button" id="rosterPolishButton" onclick="polishRosterWithAI()" title="润色已有草稿并补全空白项">✨ AI 一键润色</button>
+          <span id="rosterPolishStatus" class="hint" role="status"></span>
+        </div>
         <div id="rosterBatchBar" class="toolbar" hidden>
           <span id="rosterBatchCount" class="hint" aria-live="polite"></span>
           <button type="button" onclick="setFilteredRosterTracking(true)">全选当前筛选</button>
@@ -1198,6 +1208,7 @@
           <button type="button" onclick="toggleRosterBatchMode()">完成批量选择</button>
         </div>
         <div id="rosterList" class="resizable-list" data-pref-key="rosterList" data-default-h="220" style="margin-top:10px;"></div>
+        <div id="rosterPager" class="studio-list-pager" aria-label="人物池分页"></div>
 
         <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;">
         <div class="row">
@@ -1323,7 +1334,15 @@
 
         <label>注入设定正文</label><textarea id="lContent" placeholder="命中时补充给模型的设定正文"></textarea>
         <button type="button" class="primary" style="margin-top:8px;" onclick="addLore()">保存/更新条目</button>
+        <div class="studio-list-pager">
+          <input type="search" id="loreSearchInput" aria-label="搜索世界书" placeholder="搜索世界书…" oninput="filterLoreList()" />
+          <select id="loreCategoryFilter" aria-label="条目分类" onchange="filterLoreList()">
+            <option value="">全部分类</option><option value="pinned">常驻</option>
+            <option value="triggered">关键词激活</option><option value="off">禁用</option>
+          </select>
+        </div>
         <div id="loreList" class="resizable-list" data-pref-key="loreList" data-default-h="240" style="margin-top:10px;"></div>
+        <div id="lorePager" class="studio-list-pager" aria-label="世界书分页"></div>
       </div>
 
       <div class="card">
@@ -1414,6 +1433,30 @@
 
 <script src="studio_dialogs.js"></script>
 <script src="/api/plugin/page/bridge-sdk.js"></script>
+<template id="feLabelControlsTemplate">
+  <button type="button" id="feLabelToggle" popovertarget="feLabelPopover">Aa 字号</button>
+  <section id="feLabelPopover" class="fe-label-popover" popover aria-label="分类字号">
+    <label class="fe-label-drag-toggle">
+      <input id="feAllowLabelDrag" type="checkbox" checked />
+      允许拖动文字位置
+    </label>
+    <div class="fe-label-scale-row">
+      <label for="feRoomLabelPercent">房间名字号</label>
+      <input id="feRoomLabelPercent" data-label-category="room" type="range" min="70" max="220" step="1" value="100" />
+      <output for="feRoomLabelPercent">100%</output>
+    </div>
+    <div class="fe-label-scale-row">
+      <label for="feCorridorLabelPercent">走廊名字号</label>
+      <input id="feCorridorLabelPercent" data-label-category="corridor" type="range" min="70" max="220" step="1" value="100" />
+      <output for="feCorridorLabelPercent">100%</output>
+    </div>
+    <div class="fe-label-scale-row">
+      <label for="feFurnitureLabelPercent">单房家具字号</label>
+      <input id="feFurnitureLabelPercent" data-label-category="furniture" type="range" min="70" max="220" step="1" value="100" />
+      <output for="feFurnitureLabelPercent">100%</output>
+    </div>
+  </section>
+</template>
 <template id="roomSemanticsFields">
   <label>房间功能<select></select></label>
   <label>专属归属<select><option value="public">公共空间</option><option value="protagonist">主角专属</option><option value="roster">指定常驻人物</option></select></label>
@@ -1432,6 +1475,10 @@
 <script src="world_map_file.js"></script>
 <script src="transport_ui.js"></script>
 <script src="page_io.js"></script>
+<script src="tab_city_sandbox.js"></script>
+<script src="tab_world_map.js"></script>
+<script src="tab_roster_lore.js"></script>
+<script src="tab_overview_config.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

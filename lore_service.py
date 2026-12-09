@@ -1350,6 +1350,7 @@ def run_lore_pipeline(
     system_prompt_existing: str = "",
     persist: bool = True,
     history_messages: list[str] | None = None,
+    max_hits_per_turn: int | None = None,
 ) -> dict[str, Any]:
     """四阶段管线：先匹配 -> 先留真实世界预算并选入完整条目 -> 仅从已选入条目递归 -> 仅对最终注入条目提交粘性/冷却。"""
     now_ts = time.time()
@@ -1593,6 +1594,9 @@ def run_lore_pipeline(
             _miss(e, eid, "resident", "duplicate_in_sys", "系统提示词已包含相同常驻内容")
             continue
         need = len(block) + (2 if selected_res else 0)
+        if max_hits_per_turn is not None and len(selected_res) >= max_hits_per_turn:
+            _miss(e, eid, "resident", "max_entries", f"超出单轮世界书总条数上限（{max_hits_per_turn} 条）")
+            continue
         if res_used + need > res_budget:
             _miss(e, eid, "resident", "budget", f"超出常驻字数预算（需 {need} 字，剩 {max(0, res_budget - res_used)} 字）")
             continue
@@ -1606,9 +1610,11 @@ def run_lore_pipeline(
         })
 
     res_text = "\n\n".join(selected_res)
+    if max_hits_per_turn is not None:
+        max_cnt = min(max_cnt, max_hits_per_turn - len(selected_res))
     rem_after_res = max(0, total_budget - ((len(res_text) + 2) if res_text else 0))
     dyn_budget = max(0, rem_after_res - header_len)
-    eco_block = select_whole_fn(core_eco_lines + extra_eco_lines, dyn_budget, sep="\n")
+    eco_block = select_whole_fn(core_eco_lines, dyn_budget, sep="\n")
     lore_dyn_budget = max(0, dyn_budget - ((len(eco_block) + 2) if eco_block else 0))
 
     selected_dyn_sections: list[str] = []
@@ -1732,6 +1738,12 @@ def run_lore_pipeline(
                 if _try_select(cand) and not _safe_bool(cand["entry"].get("prevent_recursion"), False):
                     next_src.append(str(cand["entry"].get("content") or "")[:600])
             cur_rec_sources = next_src
+
+    extra_budget = dyn_budget - len(eco_block) - used_dyn_chars
+    extra_budget -= (1 if eco_block else 0) + (2 if selected_dyn_sections else 0)
+    extra_eco = select_whole_fn(extra_eco_lines, extra_budget, sep="\n")
+    if extra_eco:
+        eco_block = f"{eco_block}\n{extra_eco}" if eco_block else extra_eco
 
     dirty = False
     if persist:

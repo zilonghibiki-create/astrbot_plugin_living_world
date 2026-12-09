@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import math
 from collections.abc import Mapping
 from typing import Any
 
 from . import lore_service as ls
 from .room_semantics import validate_room_fields
 from . import world_rules as wr
+
+ROSTER_TRAIT_LIMIT = 200
+ROSTER_TRAIT_FIELDS = ("personality", "hobbies", "speech_style")
+
+
+def normalize_roster_traits(row: Mapping[str, Any]) -> dict[str, str]:
+    """规范化人物池的可选人设字段。
+
+    Args:
+        row: 人物记录或润色结果。
+
+    Returns:
+        三个有长度限制的单行字符串，非字符串视作未填写。
+    """
+    return {
+        field: " ".join(value.split())[:ROSTER_TRAIT_LIMIT].rstrip() if isinstance(value := row.get(field), str) else ""
+        for field in ROSTER_TRAIT_FIELDS
+    }
+
 
 VALID_PAGE_SCOPES = frozenset({
     "world_map",
@@ -120,6 +140,34 @@ def check_furniture_inside_shape(room: Mapping[str, Any]) -> list[str]:
             if bad:
                 out_names.append(fname)
     return list(dict.fromkeys(out_names))
+
+
+def normalize_label_fields(raw: Mapping, *, include_defaults: bool = False) -> dict[str, float | None]:
+    fields = {}
+    for field, (minimum, maximum) in (("label_scale", (0.6, 2.4)), ("label_rx", (0.0, 1.0)), ("label_ry", (0.0, 1.0))):
+        value = raw.get(field)
+        try:
+            number = float(value) if isinstance(value, (int, float, str)) and not isinstance(value, bool) else math.nan
+        except (ValueError, OverflowError):
+            number = math.nan
+        if math.isfinite(number):
+            fields[field] = max(minimum, min(maximum, number))
+        elif include_defaults:
+            fields[field] = None
+    return fields
+
+
+def _export_label_defaults(items: Any, children: str | None = None) -> list:
+    # 显式空值用于重置；旧切片省略字段时仍按现有合并规则保留目标设置。
+    rows = copy.deepcopy(items or [])
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if children != "corridors":
+            row.update(normalize_label_fields(row, include_defaults=True))
+        if children and isinstance(row.get(children), list):
+            row[children] = _export_label_defaults(row[children])
+    return rows
 
 
 def _merge_corridors_list(old_list: Any, new_list: Any) -> list[dict[str, Any]]:
@@ -350,8 +398,8 @@ def export_page_slice(pack: Mapping[str, Any], page_scope: str, target_key: str 
             "travel_subject": meta.get("travel_subject", "mobile_base"),
             "carrier_type": meta.get("carrier_type", "apartment"),
             "base_name": meta.get("base_name", ""),
-            "base_floors": copy.deepcopy(wc.get("base_floors") or []),
-            "indoor_zones": copy.deepcopy(wc.get("indoor_zones") or []),
+            "base_floors": _export_label_defaults(wc.get("base_floors"), "corridors"),
+            "indoor_zones": _export_label_defaults(wc.get("indoor_zones"), "furniture"),
         }
     elif page_scope == "ecology_roster":
         data_out = {
@@ -367,7 +415,10 @@ def export_page_slice(pack: Mapping[str, Any], page_scope: str, target_key: str 
             "terrain_events": copy.deepcopy(wc.get("terrain_events") or {}),
             "weather_events": copy.deepcopy(wc.get("weather_events") or {}),
             "status_slots": copy.deepcopy(wc.get("status_slots") or []),
-            "roster": copy.deepcopy(wc.get("roster") or []),
+            "roster": [
+                {**copy.deepcopy(dict(row)), **normalize_roster_traits(row)}
+                for row in (wc.get("roster") or []) if isinstance(row, Mapping)
+            ],
             "mutex_rules": copy.deepcopy(wc.get("mutex_rules") or []),
             "forbidden_characters": copy.deepcopy(wc.get("forbidden_characters") or []),
         }
@@ -1361,16 +1412,19 @@ def apply_page_import_to_pack(
             r_map = {str(r.get("name")): i for i, r in enumerate(r_list) if r.get("name")}
             for r in inner["roster"]:
                 if isinstance(r, Mapping) and (rn := str(r.get("name") or "").strip()):
+                    traits = normalize_roster_traits(r)
                     if rn in r_map:
                         ex_r = r_list[r_map[rn]]
                         for k, v in r.items():
                             if k in {"only_cities", "tags", "transport_preferences"} and isinstance(v, list):
                                 ex_r[k] = list(dict.fromkeys(ls._safe_str_list(ex_r.get(k)) + ls._safe_str_list(v)))
+                            elif k in traits:
+                                ex_r[k] = traits[k]
                             else:
                                 ex_r[k] = copy.deepcopy(v)
                     else:
                         r_map[rn] = len(r_list)
-                        r_list.append(copy.deepcopy(dict(r)))
+                        r_list.append({**copy.deepcopy(dict(r)), **traits})
             wc["roster"] = r_list
         if isinstance(inner.get("mutex_rules"), list):
             m_list = [copy.deepcopy(dict(m)) for m in (wc.get("mutex_rules") or []) if isinstance(m, Mapping)]

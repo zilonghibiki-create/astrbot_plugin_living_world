@@ -206,6 +206,28 @@
         "default": 10,
         "hint": "默认 10 条，同时作用于原生 AI 日程与规则模板，不改变陪伴日程条数。"
       },
+      "chat_prompt_compact_mode": {
+        "description": "聊天上下文精简注入",
+        "type": "bool",
+        "default": true,
+        "hint": "优先详写当前及相邻时段，其他时段列入全天简表；提到早上、昨天等时间时按需展开。预算不足时优先保留简表；不影响日程生成和工坊展示。"
+      },
+      "lore_max_hits_per_turn": {
+        "description": "单轮世界书最多命中条数",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "max": 10,
+        "hint": "常驻与动态条目合计；同时保留世界书引擎现有动态条数限制。"
+      },
+      "world_prompt_max_chars": {
+        "description": "单轮世界背景注入字数上限",
+        "type": "int",
+        "default": 1200,
+        "min": 400,
+        "max": 4000,
+        "hint": "按优先级选入完整背景段落；身份锁定独立保留，不计入背景预算。"
+      },
       "enable_dynamic_travel": {
         "description": "启用动态地图与住所/外出随机生态",
         "type": "bool",

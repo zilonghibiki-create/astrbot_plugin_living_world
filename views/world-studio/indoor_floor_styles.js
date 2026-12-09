@@ -24,7 +24,7 @@
   const normalizeMaterial = value => Object.hasOwn(materials, value) ? value : "auto";
   let choice = "auto";
   let serial = 0;
-  try { choice = localStorage.getItem(preference) || "auto"; } catch (_) {}
+  try { choice = window.localStorage.getItem(preference) || "auto"; } catch (_) {}
 
   function add(parent, tag, attrs) {
     const node = document.createElementNS(parent.namespaceURI, tag);
@@ -450,7 +450,7 @@
     setChoice(value) {
       if (value !== "auto" && !Object.hasOwn(looks, value)) return;
       choice = value;
-      try { localStorage.setItem(preference, value); } catch (_) {}
+      try { window.localStorage.setItem(preference, value); } catch (_) {}
     }
   };
 })();

@@ -4,6 +4,23 @@
 
   const CELL = 34;
   const DEF_COLS = 16, DEF_ROWS = 12, MIN_COLS = 6, MAX_COLS = 64, MIN_ROWS = 4, MAX_ROWS = 48;
+  const labelPercents = { room: 100, corridor: 100, furniture: 100 };
+  function readLabelPreference(name) {
+    try { return window.localStorage.getItem(name); }
+    catch (_) { return null; }
+  }
+
+  function writeLabelPreference(name, value) {
+    try { window.localStorage.setItem(name, value); }
+    catch (_) {}
+  }
+
+  const labelDragPreference = "lw_floor_label_drag";
+  let allowLockedLabelDrag = readLabelPreference(labelDragPreference) !== "0";
+  const initializedLabelPercents = new Set();
+  const labelLimits = { label_scale: [.6, 2.4], label_rx: [0, 1], label_ry: [0, 1] };
+  const ROOM_DOOR_ARC_RADIUS = 13;
+  let redrawFloorLabels, floorLabelFrame;
   let layoutLocked = true;
   let lastEditableRoomClick = null;
   let floorInteractionBinding;
@@ -1682,34 +1699,369 @@
     return Array.from(String(line || "")).reduce((acc, c) => acc + estimateCharWidth(c, fontSize), 0);
   }
 
-  function wrapTwoLines(text, maxPx, fontSize) {
-    const s = String(text || "").trim();
-    if (!s || maxPx <= 14) return [];
-    const chars = Array.from(s);
-    const lines = [];
-    let cur = "", w = 0;
-    for (let i = 0; i < chars.length; i++) {
-      const ch = chars[i];
-      const cw = estimateCharWidth(ch, fontSize);
-      if (w + cw > maxPx && cur) {
-        lines.push(cur);
-        if (lines.length === 2) {
-          let lastArr = Array.from(lines[1]);
-          while (lastArr.length > 1 && estimateLineWidth(lastArr.join(""), fontSize) + fontSize > maxPx) {
-            lastArr.pop();
+  function floorRoomLabelBase(cols, rows) {
+    const largeSide = Math.max(cols, rows * DEF_COLS / DEF_ROWS);
+    return Math.min(30, 15 + Math.max(0, largeSide - DEF_COLS) * .4);
+  }
+
+  function labelValue(field, value) {
+    if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+    const n = Number(value), [min, max] = labelLimits[field];
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : null;
+  }
+
+  function labelFields(item, includeDefaults = false) {
+    const fields = {};
+    for (const field in labelLimits) {
+      if (includeDefaults || Object.hasOwn(item, field)) fields[field] = labelValue(field, item[field]);
+    }
+    return fields;
+  }
+
+  function labelScale(item, kind) {
+    return labelValue("label_scale", item.label_scale) ?? labelPercents[kind] / 100;
+  }
+
+  function requestLabelRedraw() {
+    if (floorLabelFrame == null) floorLabelFrame = requestAnimationFrame(() => {
+      floorLabelFrame = undefined;
+      if (state.drag?.type !== "label") redrawFloorLabels?.();
+    });
+  }
+
+  function mountLabelControls() {
+    const template = el("feLabelControlsTemplate");
+    if (!template) return;
+    el("feViewportTools").appendChild(template.content.cloneNode(true));
+    const popover = el("feLabelPopover"), toggle = el("feLabelToggle");
+    popover.addEventListener("toggle", () => {
+      if (popover.matches(":popover-open")) {
+        const bounds = toggle.getBoundingClientRect();
+        popover.style.left = `${Math.max(8, Math.min(bounds.left, window.innerWidth - popover.offsetWidth - 8))}px`;
+        popover.style.top = `${bounds.bottom + popover.offsetHeight + 12 > window.innerHeight
+          ? Math.max(8, bounds.top - popover.offsetHeight - 5) : bounds.bottom + 5}px`;
+      }
+    });
+    const dragToggle = popover.querySelector("#feAllowLabelDrag");
+    if (dragToggle) {
+      dragToggle.checked = allowLockedLabelDrag;
+      dragToggle.addEventListener("change", () => {
+        allowLockedLabelDrag = dragToggle.checked;
+        writeLabelPreference(labelDragPreference, allowLockedLabelDrag ? "1" : "0");
+        requestLabelRedraw();
+      });
+    }
+    for (const slider of popover.querySelectorAll("[data-label-category]")) {
+      const kind = slider.dataset.labelCategory, output = slider.nextElementSibling;
+      const pref = `lw_floor_${kind}_label_percent`;
+      if (!initializedLabelPercents.has(kind)) {
+        const saved = Number(readLabelPreference(pref));
+        if (saved >= 70 && saved <= 220) labelPercents[kind] = saved;
+        initializedLabelPercents.add(kind);
+      }
+      slider.value = labelPercents[kind];
+      const sync = () => {
+        labelPercents[kind] = slider.valueAsNumber;
+        output.value = `${labelPercents[kind]}%`;
+        slider.setAttribute("aria-valuetext", output.value);
+      };
+      sync();
+      slider.addEventListener("input", () => {
+        sync();
+        writeLabelPreference(pref, String(labelPercents[kind]));
+        el("feLabelScale")?.syncLabelScale?.();
+        requestLabelRedraw();
+      });
+    }
+  }
+
+  const floorLabelSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+  let floorLabelContext;
+
+  // 测量字形墨迹而不是只按字符数估宽，同时把描边计入可用空间。
+  function fitFloorLabel(name, box, targetSize, family, maxLines, minSize) {
+    const width = box.x2 - box.x1, height = box.y2 - box.y1;
+    if (width < 7 || height < 7) return null;
+    const text = String(name).replace(/\s+/g, " ").trim();
+    if (!text) return null;
+    const ctx = floorLabelContext ??= document.createElement("canvas").getContext("2d");
+    if (ctx) { ctx.font = `700 100px ${family}`; ctx.textAlign = "center"; ctx.textBaseline = "alphabetic"; }
+    const cache = new Map();
+    const measure = str => {
+      if (!cache.has(str)) {
+        const m = ctx?.measureText(str);
+        cache.set(str, {
+          width: m ? Math.max(m.width / 2, m.actualBoundingBoxLeft || 0, m.actualBoundingBoxRight || 0) / 50 : estimateLineWidth(str, 1),
+          ascent: m ? (m.actualBoundingBoxAscent ?? 85) / 100 : .85,
+          descent: m ? (m.actualBoundingBoxDescent ?? 20) / 100 : .2
+        });
+      }
+      return cache.get(str);
+    };
+    const makeLayout = (lines, size, complete) => {
+      const stroke = Math.max(1.2, size * .115);
+      let bottom = stroke / 2 + .5, inkWidth = 0;
+      const positions = [];
+      for (const line of lines) {
+        const m = measure(line);
+        inkWidth = Math.max(inkWidth, m.width * size + stroke + 1);
+        if (inkWidth > width) return null;
+        positions.push({ line, y: bottom + m.ascent * size });
+        bottom += (m.ascent + m.descent) * size + stroke + 1;
+      }
+      bottom -= stroke / 2 + .5;
+      return bottom <= height ? { box, size, stroke, positions, height: bottom, width: inkWidth, complete } : null;
+    };
+    let chars;
+    const getChars = () => chars ??= floorLabelSegmenter
+      ? Array.from(floorLabelSegmenter.segment(text), part => part.segment) : Array.from(text);
+    const splitAtWidth = (start, limit, size, suffix = "") => {
+      const parts = getChars();
+      const inkWidth = width - Math.max(1.2, size * .115) - 1;
+      let lo = start, hi = limit;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (measure(parts.slice(start, mid).join("").trimEnd() + suffix).width * size <= inkWidth) lo = mid;
+        else hi = mid - 1;
+      }
+      return lo;
+    };
+
+    let fallback = null;
+    for (const ratio of [1, .9, .8, .7, .6, .5, 0]) {
+      const size = Math.max(minSize, targetSize * ratio);
+      const single = makeLayout([text], size, true);
+      if (single) return single;
+      const parts = getChars();
+      const end = splitAtWidth(0, parts.length, size);
+      if (maxLines === 2 && end > 0 && end < parts.length) {
+        // 尽量在词间断开；没有空格时按完整字素断开。
+        const wordEnd = parts.lastIndexOf(" ", end);
+        for (const cut of new Set([wordEnd > end * .6 ? wordEnd : end, end])) {
+          const first = parts.slice(0, cut).join("").trimEnd();
+          const second = parts.slice(cut).join("").trimStart();
+          const wrapped = makeLayout([first, second], size, true);
+          if (wrapped) return wrapped;
+          if (!fallback || fallback.size === size && fallback.positions.length === 1) {
+            const restEnd = splitAtWidth(cut, parts.length, size, "…");
+            if (restEnd > cut) fallback = makeLayout([first, parts.slice(cut, restEnd).join("").trim() + "…"], size, false) || fallback;
           }
-          lines[1] = lastArr.join("") + "…";
-          return lines;
         }
-        cur = ch;
-        w = cw;
-      } else {
-        cur += ch;
-        w += cw;
+      }
+      if (!fallback && (ratio <= .9 || size === minSize)) {
+        const cut = splitAtWidth(0, parts.length, size, "…");
+        if (cut > 0) fallback = makeLayout([parts.slice(0, cut).join("").trimEnd() + "…"], size, false);
+      }
+      if (size === minSize) break;
+    }
+    return fallback;
+  }
+
+  // 只在连续占用格组成的矩形内排字；门弧把矩形切出侧边或下方的候选区。
+  function roomFloorLabelBoxes(cells, cellSet, northDoors, avatarTop) {
+    const top = Math.min(...cells.map(([, y]) => y));
+    const boxes = [];
+    for (let y = top; y <= top + 1; y++) {
+      const xs = cells.filter(([, cy]) => cy === y).map(([x]) => x).sort((a, b) => a - b);
+      for (let i = 0; i < xs.length;) {
+        const first = xs[i++];
+        let last = first;
+        while (xs[i] === last + 1) last = xs[i++];
+        const width = (last - first + 1) * CELL, inset = Math.max(4, width * .06);
+        const continues = Array.from({ length: last - first + 1 }, (_, j) => first + j).every(x => cellSet.has(`${x},${y + 1}`));
+        const box = { x1: first * CELL + inset, x2: (last + 1) * CELL - inset,
+          y1: y * CELL + 4, y2: Math.min(avatarTop, (y + (continues ? 2 : 1)) * CELL - 4) };
+        if (box.y2 - box.y1 < 7) continue;
+        let free = [box];
+        for (const door of northDoors) {
+          free = free.flatMap(area => rectsOverlapPx(area, door) ? [
+            { ...area, x2: door.x1 }, { ...area, x1: door.x2 },
+            { ...area, y1: door.y2 }
+          ].filter(part => part.x2 - part.x1 >= 7 && part.y2 - part.y1 >= 7) : [area]);
+        }
+        boxes.push(...free);
       }
     }
-    if (cur) lines.push(cur);
-    return lines;
+    return boxes;
+  }
+
+  function labelRect(rect, inset = 0) {
+    const x = Number(rect.x), y = Number(rect.y);
+    return { x1: x * CELL + inset, y1: y * CELL + inset,
+      x2: (x + Number(rect.w)) * CELL - inset, y2: (y + Number(rect.h)) * CELL - inset };
+  }
+
+  function labelSafeBoxes(cells, cellSet, inset, limit) {
+    if (!cells.length) return [];
+    const xs = cells.map(([x]) => x), ys = cells.map(([, y]) => y);
+    const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
+    const boxes = [];
+    const add = (x, y, w, h) => {
+      const box = labelRect({ x, y, w, h }, inset);
+      if (limit) {
+        box.x1 = Math.max(box.x1, limit.x1); box.x2 = Math.min(box.x2, limit.x2);
+        box.y1 = Math.max(box.y1, limit.y1); box.y2 = Math.min(box.y2, limit.y2);
+      }
+      if (box.x2 > box.x1 && box.y2 > box.y1) boxes.push(box);
+    };
+    if (cells.length === (right - left + 1) * (bottom - top + 1)) {
+      add(left, top, right - left + 1, bottom - top + 1);
+      return boxes;
+    }
+    // 枚举不可再向上下延长的连续矩形，允许跨内部格线但避开异形缺口。
+    for (let y = top; y <= bottom; y++) {
+      const heights = Array(right - left + 1).fill(true);
+      for (let end = y; end <= bottom; end++) {
+        let any = false;
+        for (let i = 0; i < heights.length; i++) {
+          heights[i] = heights[i] && cellSet.has(`${left + i},${end}`);
+          any ||= heights[i];
+        }
+        if (!any) break;
+        for (let i = 0; i < heights.length;) {
+          if (!heights[i]) { i++; continue; }
+          const start = i++;
+          while (heights[i]) i++;
+          let above = y > top, below = end < bottom;
+          for (let j = start; j < i && (above || below); j++) {
+            above &&= cellSet.has(`${left + j},${y - 1}`);
+            below &&= cellSet.has(`${left + j},${end + 1}`);
+          }
+          if (!above && !below) add(left + start, y, i - start, end - y + 1);
+        }
+      }
+    }
+    return boxes;
+  }
+
+  function clampLabelCenter(point, layout, boxes, anchorBounds) {
+    const hw = layout.width / 2, hh = layout.height / 2;
+    let nearest = null, distance = Infinity;
+    for (const box of boxes) {
+      const x1 = Math.max(box.x1 + hw, anchorBounds.x1), x2 = Math.min(box.x2 - hw, anchorBounds.x2);
+      const y1 = Math.max(box.y1 + hh, anchorBounds.y1), y2 = Math.min(box.y2 - hh, anchorBounds.y2);
+      if (x2 < x1 || y2 < y1) continue;
+      const x = Math.max(x1, Math.min(x2, point.x)), y = Math.max(y1, Math.min(y2, point.y));
+      const d = (x - point.x) ** 2 + (y - point.y) ** 2;
+      if (d < distance) { nearest = { x, y }; distance = d; }
+    }
+    return nearest;
+  }
+
+  function bestLabelLayout(name, boxes, size, family, lines, min) {
+    let best;
+    for (const box of boxes) {
+      const layout = fitFloorLabel(name, box, size, family, lines, min);
+      if (layout && (!best || (layout.complete !== best.complete ? layout.complete :
+        layout.size > best.size || (layout.size === best.size && layout.positions.length < best.positions.length)))) best = layout;
+      if (best?.complete && best.size === size && best.positions.length === 1) break;
+    }
+    return best;
+  }
+
+  function corridorLabelSpot(cor, stairs) {
+    const { x1, y1, x2, y2 } = labelRect(cor);
+    const center = { x: (x1 + x2) / 2, y: (y1 + y2) / 2 };
+    const obstacles = stairs.filter(Boolean).map(st => labelRect({ ...st, w: Math.max(1, Number(st.w) || 1), h: Math.max(1, Number(st.h) || 1) }));
+    const blocked = ({ x, y }) => obstacles.some(b => x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2);
+    if (!blocked(center)) return { center };
+    const horizontal = Number(cor.w) >= Number(cor.h);
+    const candidates = [];
+    for (let y = y1 + CELL / 2; y < y2; y += CELL) for (let x = x1 + CELL / 2; x < x2; x += CELL) {
+      if (!blocked({ x, y })) candidates.push({ x, y });
+    }
+    const axis = p => Math.abs(horizontal ? p.y - center.y : p.x - center.x);
+    const distance = p => Math.hypot(p.x - center.x, p.y - center.y);
+    candidates.sort((a, b) => axis(a) - axis(b) || distance(a) - distance(b));
+    if (!candidates.length) return { center };
+    const spot = candidates[0];
+    let left = x1 + 4, right = x2 - 4, top = y1 + 4, bottom = y2 - 4;
+    for (const b of obstacles) {
+      if (horizontal && b.y1 < spot.y + CELL / 2 && b.y2 > spot.y - CELL / 2) {
+        if (b.x2 <= spot.x) left = Math.max(left, b.x2 + 2);
+        if (b.x1 >= spot.x) right = Math.min(right, b.x1 - 2);
+      }
+      if (!horizontal && b.x1 < spot.x + CELL / 2 && b.x2 > spot.x - CELL / 2) {
+        if (b.y2 <= spot.y) top = Math.max(top, b.y2 + 2);
+        if (b.y1 >= spot.y) bottom = Math.min(bottom, b.y1 - 2);
+      }
+    }
+    if (horizontal) { top = Math.max(top, spot.y - CELL / 2); bottom = Math.min(bottom, spot.y + CELL / 2); }
+    else { left = Math.max(left, spot.x - CELL / 2); right = Math.min(right, spot.x + CELL / 2); }
+    return { center: spot, free: { x1: left, y1: top, x2: right, y2: bottom }, horizontal };
+  }
+
+  function drawFloorLabel(layer, layout, { svg, item, kind, bounds, safeBoxes, center, selected, badge, editable }) {
+    if (!layout) return;
+    const { box, size, stroke, positions, height } = layout;
+    const badgeLayout = kind === "room" && badge && positions.length === 1
+      ? fitFloorLabel(`[${badge}]`, { ...box, y1: box.y1 + height + 1 }, 8, getComputedStyle(svg).fontFamily || "sans-serif", 1, 8)
+      : null;
+    const visibleBadge = badgeLayout?.complete ? badgeLayout : null;
+    const width = Math.max(layout.width, visibleBadge?.width || 0);
+    const groupHeight = height + (visibleBadge ? visibleBadge.height + 1 : 0);
+    const groupLayout = { width, height: groupHeight };
+    const rx = labelValue("label_rx", item.label_rx), ry = labelValue("label_ry", item.label_ry);
+    const fixed = rx !== null || ry !== null;
+    const areas = safeBoxes || (() => [box]);
+    const point = center || { x: (box.x1 + box.x2) / 2, y: box.y1 + groupHeight / 2 };
+    const desired = { x: rx === null ? point.x : bounds.x1 + rx * (bounds.x2 - bounds.x1),
+      y: ry === null ? point.y : bounds.y1 + ry * (bounds.y2 - bounds.y1) };
+    const start = clampLabelCenter(desired, groupLayout, fixed ? areas() : [box], bounds);
+    if (!start) return;
+    const className = `fe-${kind}-label-txt`;
+    const frame = svgEl("g", { "pointer-events": "none" });
+    const place = ({ x, y }) => frame.setAttribute("transform", `translate(${x - width / 2} ${y - groupHeight / 2})`);
+    place(start);
+    if (editable) {
+      frame.setAttribute("data-fe-label", kind);
+      const hit = svgEl("rect", { class: "fe-label-hit", width, height: groupHeight, rx: 3, "pointer-events": "all" });
+      frame.appendChild(hit);
+      const tip = svgEl("title");
+      tip.textContent = item.name || item.label || (kind === "room" ? "房间" : kind === "corridor" ? "走廊" : "家具");
+      frame.appendChild(tip);
+      const startDrag = ev => {
+        if (ev.button !== 0 || state.drag || state.pan) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        lastEditableRoomClick = null;
+        const vb = state.inRoomInterior ? state.roomVb : state.vb;
+        const inv = captureSvgInv(svg);
+        const from = mapClientWithInv(svg, inv, ev.clientX, ev.clientY, vb);
+        const dragBoxes = areas();
+        state.drag = { type: "label", input: ev.type === "mousedown" ? "mouse" : "pointer", pointer: ev.pointerId, startX: ev.clientX, startY: ev.clientY, moved: false,
+          item, kind, bounds, point: start,
+          move(event) {
+            const to = mapClientWithInv(svg, inv, event.clientX, event.clientY, vb);
+            this.point = clampLabelCenter({ x: start.x + to.x - from.x, y: start.y + to.y - from.y }, groupLayout, dragBoxes, bounds) || start;
+            place(this.point);
+          },
+          release: () => frame.classList.remove("fe-label-dragging") };
+        if (ev.pointerId != null) svg.setPointerCapture(ev.pointerId);
+        frame.classList.add("fe-label-dragging");
+      };
+      frame.onpointerdown = startDrag;
+      frame.onmousedown = ev => {
+        if (ev.button !== 0) return;
+        ev.stopPropagation();
+        if (!state.drag) startDrag(ev);
+      };
+    }
+    for (const { line, y } of positions) {
+      const text = svgEl("text", { x: width / 2, y, "font-size": size, "stroke-width": stroke,
+        class: `${className}${selected ? " fe-label-selected" : ""}`, "font-weight": 700, "text-anchor": "middle" });
+      text.style.fontSize = `${size}px`;
+      text.textContent = line;
+      frame.appendChild(text);
+    }
+    if (visibleBadge) {
+      const tag = svgEl("text", { x: width / 2, y: height + 1 + visibleBadge.positions[0].y, "font-size": 8, "stroke-width": visibleBadge.stroke,
+        class: className, "font-weight": 700, "text-anchor": "middle" });
+      tag.style.fontSize = "8px";
+      tag.textContent = `[${badge}]`;
+      frame.appendChild(tag);
+    }
+    layer.appendChild(frame);
   }
 
   function getFloorObstacleBoxes(floor, rooms, extraCorridors = [], previewPlacements = null) {
@@ -2290,7 +2642,7 @@
     });
   }
 
-  function renderRoomArchitectureBlock(svg, defs, doorsLayer, labelsLayer, floor, rooms, room, rIdx, previewPlacements, door, envTheme, onlySelectedLabel, hideDimBadge) {
+  function renderRoomArchitectureBlock(svg, defs, doorsLayer, roomLabels, floor, rooms, room, rIdx, previewPlacements, door, envTheme, avatarTop, hideDimBadge) {
     const previewLay = previewPlacements ? previewPlacements.get(room.id) : null;
     const lay = previewLay || room.layout;
     if (!lay) return;
@@ -2382,47 +2734,30 @@
     };
     svg.appendChild(g);
 
-    if (!onlySelectedLabel || isSel) {
-      const top = Math.min(...cells.map(([, y]) => y));
-      const xs = cells.filter(([, y]) => y === top).map(([x]) => x).sort((a, b) => a - b);
-      let first = xs[0], last = xs[0], run = first;
-      for (let i = 1; i < xs.length; i++) {
-        if (xs[i] !== xs[i - 1] + 1) run = xs[i];
-        if (xs[i] - run > last - first) { first = run; last = xs[i]; }
-      }
-      const cx = (first + last + 1) * CELL / 2;
-      const cy = top * CELL + ([door, ...entranceList(floor)].some(p => p?.side === "top" && roomDoorCells(p).some(([x, y]) => y === top && cellSet.has(`${x},${y}`))) ? 14 : 0);
-      const spanW = (last - first + 1) * CELL;
-      const textCol = envTheme.isDarkTheme ? "#e2e8f0" : "#1e293b";
-      const fontSize = spanW === CELL ? 8.8 : 10.5;
-      const lines = wrapTwoLines(room.name || "房间", Math.max(24, spanW - 10), fontSize);
-      lines.forEach((line, li) => {
-        const t = svgEl("text", {
-          x: cx, y: cy + 14 + li * 10,
-          "font-size": fontSize, "font-weight": "700", fill: isSel ? "#2563eb" : textCol,
-          "text-anchor": "middle", class: "fe-room-label-txt"
-        });
-        t.textContent = line;
-        labelsLayer.appendChild(t);
-      });
-      if (!hideDimBadge && lines.length === 1 && (room.locked || noise !== "normal")) {
-        const tagStr = `${room.locked ? "定" : ""}${noise === "quiet" ? "静" : (noise === "noisy" ? "噪" : "")}`;
-        if (tagStr) {
-          const stxt = svgEl("text", {
-            x: cx, y: cy + 24, "font-size": 8, "font-weight": "600",
-            fill: noise === "noisy" ? "#b45309" : (noise === "quiet" ? "#0369a1" : "#64748b"), "text-anchor": "middle"
-          });
-          stxt.textContent = `[${tagStr}]`;
-          labelsLayer.appendChild(stxt);
-        }
-      }
+    const northDoors = [];
+    if (door?.side === "top") for (const [x, y] of roomDoorCells(door)) {
+      const cx = (x + .5) * CELL;
+      northDoors.push({ x1: cx - ROOM_DOOR_ARC_RADIUS / 2 - 2, x2: cx + ROOM_DOOR_ARC_RADIUS / 2 + 2,
+        y1: y * CELL, y2: y * CELL + ROOM_DOOR_ARC_RADIUS + 3 });
     }
+    for (const entry of entranceList(floor)) {
+      if (entry.side !== "top") continue;
+      const { x, y } = entry;
+      const w = Number(entry.w) || 1, h = Number(entry.h) || 1;
+      if (!roomDoorCells(entry).some(([cx, cy]) => cellSet.has(`${cx},${cy}`))) continue;
+      const depth = Math.max(w, h) >= 3 ? 8 : 7 + Math.min(h * CELL - 4, (w * CELL - 6) / (w >= 2 ? 2 : 1));
+      northDoors.push({ x1: x * CELL, x2: (Number(x) + w) * CELL, y1: y * CELL, y2: y * CELL + depth + 2 });
+    }
+    const boxes = roomFloorLabelBoxes(cells, cellSet, northDoors, avatarTop);
+    const badge = hideDimBadge ? "" : `${room.locked ? "定" : ""}${noise === "quiet" ? "静" : (noise === "noisy" ? "噪" : "")}`;
+    roomLabels.push({ item: room, boxes, selected: isSel, badge, bounds: labelRect(lay),
+      safeBoxes: () => labelSafeBoxes(cells, cellSet, 4) });
   }
 
   function renderDoorArcSvg(layer, door, paint = "#2563eb") {
     if (!door || door.x === undefined || door.y === undefined) return;
     const x = Number(door.x) * CELL, y = Number(door.y) * CELL;
-    const r = 13;
+    const r = ROOM_DOOR_ARC_RADIUS;
     let hx, hy, arcPath;
     if (door.side === "bottom") {
       hx = x + CELL / 2 - r / 2; hy = y + CELL - 1;
@@ -2477,6 +2812,48 @@
     width.value = kind === "floor" ? floor.grid_cols || DEF_COLS : rect?.w || item.w || 3;
     height.value = kind === "floor" ? floor.grid_rows || DEF_ROWS : rect?.h || item.h || 3;
     width.disabled = height.disabled = kind === "room" && Boolean(item.locked);
+    const labelPanel = el("feLabelInspector");
+    const slider = el("feLabelScale"), output = el("feLabelScaleValue");
+    const resetScale = el("feLabelScaleReset"), resetPosition = el("feLabelPositionReset");
+    const target = () => {
+      const ctx = getFloorsAndRooms();
+      if (!state.inRoomInterior) return state.selectedPortal ? {} : layoutTarget(ctx.floor, ctx.rooms);
+      const room = ctx.rooms.find(r => r.id === state.selectedRoomId);
+      return { kind: "furniture", item: room?.furniture?.find(f => f.id === state.selectedFurnId) };
+    };
+    const sync = () => {
+      const { item, kind } = target();
+      labelPanel.hidden = !item || kind === "floor";
+      if (labelPanel.hidden) return;
+      const scale = labelValue("label_scale", item.label_scale);
+      slider.value = Math.round(labelScale(item, kind) * 100);
+      output.value = `${slider.value}%${scale === null ? "（跟随分类）" : ""}`;
+      slider.setAttribute("aria-valuetext", output.value);
+      resetScale.disabled = scale === null;
+      resetPosition.disabled = labelValue("label_rx", item.label_rx) === null && labelValue("label_ry", item.label_ry) === null;
+    };
+    slider.syncLabelScale = sync;
+    slider.oninput = () => {
+      const { item, kind } = target();
+      if (!item || kind === "floor") return;
+      item.label_scale = slider.valueAsNumber / 100;
+      sync();
+      markDirty();
+      requestLabelRedraw();
+    };
+    resetScale.onclick = () => {
+      const { item } = target();
+      if (!item) return;
+      delete item.label_scale;
+      sync(); markDirty(); requestLabelRedraw();
+    };
+    resetPosition.onclick = () => {
+      const { item } = target();
+      if (!item) return;
+      delete item.label_rx; delete item.label_ry;
+      sync(); markDirty(); requestLabelRedraw();
+    };
+    sync();
   }
 
   function planLayoutResize(floor, rooms, target, rect) {
@@ -2603,6 +2980,7 @@
   }
 
   function renderSvg() {
+    redrawFloorLabels = undefined;
     const svg = el("feSvg");
     if (!svg) return;
     bindLayoutGestures(svg);
@@ -2786,6 +3164,7 @@
     corVisualLayer.appendChild(svgEl("path", { d: corridorEdge, fill: "none", stroke: envTheme.skin.look.wall, "stroke-opacity": 0.38, "stroke-width": 1.1 }));
     svg.appendChild(corVisualLayer);
 
+    const corridorLabels = [];
     // 走廊交互热区（支持点击选中属性与按住拖动）
     renderCorridors.forEach(cor => {
       const isPrev = String(cor.id || "").startsWith("_preview_");
@@ -2800,15 +3179,11 @@
         "stroke-width": isSel ? 2 : 0,
         "stroke-dasharray": isSel ? "5,3" : "none"
       }));
-      if (cor.w >= 3 || cor.h >= 3) {
-        const txt = svgEl("text", {
-          x: (cor.x + cor.w / 2) * CELL, y: (cor.y + cor.h / 2) * CELL + 3.5,
-          "font-size": 9.5, fill: isSel ? "var(--primary)" : "var(--muted)",
-          "font-weight": isSel ? "700" : "500", "text-anchor": "middle", "pointer-events": "none", opacity: "0.78"
-        });
-        txt.textContent = cor.label || "走廊";
-        g.appendChild(txt);
-      }
+      const name = cor.label || "走廊";
+      const tip = svgEl("title");
+      tip.textContent = name;
+      g.appendChild(tip);
+      corridorLabels.push({ item: cor, name, selected: isSel, isPrev });
       if (!isPrev) {
         g.onpointerdown = (ev) => {
           if (ev.button !== 0 || state.drawCorridorMode) return;
@@ -2830,26 +3205,28 @@
       svg.appendChild(g);
     });
 
-    const allFloorObstacles = getFloorObstacleBoxes(floor, rooms, previewCor, previewPlacements);
-    const placedLabelBoxes = [];
+    const roomLabels = [];
     const labelsLayer = svgEl("g", { class: "fe-labels-layer", "pointer-events": "none" });
     const doorsLayer = svgEl("g", { class: "fe-doors-layer" });
     const rectSize = svg.getBoundingClientRect ? svg.getBoundingClientRect() : { width: 700 };
-    const cellPx = ((rectSize.width || 700) / Math.max(1, state.vb.w)) * CELL;
+    const cellPx = Math.min((rectSize.width || 700) / state.vb.w, (rectSize.height || 470) / state.vb.h) * CELL;
     const hideDimBadge = cellPx < 22;
-    const onlySelectedLabel = cellPx < 15;
+    const presenceMarkers = getFloorPresenceMarkers(isBase, rooms, previewPlacements);
+    const avatarTops = new Map();
+    for (const { room, cy, radius } of presenceMarkers) {
+      avatarTops.set(room?.id, Math.min(avatarTops.get(room?.id) ?? Infinity, cy - radius - 2));
+    }
 
     rooms.forEach((room, rIdx) => {
       renderRoomArchitectureBlock(
-        svg, defs, doorsLayer, labelsLayer, floor, rooms, room, rIdx,
-        previewPlacements, doors.get(room.id), envTheme, onlySelectedLabel, hideDimBadge
+        svg, defs, doorsLayer, roomLabels, floor, rooms, room, rIdx,
+        previewPlacements, doors.get(room.id), envTheme, avatarTops.get(room.id) ?? Infinity, hideDimBadge
       );
     });
 
     svg.appendChild(doorsLayer);
     renderEntranceArchitectureSvg(svg, floor, cols, rows, validOutline, envTheme);
     renderStairsArchitectureSvg(svg, floor, floors, envTheme.skin);
-    svg.appendChild(labelsLayer);
 
     if (isBase && outdoorMode !== "map_live" && envTheme.night > 0.15) {
       const overlayAlpha = Math.min(0.26, envTheme.night * 0.26);
@@ -2858,11 +3235,46 @@
         fill: `rgba(15, 23, 42, ${overlayAlpha.toFixed(2)})`, "pointer-events": "none"
       }));
     }
+    const family = getComputedStyle(svg).fontFamily || "sans-serif";
+    const baseLabelSize = floorRoomLabelBase(cols, rows);
+    redrawFloorLabels = () => {
+      const editable = (!layoutLocked || allowLockedLabelDrag) && !state.drawCorridorMode && !state.relayoutPreview;
+      labelsLayer.replaceChildren();
+      for (const { item, name, selected, isPrev } of corridorLabels) {
+        const bounds = labelRect(item), box = labelRect(item, 4);
+        const size = baseLabelSize * labelScale(item, "corridor");
+        const { center, free, horizontal } = corridorLabelSpot(item, floor.stairs || []);
+        let layout;
+        if (free) {
+          const symmetric = { ...free };
+          if (horizontal) {
+            const radius = Math.min(center.x - free.x1, free.x2 - center.x);
+            symmetric.x1 = center.x - radius; symmetric.x2 = center.x + radius;
+          } else {
+            const radius = Math.min(center.y - free.y1, free.y2 - center.y);
+            symmetric.y1 = center.y - radius; symmetric.y2 = center.y + radius;
+          }
+          const centered = fitFloorLabel(name, symmetric, size, family, 2, 5);
+          const nearby = fitFloorLabel(name, free, size, family, 2, 5);
+          layout = !centered || (!centered.complete && nearby?.complete) ? nearby : centered;
+        }
+        layout ||= fitFloorLabel(name, box, size, family, 2, 5);
+        drawFloorLabel(labelsLayer, layout, { svg, item, kind: "corridor", bounds, safeBoxes: () => [box],
+          center, selected, editable: editable && !isPrev });
+      }
+      for (const { item, boxes, bounds, safeBoxes, selected, badge } of roomLabels) {
+        const name = item.name || "房间", size = baseLabelSize * labelScale(item, "room");
+        const layout = bestLabelLayout(name, boxes, size, family, 2, 5) || bestLabelLayout(name, safeBoxes(), size, family, 2, 5);
+        drawFloorLabel(labelsLayer, layout, { svg, item, kind: "room", bounds, safeBoxes, selected, badge, editable });
+      }
+    };
+    redrawFloorLabels();
 
     // 在房间、装饰及绘图预览之后追加在场标记。
     renderCorridorDraft(svg, cols, rows, editOutline);
-    renderFloorPresence(svg, isBase, rooms, previewPlacements);
+    renderFloorPresence(svg, presenceMarkers);
     renderLayoutHandles(svg, floor, rooms);
+    svg.appendChild(labelsLayer);
     if (isBase && outdoorMode === "map_live") {
       // 保留根 SVG 的 viewBox 手势；户外与建筑作为同一世界组的子节点。
       const world = svgEl("g", { class: "fe-floor-world" });
@@ -2871,8 +3283,9 @@
     }
   }
 
-  function renderFloorPresence(svg, isBase, rooms, previewPlacements) {
-    if (!isBase) return;
+  function getFloorPresenceMarkers(isBase, rooms, previewPlacements) {
+    const markers = [];
+    if (!isBase) return markers;
     const presence = window.studioPresence?.();
     const groups = new Map();
     const add = (id, person) => {
@@ -2887,7 +3300,7 @@
     const zones = window.pack.world_config.indoor_zones || [];
     if (showStudioPeople) for (const row of window.studioPeople?.() || []) {
       if (!row.zone_id && row.location_type !== "indoor") continue;
-      const zone = window.studioPlace?.(zones, row.spot, row.zone_id);
+      const zone = row.current ? zones.find(item => item.id === row.zone_id) : window.studioPlace?.(zones, row.spot, row.zone_id);
       if (zone) add(zone.id, { ...row, ref: row.ref || window.studioPersonRef?.(row.name) });
     }
     for (const [id, people] of groups) {
@@ -2906,14 +3319,16 @@
         const slot = Math.floor(index / lower.length);
         const cx = x * CELL + (CELL - pitch * columns) / 2 + (slot % columns + .5) * pitch;
         const cy = y * CELL + (narrow ? 25 : 3) + (Math.floor(slot / columns) + .5) * pitch;
-        window.drawFloorPerson?.(svg, cx, cy, Math.min(10, pitch * .35), person, () => {
-          const panel = el("feSvgPeople");
-          if (!panel) return;
-          panel.replaceChildren();
-          panel.hidden = false;
-          window.appendStudioPersonDetail?.(panel, { ...person, spot: room?.name, floor: room?.floor_id });
-          window.showStudioDrawer?.(svg.parentElement, [panel], "人物互动详情", () => { panel.hidden = true; });
-        });
+        markers.push({ cx, cy, radius: Math.min(10, pitch * .35), room, person });
+      });
+    }
+    return markers;
+  }
+
+  function renderFloorPresence(svg, markers) {
+    for (const { cx, cy, radius, person, room } of markers) {
+      window.drawFloorPerson?.(svg, cx, cy, radius, person, () => {
+        window.showStudioPersonDetail?.(svg, { ...person, spot: room?.name, floor: room?.floor_id });
       });
     }
   }
@@ -3329,6 +3744,7 @@
     svg.appendChild(doorLayer);
 
     // 俯视矢量家具（支持按住拖拽）
+    const furnitureLabels = [];
     (room.furniture || []).forEach(f => {
       const { ew, eh } = getFurnEffSize(f);
       const isSel = state.selectedFurnId === f.id;
@@ -3340,13 +3756,7 @@
       g.appendChild(svgEl("rect", { x: f.x * CELL, y: f.y * CELL, width: ew * CELL, height: eh * CELL, fill: "transparent" }));
       appendFurnitureVectorArtwork(g, f, isSel, envTheme);
 
-      const lbl = svgEl("text", {
-        x: (f.x + ew / 2) * CELL, y: (f.y + eh) * CELL - 4,
-        "font-size": 9.2, "font-weight": "700", fill: isSel ? "#2563eb" : "var(--fe-room-label, var(--text))",
-        "text-anchor": "middle", "pointer-events": "none"
-      });
-      lbl.textContent = f.name || "家具";
-      g.appendChild(lbl);
+      furnitureLabels.push({ item: f, ew, eh, selected: isSel });
 
       g.onpointerdown = (ev) => {
         if (ev.button !== 0) return;
@@ -3367,6 +3777,38 @@
       }));
     }
 
+    const labelLayer = svgEl("g", { class: "fe-labels-layer", "pointer-events": "none" });
+    const family = getComputedStyle(svg).fontFamily || "sans-serif";
+    redrawFloorLabels = () => {
+      const editable = !layoutLocked || allowLockedLabelDrag;
+      labelLayer.replaceChildren();
+      for (const { item, ew, eh, selected } of furnitureLabels) {
+        const rect = { x: item.x, y: item.y, w: ew, h: eh };
+        const bounds = labelRect(rect), box = labelRect(rect, 2);
+        const size = 11 * labelScale(item, "furniture"), name = item.name || "家具";
+        let layout = fitFloorLabel(name, box, size, family, 2, 5), boxes = [box];
+        if (!editable && item.label_rx == null && item.label_ry == null
+          && (ew === 1 || eh === 1) && (!layout?.complete || layout.size < size)) {
+          const cells = [], limit = { x1: bounds.x1 - (ew === 1 ? CELL / 2 : 0), x2: bounds.x2 + (ew === 1 ? CELL / 2 : 0),
+            y1: bounds.y1 - (eh === 1 ? CELL / 2 : 0), y2: bounds.y2 + (eh === 1 ? CELL / 2 : 0) };
+          for (let y = Math.floor(limit.y1 / CELL); y < Math.ceil(limit.y2 / CELL); y++) {
+            for (let x = Math.floor(limit.x1 / CELL); x < Math.ceil(limit.x2 / CELL); x++) {
+              if (isValidCell(x, y)) cells.push([x, y]);
+            }
+          }
+          const expanded = labelSafeBoxes(cells, new Set(cells.map(([x, y]) => `${x},${y}`)), 2, limit);
+          const fit = bestLabelLayout(name, expanded, size, family, 2, 5);
+          if (fit && (!layout || (fit.complete !== layout.complete ? fit.complete : fit.size > layout.size)) &&
+            clampLabelCenter({ x: (bounds.x1 + bounds.x2) / 2, y: (bounds.y1 + bounds.y2) / 2 }, fit, [fit.box], bounds)) {
+            layout = fit; boxes = expanded;
+          }
+        }
+        drawFloorLabel(labelLayer, layout, { svg, item, kind: "furniture", bounds, safeBoxes: () => boxes, selected, editable,
+          center: layout && { x: (bounds.x1 + bounds.x2) / 2, y: bounds.y2 - 4 - layout.height / 2 } });
+      }
+    };
+    redrawFloorLabels();
+
     // 单房人物使用本地格坐标定位，在家具之后绘制。
     if (state.mode !== "building" && paintedCells.length) {
       const presentPeople = [];
@@ -3381,7 +3823,7 @@
         for (const row of window.studioPeople?.() || []) {
           if (!(row.zone_id || row.location_type === "indoor")) continue;
           if (presentPeople.some(p => p.name === row.name)) continue;
-          const zone = window.studioPlace?.(zones, row.spot, row.zone_id);
+          const zone = row.current ? zones.find(item => item.id === row.zone_id) : window.studioPlace?.(zones, row.spot, row.zone_id);
           if (zone?.id === room.id) {
             presentPeople.push({ ...row, status: row.status || "在房内", ref: row.ref || window.studioPersonRef?.(row.name) || "", lead: false });
           }
@@ -3412,6 +3854,7 @@
         svg.appendChild(peopleLayer);
       }
     }
+    svg.appendChild(labelLayer);
   }
 
   function captureSvgInv(svg) {
@@ -3514,7 +3957,7 @@
       }
     });
 
-    svg.addEventListener("pointerdown", (ev) => {
+    const beginCanvasGesture = ev => {
       if (![0, 1].includes(ev.button) || state.drag || state.pan) return;
       if (ev.button === 1) ev.preventDefault();
       if (ev.button === 0 && ev.target.closest?.("[data-studio-anchor], [role='button']")) return;
@@ -3576,8 +4019,13 @@
       const vb = state.inRoomInterior ? state.roomVb : state.vb;
       const inv = captureSvgInv(svg);
       const startSvgPt = mapClientWithInv(svg, inv, ev.clientX, ev.clientY, vb);
-      state.pan = { sx: ev.clientX, sy: ev.clientY, ox: vb.x, oy: vb.y, inv, startSvgPt, moved: false };
-    });
+      state.pan = { input: ev.type === "mousedown" ? "mouse" : "pointer",
+        sx: ev.clientX, sy: ev.clientY, ox: vb.x, oy: vb.y, inv, startSvgPt, moved: false };
+    };
+    svg.addEventListener("pointerdown", beginCanvasGesture, { signal });
+    svg.addEventListener("mousedown", ev => {
+      if (layoutLocked && !state.drawCorridorMode) beginCanvasGesture(ev);
+    }, { signal });
 
     svg.addEventListener("pointermove", (ev) => {
       if (!state.drawCorridorMode || state.inRoomInterior || state.drag) return;
@@ -3589,11 +4037,25 @@
       }
     });
 
-    window.addEventListener("pointermove", (ev) => {
+    const moveLabel = ev => {
+      const drag = state.drag;
+      if (drag?.type !== "label") return;
+      const input = ev.type === "mousemove" ? "mouse" : "pointer";
+      if (input !== drag.input || ev.pointerId !== drag.pointer) return;
+      ev.stopPropagation();
+      if (!drag.moved && Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) <= 4) return;
+      drag.moved = true;
+      drag.move(ev);
+    };
+    svg.addEventListener("pointermove", moveLabel, { signal });
+    const moveCanvasGesture = ev => {
       if (state.drag) {
+        if (state.drag.type === "label") { moveLabel(ev); return; }
+        if (ev.type === "mousemove") return;
         if (!state.drag.moved && Math.hypot(ev.clientX - state.drag.startX, ev.clientY - state.drag.startY) <= 4) return;
         state.drag.moved = true;
         lastEditableRoomClick = null;
+
 
         if (state.drag.type === "roomDoor") {
           const { floor, rooms } = getFloorsAndRooms(true);
@@ -3726,7 +4188,7 @@
         }
         return;
       }
-      if (state.pan) {
+      if (state.pan?.input === (ev.type === "mousemove" ? "mouse" : "pointer")) {
         if (!state.pan.moved && Math.hypot(ev.clientX - state.pan.sx, ev.clientY - state.pan.sy) < 3) return;
         const vb = state.inRoomInterior ? state.roomVb : state.vb;
         const pt = mapClientWithInv(svg, state.pan.inv, ev.clientX, ev.clientY, { x: state.pan.ox, y: state.pan.oy, w: vb.w, h: vb.h });
@@ -3737,18 +4199,56 @@
         if (state.inRoomInterior) svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
         else applyFloorViewport(svg);
       }
-    }, { signal });
+    };
+    window.addEventListener("pointermove", moveCanvasGesture, { signal });
+    window.addEventListener("mousemove", moveCanvasGesture, { signal, capture: true });
 
-    const endDragOrPan = () => {
+    const endDragOrPan = ev => {
       if (!state.drag && !state.pan) return;
+      if (state.drag?.type === "label") {
+        const drag = state.drag;
+        const input = ev.type === "mouseup" ? "mouse" : "pointer";
+        if (input !== drag.input || ev.pointerId !== drag.pointer) return;
+        ev.stopPropagation();
+        state.drag = null;
+        drag.release();
+        if (ev.pointerId != null && svg.hasPointerCapture(ev.pointerId)) svg.releasePointerCapture(ev.pointerId);
+        if (ev.type === "pointerup" || ev.type === "mouseup") {
+          if (drag.moved || Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) > 4) {
+            drag.move(ev);
+            const { bounds, point, item } = drag;
+            item.label_rx = labelValue("label_rx", (point.x - bounds.x1) / (bounds.x2 - bounds.x1));
+            item.label_ry = labelValue("label_ry", (point.y - bounds.y1) / (bounds.y2 - bounds.y1));
+            markDirty();
+          }
+          if (drag.kind === "furniture") state.selectedFurnId = drag.item.id;
+          else {
+            state.selectedRoomId = drag.kind === "room" ? drag.item.id : null;
+            state.selectedCorridorId = drag.kind === "corridor" ? drag.item.id : null;
+            state.selectedPortal = null;
+          }
+          delete svg.parentElement.dataset.editSelection;
+        }
+        renderAll();
+        return;
+      }
       const hadMovedDrag = Boolean(state.drag && state.drag.moved);
       state.drag = null;
       state.pan = null;
       svg.classList.remove("fe-panning");
       if (hadMovedDrag) renderAll();
     };
+    svg.addEventListener("pointerup", ev => {
+      if (state.drag?.type === "label") endDragOrPan(ev);
+    }, { signal });
+    window.addEventListener("mouseup", ev => {
+      if (state.drag?.type === "label" || state.pan?.input === "mouse") endDragOrPan(ev);
+    }, { signal, capture: true });
     window.addEventListener("pointerup", endDragOrPan, { signal });
     window.addEventListener("pointercancel", endDragOrPan, { signal });
+    svg.addEventListener("lostpointercapture", ev => {
+      if (state.drag?.type === "label") endDragOrPan(ev);
+    }, { signal });
   }
 
   function renderRoomAttendance(room, isBase) {
@@ -3820,6 +4320,7 @@
     let gesture = null, lastClick = null, suppressClick = false;
     svg.addEventListener("pointerdown", ev => {
       if (state.inRoomInterior || ev.button !== 0 || gesture || state.drag || state.pan) return;
+      if (ev.target.closest?.("[data-fe-label]")) return;
       suppressClick = false;
       const handle = ev.target.closest("[data-layout-resize]");
       if (!layoutLocked && !handle && (state.drawCorridorMode || ev.target.closest(
@@ -3954,8 +4455,7 @@
       });
     }
     floorPeople(floors, isBase);
-    const viewport = el("feViewportTools");
-    if (viewport) viewport.hidden = state.inRoomInterior;
+    el("feViewportTools")?.classList.toggle("fe-interior-tools", state.inRoomInterior);
     const back = el("feRoomBack");
     if (back) back.hidden = !state.inRoomInterior;
     renderLayoutInspector(floor, rooms);
@@ -4259,7 +4759,7 @@
           <div>
             <div class="fe-stage"><svg id="feSvg" class="fe-svg" style="touch-action:none;"></svg></div>
             <div class="hint" style="margin-top:6px;">
-              锁定时拖动画布平移，解锁后可移动或缩放房间和走廊。点击空白查看本层画幅，双击房间进入室内。
+              锁定时拖动画布平移；解锁后拖动名称只移动文字。双击房间进入室内，室内可直接拖动家具名称。
             </div>
             <div id="feUnplacedBox" class="unplaced-chips" style="margin-top:6px;"></div>
           </div>
@@ -4278,6 +4778,17 @@
                   <div><label for="feLayoutHeight">高度（格）</label><input id="feLayoutHeight" type="number" step="1" /></div>
                 </div>
                 <button type="button" onclick="window.LivingWorldFloorEditor._applyLayoutSize()">应用尺寸</button>
+              </div>
+              <div id="feLabelInspector" class="fe-label-inspector" hidden>
+                <label for="feLabelScale">所选对象字号</label>
+                <div class="fe-label-scale-row">
+                  <input id="feLabelScale" type="range" min="60" max="240" step="1" value="100" />
+                  <output id="feLabelScaleValue" for="feLabelScale">100%</output>
+                </div>
+                <div class="toolbar">
+                  <button type="button" id="feLabelScaleReset">恢复默认</button>
+                  <button type="button" id="feLabelPositionReset">重置文字位置</button>
+                </div>
               </div>
             </section>
             <div id="feCorridorInspector" class="card" style="display:none; margin-bottom:0;">
@@ -4402,6 +4913,7 @@
         </div>
       </div>`;
 
+    mountLabelControls();
     const categories = [
       { id: "all", label: "全部家具" },
       { id: "basic", label: "基础家具" },
@@ -4734,11 +5246,12 @@
       entrances: entranceList(floor),
       stairs: floor.stairs || [],
       floor_material: floor.floor_material,
-      corridors: (floor.corridors || []).map(c => ({ id: c.id, label: c.label, x: c.x, y: c.y, w: c.w, h: c.h, floor_material: c.floor_material })),
+      corridors: (floor.corridors || []).map(c => ({ id: c.id, label: c.label, x: c.x, y: c.y, w: c.w, h: c.h, floor_material: c.floor_material, ...labelFields(c) })),
       rooms: (rooms || []).map(r => ({
         id: r.id, name: r.name, locked: Boolean(r.locked),
         room_function: r.room_function, room_owner_mode: r.room_owner_mode, room_owner_name: r.room_owner_name,
         floor_material: r.floor_material,
+        ...labelFields(r),
         w: r.w, h: r.h, layout: r.layout || null,
         shape_cells: r.shape_cells || null,
         furniture: r.furniture || []
@@ -4787,7 +5300,7 @@
             }
           }
         }
-        const cleanCor = { ...nc, x: cx, y: cy, w: cw, h: ch };
+        const cleanCor = { ...nc, ...labelFields(nc), x: cx, y: cy, w: cw, h: ch };
         if (Object.hasOwn(nc, "floor_material")) cleanCor.floor_material = normalizeMaterial(nc.floor_material);
         if (nc.id && corIdx.has(nc.id)) nextCorridors[corIdx.get(nc.id)] = { ...nextCorridors[corIdx.get(nc.id)], ...cleanCor };
         else {
@@ -4808,6 +5321,7 @@
       if (!target) { errors.push(`未知房间 id: ${item.id}（不会新增未匹配项目）`); return; }
       if (target.locked) { skippedLocked.push(target.name); return; }
       const roomFields = Object.fromEntries(window.LivingWorldRooms.roomFields.filter(field => Object.hasOwn(item, field)).map(field => [field, item[field]]));
+      Object.assign(roomFields, labelFields(item));
       const roomError = window.LivingWorldRooms.validateRoomFields({ ...target, ...roomFields });
       if (roomError) { errors.push(`房间「${target.name}」${roomError}`); return; }
       if (item.name && nameToId.has(String(item.name).trim()) && nameToId.get(String(item.name).trim()) !== item.id) {
@@ -4852,7 +5366,9 @@
         const ns = normalizeShapeCells(candShape, nw, nh);
         if (ns) simR.shape_cells = ns; else delete simR.shape_cells;
       }
-      updates.push({ targetId: target.id, lay, hasLayoutField, nw, nh, candShape, hasShape: ("shape_cells" in item), roomFields,
+      const furnitureLabels = new Map((Array.isArray(item.furniture) ? item.furniture : [])
+        .filter(f => f && typeof f.id === "string" && f.id).map(f => [f.id, labelFields(f)]));
+      updates.push({ targetId: target.id, lay, hasLayoutField, nw, nh, candShape, hasShape: ("shape_cells" in item), roomFields, furnitureLabels,
         material: Object.hasOwn(item, "floor_material") ? normalizeMaterial(item.floor_material) : undefined });
     });
 
@@ -5034,6 +5550,10 @@
         tgt.w = u.nw; tgt.h = u.nh;
         if (u.material !== undefined) tgt.floor_material = u.material;
         Object.assign(tgt, u.roomFields);
+        for (const f of tgt.furniture || []) {
+          const labels = u.furnitureLabels.get(f.id);
+          if (labels) Object.assign(f, labels);
+        }
         const ns = normalizeShapeCells(u.hasShape ? u.candShape : tgt.shape_cells, u.nw, u.nh);
         if (ns) tgt.shape_cells = ns; else delete tgt.shape_cells;
       });
@@ -5322,13 +5842,15 @@
         floor_id: floor.id, floor_name: floor.name, level: floor.level,
         floor_material: floor.floor_material,
         grid_cols: floor.grid_cols, grid_rows: floor.grid_rows,
-        corridors: floor.corridors || [],
+        corridors: (floor.corridors || []).map(c => ({ ...c, ...labelFields(c, true) })),
         entrances: entranceList(floor),
         stairs: floor.stairs || [],
         rooms: rooms.map(r => ({
           id: r.id, name: r.name, w: r.w, h: r.h, layout: r.layout || null,
           room_function: r.room_function || "auto", room_owner_mode: r.room_owner_mode || "public", room_owner_name: r.room_owner_name || "",
           floor_material: r.floor_material,
+          ...labelFields(r, true),
+          furniture: (r.furniture || []).filter(f => f.id).map(f => ({ id: f.id, ...labelFields(f, true) })),
           ...(r.shape_cells ? { shape_cells: r.shape_cells } : {})
         }))
       };

@@ -21,7 +21,7 @@
   const preference = "lw_city_look";
   let choice = "auto";
   let sceneSerial = 0;
-  try { choice = localStorage.getItem(preference) || "auto"; } catch (_) {}
+  try { choice = window.localStorage.getItem(preference) || "auto"; } catch (_) {}
   if (!Object.hasOwn(looks, choice)) choice = "auto";
 
   function add(parent, tag, attrs) {
@@ -568,7 +568,7 @@
     setChoice: value => {
       if (value !== "auto" && !Object.hasOwn(looks, value)) return false;
       choice = value;
-      try { localStorage.setItem(preference, value); } catch (_) {}
+      try { window.localStorage.setItem(preference, value); } catch (_) {}
       return true;
     }
   };

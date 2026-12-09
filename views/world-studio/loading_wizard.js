@@ -398,9 +398,9 @@
     const pool = order.length ? order : FALLBACK_ORDER;
     let idx = 0;
     try {
-      const saved = parseInt(localStorage.getItem(FALLBACK_IDX_KEY) || "0", 10);
+      const saved = parseInt(window.localStorage.getItem(FALLBACK_IDX_KEY) || "0", 10);
       if (Number.isFinite(saved) && saved >= 0) idx = saved % pool.length;
-      localStorage.setItem(FALLBACK_IDX_KEY, String((idx + 1) % pool.length));
+      window.localStorage.setItem(FALLBACK_IDX_KEY, String((idx + 1) % pool.length));
     } catch (_) {
       idx = Math.floor(Math.random() * pool.length);
     }
@@ -409,7 +409,7 @@
 
   function readLoaderCache() {
     try {
-      const raw = localStorage.getItem(CACHE_KEY);
+      const raw = window.localStorage.getItem(CACHE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") return parsed;
@@ -436,7 +436,7 @@
       base_name: String(meta.base_name || "住所").trim() || "住所",
       city_name: String(tr.city || firstCity || "起始之地").trim() || "起始之地"
     };
-    try { localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); } catch (_) {}
+    try { window.localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); } catch (_) {}
   }
 
   function formatSubtitle(tpl, cache) {
@@ -681,7 +681,7 @@
       stInfo = BASIC_FALLBACK_LOADERS[activeStyleKey] || BASIC_FALLBACK_LOADERS.starlight_orbit;
     }
     let customTitle = "";
-    try { customTitle = localStorage.getItem(CUSTOM_TITLE_KEY) || ""; } catch (_) {}
+    try { customTitle = window.localStorage.getItem(CUSTOM_TITLE_KEY) || ""; } catch (_) {}
     const title = customTitle.trim() || stInfo.titles[Math.floor(Math.random() * stInfo.titles.length)] || "少女祈祷中 · · ·";
     const subTpl = stInfo.subtitles[Math.floor(Math.random() * stInfo.subtitles.length)];
     const subtitle = formatSubtitle(subTpl, cache);
@@ -774,7 +774,7 @@
 
   function shouldPromptFirstTime(packObj) {
     try {
-      if (localStorage.getItem(WIZARD_PROMPTED_KEY) === "1") return false;
+      if (window.localStorage.getItem(WIZARD_PROMPTED_KEY) === "1") return false;
     } catch (_) {}
     if (!packObj || !packObj.pack_meta) return true;
     const wc = packObj.world_config || {};
@@ -784,7 +784,7 @@
   }
 
   function markWizardPrompted() {
-    try { localStorage.setItem(WIZARD_PROMPTED_KEY, "1"); } catch (_) {}
+    try { window.localStorage.setItem(WIZARD_PROMPTED_KEY, "1"); } catch (_) {}
   }
 
   function showFirstVisitAskModal() {
@@ -2345,8 +2345,8 @@
     },
     setCustomLoaderTitle: (title) => {
       try {
-        if (title) localStorage.setItem(CUSTOM_TITLE_KEY, String(title).trim());
-        else localStorage.removeItem(CUSTOM_TITLE_KEY);
+        if (title) window.localStorage.setItem(CUSTOM_TITLE_KEY, String(title).trim());
+        else window.localStorage.removeItem(CUSTOM_TITLE_KEY);
       } catch (_) {}
     }
   };

@@ -5,6 +5,14 @@
 #feLayoutSize[hidden] {
   display: none !important;
 }
+.studio-list-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.studio-list-pager :is(input, select) { width: auto; max-width: 100%; }
 
 #feRoomBack {
   flex: 0 0 auto;
@@ -1722,6 +1730,27 @@ textarea { min-height: 70px; resize: vertical; }
 .fe-floor-lead { background: #fde68a; color: #78350f; }
 .fe-viewport-tools { margin-block: 6px; }
 .fe-viewport-tools[hidden] { display: none; }
+.fe-interior-tools > :not(#feLabelToggle):not(#feLabelPopover) { display: none; }
+.fe-label-popover {
+  position: fixed; inset: 0 auto auto 0; margin: 0; padding: 10px 14px;
+  width: min(290px, calc(100vw - 16px)); box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--card); color: var(--text); font-size: 12px;
+  box-shadow: 0 6px 22px #0003;
+}
+.fe-label-scale-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px;
+}
+.fe-label-popover .fe-label-scale-row { grid-template-columns: auto minmax(0, 1fr) 4ch; }
+.fe-label-scale-row label { margin: 0; }
+.fe-label-scale-row input[type="range"] {
+  width: 100%; min-width: 0; height: 28px; margin: 0; padding: 0; border: 0;
+  background: transparent; box-shadow: none; accent-color: var(--primary);
+}
+.fe-label-scale-row input[type="range"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.fe-label-scale-row output { text-align: end; font-size: 12px; font-variant-numeric: tabular-nums; }
+.fe-label-inspector { margin-top: 10px; }
+.fe-label-inspector[hidden] { display: none; }
 .fe-svg.fe-panning, .fe-svg.fe-panning * { cursor: grabbing !important; }
 .fe-svg {
   width: 100%; height: 470px; display: block;
@@ -1737,7 +1766,24 @@ textarea { min-height: 70px; resize: vertical; }
 }
 .fe-shape-cell.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 .fe-room-label-bg { pointer-events: none; }
-.fe-room-label-txt { pointer-events: none; font-family: inherit; }
+.fe-room-label-txt, .fe-corridor-label-txt, .fe-furniture-label-txt {
+  pointer-events: none; font-family: inherit; fill: #172238;
+  stroke: rgba(255, 255, 255, .94); stroke-linejoin: round; paint-order: stroke fill;
+}
+.fe-corridor-label-txt { fill: #172238; stroke: #fff; }
+.fe-label-selected { fill: #1646a0; }
+:root:is([data-theme="dark"], [data-theme="nightblue"]) :is(.fe-room-label-txt, .fe-corridor-label-txt, .fe-furniture-label-txt) {
+  fill: #f8fafc; stroke: rgba(15, 23, 42, .96);
+}
+:root:is([data-theme="dark"], [data-theme="nightblue"]) .fe-label-selected { fill: #bfdbfe; }
+.fe-label-drag-toggle { display: flex; align-items: center; gap: .4rem; }
+.fe-label-drag-toggle input { width: auto; }
+.fe-label-hit { fill: transparent; stroke: transparent; }
+[data-fe-label] :is(text, .fe-label-hit) { pointer-events: all; cursor: grab; }
+[data-fe-label]:hover .fe-label-hit, .fe-label-dragging .fe-label-hit {
+  fill: #60a5fa26; stroke: #60a5fa; stroke-width: 1;
+}
+.fe-label-dragging[data-fe-label] :is(text, .fe-label-hit) { cursor: grabbing; }
 
 
 /* ========== Residence blueprint enhancement layer ========== */
@@ -2200,6 +2246,12 @@ textarea { min-height: 70px; resize: vertical; }
 .nation-watermark-hit:hover text {
   opacity: 0.96 !important;
 }
+.nation-watermark-hit[style*="cursor: grab"] text { stroke: rgba(255,255,255,.55); stroke-width: 6; }
+.world-label-size { position: relative; z-index: 5; }
+.world-label-size summary { cursor: pointer; list-style: none; border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; font-size: 12px; font-weight: 700; }
+.world-label-size-pop { position: absolute; top: calc(100% + 5px); right: 0; width: 220px; padding: 10px; display: grid; gap: 7px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); box-shadow: 0 8px 24px #0002; }
+.world-label-size-pop label { display: grid; grid-template-columns: 1fr; gap: 3px; margin: 0; font-size: 12px; }
+.world-label-size-pop input { width: 100%; }
 
 .nation-color-row {
   display: flex;

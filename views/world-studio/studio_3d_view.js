@@ -70,8 +70,9 @@
     brush.textAlign = "center";
     brush.textBaseline = "middle";
     brush.lineWidth = 4;
-    for (const { anchor, name, color } of territory.regions) {
+    for (const { anchor, name, color, labelScale = 1 } of territory.regions) {
       if (!anchor || !name) continue;
+      brush.font = `bold ${(island ? 30 : 38) * labelScale * (window.getWorldLabelScale?.("nation") || 1)}px Georgia, "Songti SC", SimSun, serif`;
       brush.strokeStyle = "#182333";
       brush.globalAlpha = island ? .64 : .86;
       brush.strokeText(name, anchor.x, anchor.y);
@@ -2679,7 +2680,7 @@
   function layout(view, data) {
     view.data = data;
     const customBackdrop = data.scope === "world" ? getBackdropState(data) : null;
-    const structure = data.scope === "world" ? [data.surface.revision, data.visual.season, data.nodes.map(({ x, y, name, capital }) => [x, y, name, capital]), data.routes, relief, data.territory?.revision, data.territory?.mode, data.territory?.regions.map(region => [region.name, region.color, region.anchor]), data.backdrop?.url, data.backdrop?.mode, data.backdrop?.reliefGain, Boolean(customBackdrop?.image)]
+    const structure = data.scope === "world" ? [data.surface.revision, data.visual.season, data.nodes.map(({ x, y, name, capital }) => [x, y, name, capital]), data.routes, relief, data.territory?.revision, data.territory?.mode, data.territory?.regions.map(region => [region.name, region.color, region.anchor, region.labelScale]), data.backdrop?.url, data.backdrop?.mode, data.backdrop?.reliefGain, Boolean(customBackdrop?.image)]
       : [data.name, data.style, data.visual.cityEdges, data.buildings.map(({ b, lay, cells }) => [b.id, b.name, b.type, b.is_ambient, lay, cells]), data.features];
     if (data.scope === "world") structure.push(window.pack?.pack_meta?.polar_ice_range ?? .4);
     const identity = JSON.stringify([data.scope, data.name, data.mode, data.visual.theme, data.dims, data.scope === "world" && data.mode === "city" && relief]);

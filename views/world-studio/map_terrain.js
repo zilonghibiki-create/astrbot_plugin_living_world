@@ -1297,6 +1297,18 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
           if (foundAnchor) anchor = foundAnchor;
         }
       }
+      if (t.label_x != null && t.label_y != null && Number.isFinite(Number(t.label_x)) && Number.isFinite(Number(t.label_y))) {
+        anchor = [Number(t.label_x), Number(t.label_y)];
+      }
+      if (area) {
+        const xs = points.map(point => point[0]), ys = points.map(point => point[1]);
+        anchor = [Math.max(Math.min(...xs), Math.min(Math.max(...xs), anchor[0])), Math.max(Math.min(...ys), Math.min(Math.max(...ys), anchor[1]))];
+        if (!pointInPolygon(anchor[0], anchor[1], points)) {
+          let nearest = points[0];
+          for (const point of points) if (Math.hypot(point[0] - anchor[0], point[1] - anchor[1]) < Math.hypot(nearest[0] - anchor[0], nearest[1] - anchor[1])) nearest = point;
+          anchor = [...nearest];
+        }
+      }
       const oceanAreas = window.pack?.world_config?.world_terrains || [];
       const labelOnOceanPolygon = t.kind === "lake" && oceanAreas.some(ocean => ocean && ocean.kind === "ocean"
         && Array.isArray(ocean.points) && ocean.points.length >= 3 && pointInPolygon(anchor[0], anchor[1], ocean.points));
@@ -1304,11 +1316,18 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
         && engine?.inspectTerrainAt?.(anchor[0], anchor[1])?.kind === "ocean";
       const fogMasked = getRoleFogStatusAt(anchor[0], anchor[1]) === "unknown";
       if (!labelOnOceanPolygon && !labelOnProceduralOcean && !fogMasked) {
+        const editable = window.isMapEditUnlocked?.();
+        const scale = (window.getWorldLabelScale?.("terrain") ?? 1)
+          * (t.label_scale != null && Number.isFinite(Number(t.label_scale)) ? Math.max(0.6, Math.min(2.2, Number(t.label_scale))) : 1);
+        const size = 13 * scale;
         const label = createSvgEl("text", {
-          x: anchor[0], y: anchor[1] - 10, fill: "#fffaf0", stroke: "#213449", "stroke-opacity": 0.8,
-          "stroke-width": 2.5, "paint-order": "stroke", "stroke-linejoin": "round", "font-size": 13,
-          "text-anchor": "middle", "pointer-events": "none"
+          x: anchor[0], y: anchor[1], fill: "#fffaf0", stroke: "#213449", "stroke-opacity": 0.8,
+          "stroke-width": 2.5, "paint-order": "stroke", "stroke-linejoin": "round", "font-size": size,
+          "text-anchor": "middle", "pointer-events": editable ? "visiblePainted" : "none",
+          "data-world-label": "terrain", "data-label-id": String(t.id || "")
         });
+        label.style.fontSize = `${size}px`;
+        if (editable) label.style.cursor = "grab";
         label.textContent = t.name;
         layer.appendChild(label);
       }
@@ -1323,7 +1342,7 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
     const pal = getPalette();
     const engine = scope === "world" ? window.LivingWorldStudioMapEngine : null;
     const hasProceduralBase = Boolean(engine?.isProceduralBaseActive());
-    const customBackdrop = Boolean(engine?.activeBackdropRef());
+    const customBackdrop = engine?.getBackdrop()?.status === "ready";
     const dims = scope === "world" ? window.getActiveMapWorldSize?.() || { w: 2400, h: 1500 } : null;
     const biome = scope === "world" ? getActiveWorldBiomeStyle() : "normal";
 
@@ -2549,6 +2568,17 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
       ? (sel.unbuildable !== undefined ? Boolean(sel.unbuildable) : Boolean(activeDef.unbuildable))
       : Boolean(st.unbuildable);
 
+    if (scope === "world" && sel) {
+      const scaleRow = document.createElement("span");
+      scaleRow.className = "toolbar";
+      const scaleInput = document.createElement("input"); scaleInput.type = "range"; scaleInput.min = "60"; scaleInput.max = "220"; scaleInput.value = String(Math.round((Number(sel.label_scale) || window.getWorldLabelScale?.("terrain") || 1) * 100)); scaleInput.setAttribute("aria-label", "地形名字号");
+      scaleInput.oninput = () => { sel.label_scale = Number(scaleInput.value) / 100; window.markPackDirty?.(); rerenderScopeMap(scope); };
+      const defaultBtn = document.createElement("button"); defaultBtn.type = "button"; defaultBtn.textContent = "恢复默认"; defaultBtn.onclick = () => { delete sel.label_scale; window.markPackDirty?.(); syncToolbarUi(scope); rerenderScopeMap(scope); };
+      const positionBtn = document.createElement("button"); positionBtn.type = "button"; positionBtn.textContent = "重置文字位置"; positionBtn.onclick = () => { delete sel.label_x; delete sel.label_y; window.markPackDirty?.(); rerenderScopeMap(scope); };
+      const scaleLabel = document.createElement("span"); scaleLabel.textContent = "地形名字号";
+      scaleRow.append(scaleLabel, scaleInput, defaultBtn, positionBtn); bar.appendChild(scaleRow);
+    }
+
     const kindSel = document.createElement("select");
     kindSel.style.width = "auto";
     Object.entries(defsMap).forEach(([k, d]) => {
@@ -3465,6 +3495,7 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
       });
     },
     isEditingWorld: () => Boolean(editState.world.active),
+    isPointInTerrain: (x, y, terrain) => Array.isArray(terrain?.points) && pointInPolygon(x, y, terrain.points),
     isEditingCity: () => Boolean(editState.city.active),
     isEditing: (scope) => Boolean(editState[scope] && editState[scope].active),
     renderWorldLayer,

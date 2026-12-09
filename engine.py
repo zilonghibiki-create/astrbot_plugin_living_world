@@ -21,6 +21,7 @@ from typing import Any
 from astrbot.api import logger
 
 from . import lore_service as ls
+from . import npc_schedule_service as ns
 from . import page_io_service as pio
 from . import room_semantics as rs
 from . import world_rules as wr
@@ -355,6 +356,7 @@ def _normalize_furniture_list(raw_list: Any, *, room_cols: int = _ROOM_GRID_COLS
             "x": _safe_int(item.get("x"), 0, 0, max(0, room_cols - eff_w)),
             "y": _safe_int(item.get("y"), 0, 0, max(0, room_rows - eff_h)),
             "w": w, "h": h, "rot": rot,
+            **pio.normalize_label_fields(item),
         }
         img = _normalize_image_ref(item.get("image_ref"))
         if img:
@@ -392,6 +394,7 @@ def _normalize_corridors(raw_list: Any, cols: int, rows: int) -> list[dict[str, 
             "x": _safe_int(item.get("x"), 0, 0, max(0, cols - w)),
             "y": _safe_int(item.get("y"), 0, 0, max(0, rows - h)),
             "w": w, "h": h,
+            **pio.normalize_label_fields(item),
         })
         _normalize_floor_material(item, out[-1])
     return out
@@ -531,6 +534,7 @@ def _normalize_floor_item(raw_fl: Any, idx: int, *, include_rooms: bool = False)
                 "noise_level": wr.infer_room_noise_level(rm),
                 "w": rw, "h": rh,
                 "furniture": _normalize_furniture_list(rm.get("furniture"), room_cols=rc, room_rows=rr),
+                **pio.normalize_label_fields(rm),
             }
             _normalize_floor_material(rm, rm_out)
             rm_out.update(rs.normalize_room_fields(rm))
@@ -621,6 +625,18 @@ def _normalize_terrains_list(raw_list: Any, *, allowed_kinds: frozenset[str], ma
             "width": _safe_int(item.get("width"), 18 if kind == "river" else 10, 2, 160),
             "unbuildable": _safe_bool(item.get("unbuildable"), kind in {"ocean", "lake", "river", "stream", "pond", "mountain"}),
         }
+        if "label_x" in item and "label_y" in item:
+            try:
+                label_x, label_y = float(item["label_x"]), float(item["label_y"])
+            except (TypeError, ValueError, OverflowError):
+                label_x = label_y = math.nan
+            if math.isfinite(label_x) and math.isfinite(label_y):
+                t_out["label_x"] = round(max(0.0, min(max_x, label_x)), 1)
+                t_out["label_y"] = round(max(0.0, min(max_y, label_y)), 1)
+        if "label_scale" in item:
+            label_scale = _safe_float(item.get("label_scale"), 1.0, 0.6, 2.2)
+            if math.isfinite(label_scale):
+                t_out["label_scale"] = round(label_scale, 3)
         note = str(item.get("note") or "").strip()
         if note:
             t_out["note"] = note
@@ -761,6 +777,12 @@ def _normalize_indoor_zones(raw_zones: Any, base_floors: list[dict[str, Any]]) -
             z_out["furniture"] = _normalize_furniture_list(z_out["furniture"], room_cols=rc, room_rows=rr)
         else:
             z_out.pop("furniture", None)
+        label_fields = pio.normalize_label_fields(z_out, include_defaults=True)
+        for field, value in label_fields.items():
+            if value is None:
+                z_out.pop(field, None)
+            else:
+                z_out[field] = value
         img = _normalize_image_ref(z_out.get("image_ref"))
         if img:
             z_out["image_ref"] = img
@@ -1172,6 +1194,18 @@ class LivingWorldEngine:
                         "color": str(n.get("color") or "").strip()[:32],
                         "capital": str(n.get("capital") or "").strip()[:80],
                     }
+                    if "label_x" in n and "label_y" in n:
+                        try:
+                            label_x, label_y = float(n["label_x"]), float(n["label_y"])
+                        except (TypeError, ValueError, OverflowError):
+                            label_x = label_y = math.nan
+                        if math.isfinite(label_x) and math.isfinite(label_y):
+                            n_out["label_x"] = round(max(0.0, min(max_w, label_x)), 1)
+                            n_out["label_y"] = round(max(0.0, min(max_h, label_y)), 1)
+                    if "label_scale" in n:
+                        label_scale = _safe_float(n.get("label_scale"), 1.0, 0.6, 2.2)
+                        if math.isfinite(label_scale):
+                            n_out["label_scale"] = round(label_scale, 3)
                     desc_n = str(n.get("desc") or "").strip()[:300]
                     if desc_n:
                         n_out["desc"] = desc_n
@@ -1294,6 +1328,7 @@ class LivingWorldEngine:
                     seen_rnames.add(rname)
                     clean_roster.append({
                         **r,
+                        **pio.normalize_roster_traits(r),
                         "name": rname,
                         "only_cities": _safe_str_list(r.get("only_cities")),
                         "track_away": _safe_bool(r.get("track_away"), False),
@@ -2368,11 +2403,13 @@ class LivingWorldEngine:
             state = self.world_state
             if not isinstance(state, dict) or state.get("date") != self._effective_day_key():
                 return None
+            world_now = self._world_now()
             return build_world_context_projection(
                 state=state, now=dt.datetime.now(zone),
                 timezone_name=timezone_name, scope=scope,
-                world_now=self._world_now(), sync_today=sync_today,
-                presence_summary=lambda area, **opts: self.presence_summary(state, area, **opts),
+                world_now=world_now, sync_today=sync_today,
+                presence_summary=lambda area, **opts: self.presence_summary(
+                    state, area, hhmm=world_now.strftime("%H:%M"), background=True, **opts),
             )
 
     def get_current_state_snapshot(self) -> dict[str, Any]:
@@ -2382,7 +2419,7 @@ class LivingWorldEngine:
             if (self.world_state and self.world_state.get("travel_mode") == travel_mode
                     and self._is_pack_revision_current(self.world_state.get("pack_revision"))
                     and self._is_state_structurally_valid(self.world_state, wc, travel_mode)):
-                return copy.deepcopy(self.world_state)
+                return copy.deepcopy(self.get_schedule_ready_snapshot())
             return copy.deepcopy(self.ensure_today_state())
 
     def get_desensitized_diagnostics(self) -> dict[str, Any]:
@@ -4252,7 +4289,8 @@ class LivingWorldEngine:
                 outbound_memory_note=new_outbound_note,
                 daily_roster_size=self.daily_roster_size,
             )
-            self._refresh_rule_schedule(updated)
+            updated["npc_schedule_revision"] = state.get("npc_schedule_revision", 0) + 1
+            self._refresh_rule_schedule(updated, reset_attempt=True)
             self.world_state = updated
             state_ok, seed_ok = self._save_daily_state()
             return state_ok, seed_ok, copy.deepcopy(self.world_state)
@@ -4524,13 +4562,14 @@ class LivingWorldEngine:
         remaining = [b for b in beats if b is not morning]
         beat_slots = [
             {"start": start, "end": end, "area": str(beat.get("area") or base_name),
-             "title": str(beat.get("event_type") or title), "desc": str(beat.get("event_desc") or desc),
+             "title": str(beat.get("event_type") or title), "desc": str(beat.get("raw_event_desc") or beat.get("event_desc") or desc),
+             "zone_id": str(beat.get("zone_id") or ""), "building_id": str(beat.get("building_id") or ""),
              "source": str(beat.get("source") or "indoor")}
             for (start, end, title, desc), beat in zip([
                 ("09:15", "11:30", "上午整理", "把手边待办分成几件小事，先收尾最紧要的一件。"),
                 ("14:00", "16:45", "午后阅读", "翻几页书，把想继续琢磨的一段夹上书签。"),
-                ("17:15", "18:15", "傍晚观天色", weather_precursor or "到窗边看看光线的变化，再倒杯水歇一歇。"),
-                ("20:30", "21:45", "夜间放松", "放一首轻音乐，慢慢把桌面收拾干净。"),
+                ("17:30", "18:15", "傍晚观天色", weather_precursor or "到窗边看看光线的变化，再倒杯水歇一歇。"),
+                ("20:30", "21:30", "夜间放松", "放一首轻音乐，慢慢把桌面收拾干净。"),
             ], [morning or {}, *(remaining + [{}, {}, {}])[:3]], strict=True)
         ]
         # 前六段保留三餐、主要活动与两端睡眠；再按优先级展开可选活动。
@@ -4567,7 +4606,8 @@ class LivingWorldEngine:
             if function != "bedroom" and slot.get("source") in {"eco_work", "eco_shop", "outbound", "voyage"}:
                 continue
             mentioned = room_names.findall(desc) + room_names.findall(title) if room_names else []
-            bound = [rooms_by_name[name] for name in mentioned if rooms_by_name[name] in accessible]
+            explicit = next((room for room in accessible if room.get("id") and room["id"] == slot.get("zone_id")), None)
+            bound = ([explicit] if explicit else []) + [rooms_by_name[name] for name in mentioned if rooms_by_name[name] in accessible]
             matching = [room for room in accessible if rs.room_function(room) == function]
             owned = [room for room in matching if room.get("room_owner_mode") == "protagonist"]
             public = [room for room in matching if room.get("room_owner_mode", "public") == "public"]
@@ -4583,14 +4623,36 @@ class LivingWorldEngine:
                         slot["desc"] = f"在{room['name']}休息"
                     else:
                         slot["desc"] = room_names.sub(lambda _: room["name"], desc)
-            elif slot.get("zone_id") and not any(room.get("id") == slot["zone_id"] for room in rooms):
+            elif slot.get("zone_id") and not explicit:
                 slot.pop("zone_id")
                 slot["area"] = base_name
         slots.sort(key=lambda slot: slot["start"])
         return slots
 
+    def npc_schedules_for(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        """读取今日行程；为旧档和只读调用即时计算缺失部分。
+
+        Args:
+            state: 当前世界日状态。
+
+        Returns:
+            今日出场人名到五段日程的映射；不修改状态。
+        """
+        schedules = state.get("npc_schedules")
+        if isinstance(schedules, dict) and set(schedules) == set(ns.daily_cast(state)):
+            return schedules
+        wc = self.active_pack.get("world_config") or {}
+        travel = state.get("travel") or {}
+        city = travel.get("city") if travel.get("status") == "docked" else ""
+        home = (self.active_pack.get("pack_meta") or {}).get("home_city", "") if self._effective_state_subject(state) == "character_solo" else ""
+        mutex, _ = self._build_mutex_map(wc)
+        return ns.build_npc_schedules(state, wc, mutex, city or home, residence_city=home)
+
     def _refresh_rule_schedule(self, state: dict[str, Any], *, reset_attempt: bool = False) -> None:
         """重建独立日程并更新用于拒收过期 AI 结果的标记。"""
+        state.pop("npc_schedules", None)
+        schedules = self.npc_schedules_for(state)
+        state["npc_schedules"] = schedules
         state.update(
             daily_schedule=self._build_daily_schedule(
                 travel_state=state.get("travel") or {}, meals=state.get("meals") or {},
@@ -4603,6 +4665,58 @@ class LivingWorldEngine:
             schedule_source="rule_template",
             schedule_guard=uuid.uuid4().hex,
         )
+        if schedules:
+            wc = self.active_pack.get("world_config") or {}
+            rooms = {row["id"]: row for row in wc.get("indoor_zones", []) if row.get("id")}
+            profiles = {row["name"]: row for row in wc.get("roster", [])}
+            mutex, _ = self._build_mutex_map(wc)
+            blocked = mutex.get(state.get("character_name"), set())
+            names = [name for _, name in sorted((-len(name), name) for name in profiles)]
+            pattern = re.compile("|".join(re.escape(name) if not name.isascii() else
+                                 rf"(?<!\w){re.escape(name)}(?!\w)" for name in names)) if names else None
+            used = set()
+            for slot in state["daily_schedule"]:
+                source = slot.get("source")
+                if source not in {"indoor", "meal", "outbound", "eco_work", "eco_shop"}:
+                    continue
+                room = rooms.get(slot.get("zone_id"), {})
+                public = room and room.get("room_owner_mode", "public") == "public" and not room.get("room_owner_name")
+                sleep = rs.activity_function(slot["title"], slot["desc"]) == "bedroom"
+                desc = slot["desc"]
+                named = set(pattern.findall(desc)) if pattern else set()
+                options = []
+                for name, plan in schedules.items():
+                    if name in blocked or sleep or (room and not public):
+                        continue
+                    npc = ns.resolve_npc_slot_at(plan, slot["start"])
+                    if not npc or npc is not ns.resolve_npc_slot_at(plan, ns.last_minute(slot["end"])):
+                        continue
+                    actual_room = rooms.get(npc["room_id"], {})
+                    floor = room.get("floor_id")
+                    exact = ns.same_place(npc, slot["area"], slot.get("zone_id"), slot.get("building_id"))
+                    nearby = public and floor and actual_room.get("floor_id") == floor and actual_room.get("room_owner_mode", "public") == "public" and not actual_room.get("room_owner_name")
+                    if exact or nearby:
+                        options.append((not exact, name in used, name not in named,
+                                        hashlib.sha256(f"{state.get('date')}|{slot['start']}|{name}".encode()).digest(), name, npc))
+                if not options:
+                    if named or _GENERIC_PERSON_RE.search(desc):
+                        slot["desc"] = "按原计划做完手边的事，稍作歇息。"
+                    continue
+                different_room, _, _, _, name, npc = min(options)
+                used.add(name)
+                profile = profiles.get(name, {})
+                if named - {name} or different_room and (named or _GENERIC_PERSON_RE.search(desc)):
+                    desc = "按原计划做完手边的事。"
+                elif _GENERIC_PERSON_RE.search(desc):
+                    desc = _GENERIC_PERSON_RE.sub(lambda _: name, desc)
+                encounter = f"经过同层的{npc['room_name']}时遇见{name}" if different_room else f"在这里遇见{name}"
+                if hobby := " ".join(str(profile.get("hobbies") or "").split())[:24]:
+                    encounter += f"，顺口聊起对方平时喜欢的{hobby}"
+                if personality := " ".join(str(profile.get("personality") or "").split())[:18]:
+                    encounter += f"，谈吐间流露出平日里{personality}的一面"
+                if speech := " ".join(str(profile.get("speech_style") or "").split())[:18]:
+                    encounter += f"，语风依旧是熟悉的{speech}"
+                slot.update(desc=desc.rstrip("。") + "。" + encounter + "。", participants=[name])
         if reset_attempt:
             state.pop("schedule_ai_attempted", None)
 
@@ -4619,6 +4733,8 @@ class LivingWorldEngine:
     def _schedule_settings_changed(self, state: Mapping[str, Any]) -> bool:
         return (state.get("daily_schedule_count") != self.daily_schedule_count
                 or state.get("schedule_ai_enabled") != self.ai_daily_schedule_enabled
+                or not isinstance(state.get("npc_schedules"), dict)
+                or set(state["npc_schedules"]) != set(ns.daily_cast(state))
                 or not state.get("schedule_guard")
                 or len(state.get("daily_schedule") or []) != self.daily_schedule_count)
 
@@ -4850,7 +4966,7 @@ class LivingWorldEngine:
                 updated, b_rec = self._reconcile_deleted_or_renamed_buildings(updated, wc)
                 updated, z_rec = self._reconcile_deleted_or_renamed_zones(updated, wc)
                 settings_changed = self._schedule_settings_changed(updated)
-                if settings_changed or any(
+                if settings_changed or b_rec or z_rec or any(
                     updated.get(field) != self.world_state.get(field) for field in
                     ("daily_beats", "roster", "travel", "base_name", "character_name", "weather", "meals", "carry_item")
                 ):
@@ -5049,6 +5165,7 @@ class LivingWorldEngine:
                 for field in ("companion_schedule_archive", "ai_schedule_archive"):
                     if field in self.world_state:
                         state[field] = self.world_state[field]
+                state["npc_schedule_revision"] = self.world_state.get("npc_schedule_revision", 0) + int(force_reroll)
             if (cur_date == today and not force_reroll and self.world_state.get("schedule_ai_attempted")
                     and not self._schedule_settings_changed(self.world_state)):
                 state["schedule_ai_attempted"] = True
@@ -6370,6 +6487,10 @@ class LivingWorldEngine:
             if not self.enabled:
                 return system_prompt, prompt
             hint = companion_hint if companion_hint is not None else self.extract_companion_hint(system_prompt, prompt)
+            companion_has_schedule = companion_linked and any(
+                marker in (system_prompt or "") or marker in (prompt or "")
+                for marker in ("拟人化日程素材：", "当前计划时段（未确认执行）：")
+            )
             state = self.ensure_today_state(companion_hint=hint)
             dyn_hints = self._update_dynamics_and_relationships(
                 user_id=user_id, is_group=is_group, msg=current_msg or "",
@@ -6396,7 +6517,15 @@ class LivingWorldEngine:
             elif hint.get("companion_status") == "docked":
                 docked_city = str(hint.get("companion_city") or "").strip()
 
-            core_eco_lines, extra_eco_lines = self._build_runtime_ecology_sections(state=state, hint=hint, dyn_hints=dyn_hints, current_msg=cur_msg_clean)
+            inject_mode = str(self._cfg("lorebook_engine", "inject_position", "hybrid_cache_safe") or "hybrid_cache_safe")
+            total_budget, max_hits = self._chat_background_limits()
+            system_tail = inject_mode == "system_tail" or not prompt_writable
+            header = "\n\n[动态世界参考]\n" if system_tail else "\n\n[动态世界参考（仅作背景辅助，勿复读方括号标签）]\n"
+            core_eco_lines, extra_eco_lines = self._build_runtime_ecology_sections(
+                state=state, hint=hint, dyn_hints=dyn_hints, current_msg=cur_msg_clean,
+                companion_linked=companion_linked, companion_has_schedule=companion_has_schedule,
+                schedule_budget=total_budget - len(header),
+            )
             aux_dynamic_sections: list[str] = []
             if not companion_linked and self._cfg_bool("persona_guards", "enable_context_persona_split", True) and (sh := self._build_persona_split_hint(user_id=user_id, is_group=is_group)):
                 aux_dynamic_sections.append(sh)
@@ -6408,10 +6537,6 @@ class LivingWorldEngine:
             if self._cfg_bool("persona_guards", "unknown_entity_search_hint", True) and re.search(r"(认识|知道).{1,12}(吗|嘛|是谁)|这是谁|强不强|怎么用", current_msg or ""):
                 aux_dynamic_sections.append("[百科兜底提醒] 若对方询问了未收录的人物或外号，查不到时请诚实表示不太熟悉，严禁编造经历。")
 
-            inject_mode = str(self._cfg("lorebook_engine", "inject_position", "hybrid_cache_safe") or "hybrid_cache_safe")
-            total_budget = _safe_int(self._cfg("lorebook_engine", "max_inject_chars", 2800), 2800, 300, 16000)
-            system_tail = inject_mode == "system_tail" or not prompt_writable
-            header = "\n\n[动态世界参考]\n" if system_tail else "\n\n[动态世界参考（仅作背景辅助，勿复读方括号标签）]\n"
             new_sys = self._override_conflicting_system_lines(system_prompt or "", state)
             new_prompt = prompt or ""
 
@@ -6426,6 +6551,7 @@ class LivingWorldEngine:
                     session_id=session_id, user_id=user_id, group_id=group_id, is_group=is_group,
                     current_msg_text=cur_msg_clean, history_text=history_text, docked_city_text=docked_city,
                     history_messages=history_parts,
+                    max_hits_per_turn=max_hits,
                     total_budget=total_budget, header_len=len(header),
                     core_eco_lines=core_eco_lines, extra_eco_lines=extra_eco_lines,
                     default_sticky=_safe_int(self._cfg("lorebook_engine", "default_sticky_turns", 3), 3, 0),
@@ -6622,7 +6748,7 @@ class LivingWorldEngine:
             self._compiled_cache[ck] = ls.compile_keyword_pattern(kw, case_sensitive, whole_word, allow_regex=allow_regex)
         return self._compiled_cache[ck]
 
-    def presence_summary(self, state, area="", *, current_msg="", line_limit=180, group_limit=8):
+    def presence_summary(self, state, area="", *, current_msg="", line_limit=180, group_limit=8, hhmm="", background=False):
         """按实际位置精选在场人物。
 
         Args:
@@ -6635,42 +6761,38 @@ class LivingWorldEngine:
         Returns:
             最多八人，按地点分组的短句。
         """
-        roster = state.get("roster") or {}
-        present = set().union(*(roster.get(field) or [] for field in ("on_duty", "returning", "local_guests")))
-        rooms = {z["name"]: z for z in self.active_pack.get("world_config", {}).get("indoor_zones", []) if z.get("name")}
-        parts = [p.strip() for p in re.split(r"[·・]", str(area or ""))]
-        floor = rooms.get(parts[-1], {}).get("floor_id")
-        building = "·".join(parts[:-1])
-        msg = current_msg.casefold()
+        wc = self.active_pack.get("world_config") or {}
+        profiles = {row["name"]: row for row in wc.get("roster", [])}
+        mutex, _ = self._build_mutex_map(wc)
+        blocked = mutex.get(state.get("character_name"), set())
+        clock = hhmm or self._world_now().strftime("%H:%M")
         candidates = []
-        for row in state.get("character_locations") or []:
-            name = row.get("name")
-            if name not in present or name == state.get("character_name"):
+        for name, plan in self.npc_schedules_for(state).items():
+            slot = ns.resolve_npc_slot_at(plan, clock)
+            if name in blocked or not slot or not (slot["room_name"] or slot["building_name"]):
                 continue
-            spot = str(row.get("spot") or "").removesuffix("（刚会合归来）").strip()
-            if not spot:
+            direct = bool(re.search(r"(?<![a-z0-9_])" + re.escape(name.casefold()) + r"(?![a-z0-9_])", current_msg.casefold()))
+            same = ns.same_place(slot, area)
+            if not (background or direct or same):
                 continue
-            rank = 0 if re.search(r"(?<![a-z0-9_])" + re.escape(name.casefold()) + r"(?![a-z0-9_])", msg) else (
-                1 if spot in (str(area), parts[-1]) else
-                2 if (floor and rooms.get(spot, {}).get("floor_id") == floor) or (building and spot.startswith(building + "·")) else
-                3 if spot in rooms and rooms[spot].get("room_owner_mode", "public") == "public" else 4)
-            candidates.append((rank, spot, name))
-        groups = {}
-        seen = set()
-        for _, spot, name in sorted(candidates):
-            if len(seen) >= 8:
-                break
-            if name in seen or (spot not in groups and len(groups) >= group_limit):
-                continue
-            label = " ".join(spot.split())[:min(40, line_limit // 2)]
-            text = groups.get(spot, label + " → ")
-            addition = ("、" if spot in groups else "") + " ".join(name.split())
-            if len(text + addition) <= line_limit:
-                groups[spot] = text + addition
-                seen.add(name)
-        return list(groups.values())
+            candidates.append((0 if direct else 1 if same else 2, slot["location"], name))
+        lines = []
+        for _, spot, name in sorted(candidates)[:min(group_limit, 6 if background else 3)]:
+            fields = ("personality", "hobbies", "speech_style") if background else ("personality", "speech_style")
+            bits = [" ".join(str(profiles.get(name, {}).get(field) or "").split())[:7 if background else 12] for field in fields]
+            label = f"{' '.join(spot.split())[:18]} → {' '.join(name.split())[:line_limit // 2]}"
+            if traits := "／".join(bit for bit in bits if bit):
+                label += f"（{traits}）"
+            lines.append(label[:line_limit])
+        return lines
 
-    def _build_runtime_ecology_sections(self, *, state: dict[str, Any], hint: dict[str, Any], dyn_hints: list[str], current_msg: str = "") -> tuple[list[str], list[str]]:
+    def _chat_background_limits(self) -> tuple[int, int]:
+        legacy_chars = _safe_int(self._cfg("lorebook_engine", "max_inject_chars", 2800), 2800, 300, 16000)
+        world_chars = _safe_int(self._cfg("travel_and_ecology", "world_prompt_max_chars", 1200), 1200, 400, 4000)
+        hits = _safe_int(self._cfg("travel_and_ecology", "lore_max_hits_per_turn", 3), 3, 1, 10)
+        return min(legacy_chars, world_chars), hits
+
+    def _build_runtime_ecology_sections(self, *, state: dict[str, Any], hint: dict[str, Any], dyn_hints: list[str], current_msg: str = "", companion_linked: bool = False, companion_has_schedule: bool = False, schedule_budget: int | None = None) -> tuple[list[str], list[str]]:
         core_lines: list[str] = []
         extra_lines: list[str] = []
         tr = state.get("travel", {})
@@ -6680,7 +6802,7 @@ class LivingWorldEngine:
 
         # 世界观简介简注
         if meta.get("desc"):
-            core_lines.append(f"- 世界设定背景：{str(meta['desc'])[:180]}")
+            extra_lines.append(f"- 世界设定背景：{str(meta['desc'])[:180]}")
 
         if self._is_managing_travel(state) and tr.get("city"):
             mode_s = f"（{tr['transport_mode_name']}）" if tr.get("transport_mode_name") else ""
@@ -6713,20 +6835,131 @@ class LivingWorldEngine:
 
         rooms = self.active_pack.get("world_config", {}).get("indoor_zones", [])
         if rooms:
-            core_lines.append(rs.room_summary(rooms[:24]))
-            core_lines.append("描写室内行程时遵循房间功能与归属。就寝、午休及起床使用主角专属卧室；无专属标记时使用首间卧室。常驻人物优先使用其专属房间或公共区，仅在日程明确互动时进入他人的专属房间。")
+            extra_lines.append(rs.room_summary(rooms[:24]))
+            extra_lines.append("描写室内行程时遵循房间功能与归属。就寝、午休及起床使用主角专属卧室；无专属标记时使用首间卧室。常驻人物优先使用其专属房间或公共区，仅在日程明确互动时进入他人的专属房间。")
 
         # 按当前分钟时刻注入正在进行的分时段日程
-        if sched := [s for s in (state.get("daily_schedule") or []) if isinstance(s, Mapping)]:
-            now_hm = clk["time_numeric"]
-            cur_slot = next((s for s in sched if str(s.get("start") or "") <= now_hm < str(s.get("end") or "")), None)
-            if cur_slot:
-                core_lines.append(f"- 此刻日程时段：{cur_slot.get('start')}-{cur_slot.get('end')} [{cur_slot.get('area')}] {cur_slot.get('title')}（{cur_slot.get('desc')}）")
+        now_hm = clk["time_numeric"]
+        compact = self._cfg_bool("travel_and_ecology", "chat_prompt_compact_mode", True)
+        archive = state.get("companion_schedule_archive") or {}
+        companion_schedule = (
+            self._cfg_bool("companion_bridge", "companion_integration", True)
+            and (companion_linked or self._cfg_bool("companion_bridge", "sync_companion_today", False))
+            and isinstance(archive, Mapping) and archive.get("date") == state.get("date") and archive.get("items")
+        )
+        slots = archive["items"] if companion_schedule else state.get("daily_schedule") or []
+        yield_schedule = companion_has_schedule or bool(companion_schedule)
+        sched = sorted((s for s in slots if isinstance(s, Mapping) and
+                        re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(s.get("start") or "")) and
+                        re.fullmatch(r"(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)", str(s.get("end") or ""))),
+                       key=lambda s: s["start"])
+        current = next((i for i, s in enumerate(sched) if (
+            s["start"] <= now_hm < s["end"] if s["start"] <= s["end"] else
+            now_hm >= s["start"] or now_hm < s["end"]
+        )), None)
+        active = sched[current] if current is not None else {}
+        yesterday_requested = compact and not yield_schedule and bool(re.search(r"昨天|昨日|昨早|昨晚", current_msg))
+        if not yield_schedule:
+            def slot_parts(slot: Mapping, *, defaults: bool = False) -> tuple[str, str, str]:
+                area = slot.get("area") or slot.get("location") or ""
+                title = slot.get("title") or slot.get("activity") or ""
+                desc = slot.get("desc") or slot.get("description") or ""
+                return tuple(" ".join(str(value).split()) or fallback for value, fallback in (
+                    (area, "地点未记" if defaults else ""), (title, "活动未记" if defaults else ""), (desc, ""),
+                ))
+
+            def detail_line(slot: Mapping, label: str) -> str:
+                area, title, desc = slot_parts(slot)
+                return f"- {label}：{slot['start']}-{slot['end']} [{area}] {title}" + (f"（{desc}）" if desc else "")
+
+            if compact:
+                next_i = next((i for i, s in enumerate(sched) if s["start"] > now_hm), len(sched))
+                focus = ([current, current - 1, current + 1] if current is not None else [next_i - 1, next_i])
+                focus = [i for i in focus if 0 <= i < len(sched)]
+                recall = []
+                yesterday_lines = []
+                periods = (
+                    (r"早上|早晨|今早|清晨|早餐|昨早", "05:00", "10:00"),
+                    (r"上午", "06:00", "12:00"),
+                    (r"中午|午饭|午餐|午间", "11:30", "14:00"),
+                    (r"下午|午后", "13:00", "18:00"),
+                    (r"傍晚|黄昏", "17:00", "20:00"),
+                    (r"晚上|今晚|昨晚|夜里|晚饭|晚餐", "18:00", "24:00"),
+                )
+                dated_parts = re.split(r"(今天|今日|今早|今晚|昨天|昨日|昨早|昨晚)", current_msg)
+                today_text = " ".join(marker + part for marker, part in zip([""] + dated_parts[1::2], dated_parts[::2])
+                                      if not marker.startswith("昨"))
+                yesterday_text = " ".join(marker + part for marker, part in zip(dated_parts[1::2], dated_parts[2::2]) if marker.startswith("昨"))
+                if re.search(r"刚才|方才|刚刚", today_text):
+                    previous = next((i for i in range(len(sched) - 1, -1, -1)
+                                     if sched[i]["start"] < now_hm and i != current), None)
+                    if previous is not None:
+                        recall.append(previous)
+                for words, start, end in periods:
+                    if re.search(words, today_text):
+                        matches = [i for i, slot in enumerate(sched) if start <= slot["start"] < end and i not in focus]
+                        recall.extend(matches[:2])
+                recall = list(dict.fromkeys(i for i in recall if i not in focus))[:2]
+                if yesterday_requested:
+                    try:
+                        yesterday = (dt.date.fromisoformat(str(state.get("date"))) - dt.timedelta(days=1)).isoformat()
+                    except (ValueError, OverflowError):
+                        yesterday = ""
+                    record = next((row for row in (state.get("history_days") or []) if isinstance(row, Mapping)
+                                   and yesterday and row.get("date") == yesterday), {})
+                    past = [slot for slot in (record.get("daily_schedule") or []) if isinstance(slot, Mapping)
+                            and isinstance(slot.get("start"), str) and isinstance(slot.get("end"), str)]
+                    windows = [(start, end) for words, start, end in periods if re.search(words, yesterday_text)]
+                    selected = [slot for slot in past if any(start <= slot["start"] < end for start, end in windows)] if windows else past
+                    if selected:
+                        yesterday_lines = [detail_line(slot, "昨日日程回顾") for slot in selected[:2]]
+                    else:
+                        for beat in (record.get("summary_beats") or [])[:2]:
+                            if isinstance(beat, Mapping) and beat.get("event_desc"):
+                                yesterday_lines.append(f"- 昨日活动摘要：[{beat.get('area') or '地点未记'}] {beat['event_desc']}")
+                        if not yesterday_lines and (note := state.get("yesterday_outbound_note")):
+                            yesterday_lines.append(f"- 昨日见闻余波：{note}")
+
+                # 优先保住整行简表；预算不足时把放不下的详写退回简表。
+                budget = schedule_budget if schedule_budget is not None else self._chat_background_limits()[0] - 32
+                clock = next(line for line in core_lines if line.startswith("- 当前世界时间："))
+                budget = max(0, budget - len(clock) - 1)
+                detailed: dict[int, str] = {}
+                recalled_yesterday: list[str] = []
+                compact_parts = [slot_parts(slot, defaults=True)[:2] for slot in sched]
+
+                def schedule_lines(width: int) -> list[str]:
+                    rest = [f"{slot['start']} {area[:width]}·{title[:width]}" for i, (slot, (area, title))
+                            in enumerate(zip(sched, compact_parts)) if i not in detailed]
+                    lines = [detailed[i] for i in focus + recall if i in detailed] + recalled_yesterday
+                    return lines + (["- 今日其余时段简表：" + "｜".join(rest)] if rest else [])
+
+                for i in focus[:1] + recall:
+                    label = "此刻日程时段" if i == current else "日程回顾" if i in recall else "相邻日程时段"
+                    detailed[i] = detail_line(sched[i], label)
+                    if len("\n".join(schedule_lines(1))) > budget:
+                        del detailed[i]
+                for line in yesterday_lines:
+                    recalled_yesterday.append(line)
+                    if len("\n".join(schedule_lines(1))) > budget:
+                        recalled_yesterday.pop()
+                for i in focus[1:]:
+                    detailed[i] = detail_line(sched[i], "相邻日程时段")
+                    if len("\n".join(schedule_lines(1))) > budget:
+                        del detailed[i]
+                width = next((n for n in range(12, 0, -1) if len("\n".join(schedule_lines(n))) <= budget), 1)
+                core_lines.remove(clock)
+                core_lines[:0] = [clock] + schedule_lines(width)
+            else:
+                indices = ([current] if current is not None else []) + [i for i in range(len(sched)) if i != current]
+                for i in indices:
+                    label = "此刻日程时段" if i == current else "今日日程时段"
+                    (core_lines if i == current else extra_lines).append(detail_line(sched[i], label))
 
         # 补齐当日活动切片与具体房间/建筑位置
-        if beats := [b for b in (state.get("daily_beats") or []) if isinstance(b, dict)]:
+        if not compact and not yield_schedule and (beats := [b for b in (state.get("daily_beats") or []) if isinstance(b, dict)]):
             beat_s = "；".join(f"[{b.get('area', '')}] {str(b.get('event_desc', ''))[:42]}" for b in beats[:5])
-            core_lines.append(f"- 今日具体位置与活动切片：{beat_s}")
+            extra_lines.append(f"- 今日具体位置与活动切片：{beat_s}")
 
         if meals := state.get("meals", {}):
             extra_lines.append(f"- 今日三餐参考：早({meals.get('breakfast','')}) / 午({meals.get('lunch','')}) / 晚({meals.get('dinner','')})")
@@ -6773,15 +7006,12 @@ class LivingWorldEngine:
         if dis_list := [d for d in (state.get("route_disruptions") or []) if isinstance(d, dict) and d.get("active")]:
             extra_lines.append("- 当前交通动态：" + "；".join(f"{d.get('from')}↔{d.get('to')}({d.get('reason')})" for d in dis_list[:2]))
 
-        now_hm = clk["time_numeric"]
-        active = next((s for s in (state.get("daily_schedule") or [])
-                       if isinstance(s, Mapping) and str(s.get("start", "")) <= now_hm < str(s.get("end", ""))), {})
-        if grouped := self.presence_summary(state, active.get("area") or active.get("location") or "", current_msg=current_msg, line_limit=72):
+        if grouped := self.presence_summary(state, active.get("area") or active.get("location") or "", current_msg=current_msg, line_limit=72, hhmm=now_hm):
             extra_lines.insert(0, "- 今日在场熟人（精选）：" + "；".join(grouped))
         # 仅当存在被追踪外出同伴时注入，无追踪对象时彻底降噪
         if away := [t for t in (state.get("away_tracks") or []) if isinstance(t, dict) and t.get("status") != "returned"]:
             extra_lines.append("- 同伴外出与返程轨迹（未会合不在场）：" + "；".join(f"{t.get('name')}@{t.get('current_city')}({t.get('reason')})" for t in away[:3]))
-        if state.get("yesterday_outbound_note"):
+        if not yesterday_requested and state.get("yesterday_outbound_note"):
             extra_lines.append(f"- 昨日见闻余波：{state['yesterday_outbound_note']}")
         if state.get("carry_item"):
             extra_lines.append(f"- 今日随身小物：{state['carry_item']}")
@@ -6877,10 +7107,10 @@ class LivingWorldEngine:
     def diagnose_lore_match(self, text: str, *, user_id: str = "", is_group: bool = True, group_id: str = "", session_id: str = "sandbox_test", history_text: str = "") -> dict[str, Any]:
         with self._lock:
             state = self.get_readonly_state_snapshot()
-            core_eco_lines, extra_eco_lines = self._build_runtime_ecology_sections(state=state, hint={}, dyn_hints=[])
+            core_eco_lines, extra_eco_lines = self._build_runtime_ecology_sections(state=state, hint={}, dyn_hints=[], current_msg=text[:800])
             tr_cur = state.get("travel") if isinstance(state.get("travel"), dict) else {}
             docked_city = str(tr_cur.get("city") or "").strip() if self._is_managing_travel(state) and tr_cur.get("status") == "docked" else ""
-            total_budget = _safe_int(self._cfg("lorebook_engine", "max_inject_chars", 2800), 2800, 300, 16000)
+            total_budget, max_hits = self._chat_background_limits()
             header = "\n\n[动态世界参考（仅作背景辅助，勿复读方括号标签）]\n"
             pipe = ls.run_lore_pipeline(
                 lore_entries=self.active_pack.get("lore_entries") or [],
@@ -6892,6 +7122,7 @@ class LivingWorldEngine:
                 current_msg_text=ls.strip_injected_world_blocks(str(text or ""))[:800],
                 history_text=ls.strip_injected_world_blocks(str(history_text or ""))[:3000],
                 docked_city_text=docked_city, total_budget=total_budget, header_len=len(header),
+                max_hits_per_turn=max_hits,
                 core_eco_lines=core_eco_lines, extra_eco_lines=extra_eco_lines,
                 default_sticky=_safe_int(self._cfg("lorebook_engine", "default_sticky_turns", 3), 3, 0),
                 max_cnt=_safe_int(self._cfg("lorebook_engine", "max_dynamic_entries", 8), 8, 1, 40),
