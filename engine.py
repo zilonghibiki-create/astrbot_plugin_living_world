@@ -901,6 +901,9 @@ class LivingWorldEngine:
         self.reload(defer_advance=defer_init_advance)
 
     def _cfg(self, section: str, key: str, default: Any) -> Any:
+        if (section, key) == ("lorebook_engine", "inject_position"):
+            # 所有旧值统一使用临时追加，读取时不改写存档。
+            return "extra_user_temp"
         try:
             sec = self.config.get(section)
             if callable(getattr(sec, "get", None)):
@@ -6449,23 +6452,6 @@ class LivingWorldEngine:
             self._sessions_dirty = not all(saved)
             self._last_flush_ts = now
 
-    def _override_conflicting_system_lines(self, system_prompt: str, state: Mapping[str, Any]) -> str:
-        """聊天冲突原地覆写防打架：若系统提示词中残留了与今日真实位置/天气冲突的外部标签，原地覆写为一致事实。"""
-        sys_text = str(system_prompt or "")
-        if not sys_text:
-            return sys_text
-        tr = state.get("travel") if isinstance(state.get("travel"), Mapping) else {}
-        if self._is_managing_travel(dict(state)) and tr.get("city"):
-            if tr.get("status") == "cruising":
-                new_tag = f"【行进：{tr.get('from_city')}➔{tr.get('city')}｜{tr.get('day')}/{tr.get('total_days')}天】"
-            else:
-                new_tag = f"【停靠：{tr.get('city')}｜{tr.get('day')}/{tr.get('total_days')}天】"
-            sys_text = re.sub(r"【(?:停靠|航行|行进)：[^\]\n\r]+】", new_tag, sys_text)
-        weather = str(state.get("weather") or "").strip()
-        if weather:
-            sys_text = re.sub(r"(?m)^(今日天气|当前天气)\s*[:：].+$", rf"\1：{weather}", sys_text)
-        return sys_text
-
     def process_llm_request(
         self,
         *,
@@ -6477,15 +6463,14 @@ class LivingWorldEngine:
         contexts: list[dict[str, Any]],
         system_prompt: str,
         prompt: str,
-        prompt_writable: bool = True,
         companion_hint: dict[str, Any] | None = None,
         nickname: str = "",
         group_name: str = "",
         companion_linked: bool = False,
-    ) -> tuple[str, str]:
+    ) -> str:
         with self._lock:
             if not self.enabled:
-                return system_prompt, prompt
+                return ""
             hint = companion_hint if companion_hint is not None else self.extract_companion_hint(system_prompt, prompt)
             companion_has_schedule = companion_linked and any(
                 marker in (system_prompt or "") or marker in (prompt or "")
@@ -6517,10 +6502,8 @@ class LivingWorldEngine:
             elif hint.get("companion_status") == "docked":
                 docked_city = str(hint.get("companion_city") or "").strip()
 
-            inject_mode = str(self._cfg("lorebook_engine", "inject_position", "hybrid_cache_safe") or "hybrid_cache_safe")
             total_budget, max_hits = self._chat_background_limits()
-            system_tail = inject_mode == "system_tail" or not prompt_writable
-            header = "\n\n[动态世界参考]\n" if system_tail else "\n\n[动态世界参考（仅作背景辅助，勿复读方括号标签）]\n"
+            header = "\n\n[动态世界参考（仅作背景辅助，勿复读方括号标签）]\n"
             core_eco_lines, extra_eco_lines = self._build_runtime_ecology_sections(
                 state=state, hint=hint, dyn_hints=dyn_hints, current_msg=cur_msg_clean,
                 companion_linked=companion_linked, companion_has_schedule=companion_has_schedule,
@@ -6536,9 +6519,6 @@ class LivingWorldEngine:
                 aux_dynamic_sections.append(sentinel)
             if self._cfg_bool("persona_guards", "unknown_entity_search_hint", True) and re.search(r"(认识|知道).{1,12}(吗|嘛|是谁)|这是谁|强不强|怎么用", current_msg or ""):
                 aux_dynamic_sections.append("[百科兜底提醒] 若对方询问了未收录的人物或外号，查不到时请诚实表示不太熟悉，严禁编造经历。")
-
-            new_sys = self._override_conflicting_system_lines(system_prompt or "", state)
-            new_prompt = prompt or ""
 
             if self._cfg_bool("lorebook_engine", "enable_lorebook", True):
                 pipe = ls.run_lore_pipeline(
@@ -6558,7 +6538,7 @@ class LivingWorldEngine:
                     max_cnt=_safe_int(self._cfg("lorebook_engine", "max_dynamic_entries", 8), 8, 1, 40),
                     enable_recursion=self._cfg_bool("lorebook_engine", "enable_recursion", True),
                     max_recursion_depth=_safe_int(self._cfg("lorebook_engine", "max_recursion_depth", 2), 2, 1, 5),
-                    system_prompt_existing=new_sys, persist=True,
+                    system_prompt_existing=system_prompt, persist=True,
                 )
                 if pipe.get("sessions_dirty"):
                     self._sessions_dirty = True
@@ -6568,26 +6548,21 @@ class LivingWorldEngine:
                 dyn_budget = max(0, total_budget - len(header))
                 eco_block = self._select_whole_sections(core_eco_lines + extra_eco_lines, dyn_budget, sep="\n")
 
-            if res_text:
-                new_sys += "\n\n" + res_text
             all_dyn = lore_dyn_sections + aux_dynamic_sections
             if eco_block:
                 tail_text = self._select_whole_sections(all_dyn, max(0, dyn_budget - len(eco_block) - 2), sep="\n\n")
                 dyn_text = f"{eco_block}\n\n{tail_text}" if tail_text else eco_block
             else:
                 dyn_text = self._select_whole_sections(all_dyn, dyn_budget, sep="\n\n")
-            if dyn_text:
-                if system_tail:
-                    new_sys += header + dyn_text
-                else:
-                    new_prompt += header + dyn_text
+            background = "\n\n".join(filter(None, (res_text, dyn_text)))
+            append_text = header + background if background else ""
             if speaker_lock := self._build_speaker_identity_lock(
                 user_id=user_id, nickname=nickname, is_group=is_group,
                 current_msg=cur_msg_clean, companion_linked=companion_linked,
             ):
-                new_sys = f"{new_sys.rstrip()}\n\n【当前发言人身份锁定】\n{speaker_lock}".strip()
+                append_text += f"\n\n【当前发言人身份锁定】\n{speaker_lock}"
             self.flush_sessions()
-            return new_sys, new_prompt
+            return append_text
 
     def _detect_world_role_name_collision(self, nickname: str) -> str:
         """检查发言人显示名是否与世界人物池/人物字典中的角色名或外号撞名。"""

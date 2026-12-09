@@ -949,8 +949,7 @@ class LivingWorldPlugin(Star):
             contexts = getattr(req, "contexts", None) or []
 
             raw_prompt = getattr(req, "prompt", None)
-            prompt_writable = isinstance(raw_prompt, str)
-            cur_prompt = raw_prompt if prompt_writable else ""
+            cur_prompt = raw_prompt if isinstance(raw_prompt, str) else ""
             raw_system = getattr(req, "system_prompt", "")
             if raw_system is None:
                 raw_system = ""
@@ -964,20 +963,10 @@ class LivingWorldPlugin(Star):
                 recent_msg=msg,
             )
 
-            if memory_suggestions:
-                suggestion_lines = "\n".join(
-                    f"- {item['text']}（引用 {item['ref']}）" for item in memory_suggestions
-                )
-                raw_system = (
-                    f"{raw_system.rstrip()}\n\n"
-                    "[当前私聊的严格会话记忆建议，仅供本轮参考；不要将其写入世界状态或日程种子。]\n"
-                    f"{suggestion_lines}"
-                ).strip()
-
             if not nickname and is_group:
                 peer = (self.companion_relationship_data(user_id=uid) or {}).get(uid, {})
                 nickname = peer.get("last_nickname", "")
-            new_sys, new_prompt = self.engine.process_llm_request(
+            append_text = self.engine.process_llm_request(
                 session_id=umo,
                 user_id=uid,
                 group_id=gid,
@@ -986,21 +975,31 @@ class LivingWorldPlugin(Star):
                 contexts=contexts,
                 system_prompt=raw_system,
                 prompt=cur_prompt,
-                prompt_writable=prompt_writable,
                 nickname=nickname,
                 group_name=group_name,
                 companion_linked=self.companion_relationship_linked(),
             )
-            req.system_prompt = new_sys
-            if prompt_writable:
-                try:
-                    req.prompt = new_prompt
-                except Exception:
-                    base = cur_prompt.rstrip()
-                    if new_prompt != cur_prompt and new_prompt.startswith(base):
-                        extra = new_prompt[len(base):].strip()
-                        if extra:
-                            req.system_prompt = f"{new_sys.rstrip()}\n\n{extra}".strip()
+            if memory_suggestions:
+                suggestion_lines = "\n".join(
+                    f"- {item['text']}（引用 {item['ref']}）" for item in memory_suggestions
+                )
+                append_text += (
+                    "\n\n[当前私聊的严格会话记忆建议，仅供本轮参考；不要将其写入世界状态或日程种子。]\n"
+                    f"{suggestion_lines}"
+                )
+            if not append_text:
+                return
+            if hasattr(req, "extra_user_content_parts"):
+                from astrbot.core.agent.message import TextPart
+
+                part = TextPart(text=append_text)
+                if callable(getattr(part, "make_as_temp", None)):
+                    marked = part.make_as_temp()
+                else:
+                    marked = part.mark_as_temp()
+                req.extra_user_content_parts.append(part if marked is None else marked)
+            elif isinstance(raw_prompt, str):
+                req.prompt = raw_prompt + append_text
         except Exception as e:
             logger.error(f"[astrbot_plugin_living_world] on_llm_request 异常（已安全跳过防阻断）：{e}")
 

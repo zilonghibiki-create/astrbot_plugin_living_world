@@ -377,11 +377,11 @@
         "default": 3
       },
       "inject_position": {
-        "description": "上下文注入位置策略",
+        "description": "缓存友好 · 临时向后追加",
         "type": "string",
-        "options": ["hybrid_cache_safe", "prompt_tail", "system_tail"],
-        "default": "hybrid_cache_safe",
-        "hint": "hybrid_cache_safe 将常驻规则放系统前部，将动态关键词与每日状态放当前请求末尾，减少对前缀缓存的扰动。"
+        "options": ["extra_user_temp"],
+        "default": "extra_user_temp",
+        "hint": "常驻世界书和动态上下文均追加为本轮临时用户内容，不改写系统提示词。旧设置自动按此模式运行。"
       },
       "max_dynamic_entries": {
         "description": "单轮动态命中词条最大注入条数",
