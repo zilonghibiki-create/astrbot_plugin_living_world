@@ -1919,7 +1919,7 @@ class LivingWorldEngine:
 
             pack["pack_meta"].update({
                 "name": world_name,
-                "version": "1.1.1",
+                "version": "1.1.2",
                 "author": "给TA的世界 · 向导构建",
                 "desc": world_desc,
                 "world_template": tid,
@@ -2436,7 +2436,7 @@ class LivingWorldEngine:
             return {
                 "plugin": "astrbot_plugin_living_world",
                 "display_name": "给TA的世界",
-                "version": "1.1.1",
+                "version": "1.1.2",
                 "pack_revision": self._full_pack_revision,
                 "config_flags": {
                     "enabled": self.enabled,

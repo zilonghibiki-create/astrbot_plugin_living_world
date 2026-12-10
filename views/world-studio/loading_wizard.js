@@ -2273,7 +2273,7 @@
     return {
       pack_meta: {
         name: ans.world_name || `${eraInfo.label.split("/")[0].trim()}世界`,
-        version: "1.1.1",
+        version: "1.1.2",
         author: "给TA的世界 · 向导构建",
         desc: `题材：${eraInfo.label}；地理：${ans.geography}；气候：${ans.climate}；载体：${ans.carrier}`,
         world_template: eraInfo.template_id,
