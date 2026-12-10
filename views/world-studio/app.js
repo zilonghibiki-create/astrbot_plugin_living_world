@@ -2622,7 +2622,7 @@ async function loadDemoModern(skipConfirm = false) {
   switchSidebarState("world");
   pack = deepNormalizePack({
     pack_meta: {
-      name: "现代都市 · 晴窗日常", version: "1.1.0", author: "给TA的世界",
+      name: "现代都市 · 晴窗日常", version: "1.1.1", author: "给TA的世界",
       desc: "气候宜人、烟火气十足的现代滨海都市圈，日常可逛老街书店、湿地公园，也可乘渡轮或汽车出行。",
       travel_mode: "local_daily", travel_subject: "character_solo", base_name: "晴窗公寓",
       character_name: "", world_template: "modern", world_style: "modern", away_verb: "外出",

@@ -12,7 +12,7 @@ def get_empty_preset() -> dict[str, Any]:
     return {
         "pack_meta": {
             "name": "空白通用世界",
-            "version": "1.1.0",
+            "version": "1.1.1",
             "author": "给TA的世界",
             "desc": "从零开始自由搭建的世界骨架，可自由添加城市、街区、多载体房屋与海陆空航线。",
             "travel_mode": "local_daily",
@@ -85,7 +85,7 @@ def get_modern_daily_preset() -> dict[str, Any]:
     return {
         "pack_meta": {
             "name": "现代都市 · 晴窗日常",
-            "version": "1.1.0",
+            "version": "1.1.1",
             "author": "给TA的世界",
             "desc": "气候温和、烟火气十足的现代滨海与内陆相连都市圈：日常可居家休息、逛街角老书店与湿地公园，也可顺着海陆交通去邻近街区小逛。",
             "travel_mode": "local_daily",
