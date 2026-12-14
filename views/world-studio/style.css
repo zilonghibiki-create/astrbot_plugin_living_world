@@ -552,12 +552,17 @@ main {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
-  width: 34px !important;
-  height: 18px !important;
-  min-width: 34px;
+  box-sizing: border-box;
+  flex: 0 0 40px;
+  width: 40px !important;
+  min-width: 40px !important;
+  max-width: 40px;
+  height: 22px !important;
+  min-height: 22px !important;
+  max-height: 22px;
   padding: 0 !important;
   border-radius: 999px;
-  background: var(--border);
+  background: #cbd5e1;
   border: 1px solid transparent;
   cursor: pointer;
   transition: background 0.18s;
@@ -569,8 +574,9 @@ main {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 12px;
-  height: 12px;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
@@ -578,10 +584,14 @@ main {
 }
 
 .lw-switch input[type="checkbox"]:checked {
-  background: var(--primary);
+  background: var(--lw-accent, var(--primary));
 }
 .lw-switch input[type="checkbox"]:checked::after {
-  transform: translateX(16px);
+  transform: translateX(18px);
+}
+
+:root:is([data-theme="dark"], [data-theme="nightblue"]) .lw-switch input[type="checkbox"]:not(:checked) {
+  background: #334155;
 }
 
 /* ========== 分页面独立导入导出（默认折叠） ========== */
@@ -755,6 +765,9 @@ textarea { min-height: 70px; resize: vertical; }
   border-block-start: 3px solid color-mix(in srgb, var(--journal-accent) 36%, var(--border));
   border-radius: 11px;
   background: var(--card);
+}
+.diet-climate-grid .journal-block {
+  border-top: 1px solid var(--border) !important;
 }
 .journal-meals { --journal-accent: var(--warn); }
 .journal-carry { --journal-accent: var(--ok); }
@@ -1173,7 +1186,9 @@ textarea { min-height: 70px; resize: vertical; }
   .t0-schedule-panel .t0-timeline-viewport:not(.expanded) {
     flex: 1 1 auto;
     min-height: 0;
-    max-height: none;
+    max-height: min(640px, 64vh);
+    overflow-y: auto;
+    scroll-behavior: smooth;
   }
 }
 .portrait-stage {

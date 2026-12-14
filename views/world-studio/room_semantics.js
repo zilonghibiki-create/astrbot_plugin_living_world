@@ -7,22 +7,23 @@
   };
   const names = {
     entryway: /玄关|门厅|入口大厅|前厅|入户厅|门廊|\b(?:foyer|entryway|entrance hall|vestibule)\b/i,
-    bedroom: /卧|寝|睡|床|休息舱|套房|厢房|客房|\b(?:bedrooms?|bunkroom|sleeping quarters)\b/i,
+    bedroom: /卧|寝|睡|床|休息舱|套房|套间|宿舍|人间$|厢房|客房|\b(?:bedrooms?|bunkroom|sleeping quarters)\b/i,
     dining: /餐|厨|食|灶房|膳|\b(?:dining|kitchen|galley|canteen)\b/i,
     bathroom: /浴|洗漱|盥洗|卫生间|洗手间|[主客]卫|^卫|\b(?:bathroom|washroom|restroom|lavatory)\b/i,
     workshop: /工坊|实验室|制作|炼金|修理间|工作台|\b(?:workshop|lab|laboratory|studio)\b/i,
     study: /书房|书斋|藏书|阅览|办公|工作|静室|\b(?:study|office|library|workspace)\b/i,
-    living: /客厅|起居|会客|正房|沙龙|生活区|大厅|\b(?:living|lounge|parlor)\b/i,
+    living: /客厅|起居|会客|正房|沙龙|生活区|休息[区室]|大厅|\b(?:living|lounge|parlor)\b/i,
     outdoor: /阳台|露台|庭院|户外|前院|后院|花园|花圃|露天|\b(?:balcony|terrace|courtyard|outdoor|garden)\b/i
   };
-  const ownerModes = ["public", "protagonist", "roster"];
-  const roomFields = ["room_function", "room_owner_mode", "room_owner_name"];
+  const ownerModes = ["public", "protagonist", "core_user", "roster"];
+  const roomFields = ["room_function", "room_owner_mode", "room_owner_name", "exclusive_owner"];
 
   function validateRoomFields(room) {
     if (room.room_function != null && !Object.hasOwn(labels, room.room_function)) return "房间功能无效。";
     if (room.room_owner_mode != null && !ownerModes.includes(room.room_owner_mode)) return "专属归属无效。";
     if (room.room_owner_name != null && typeof room.room_owner_name !== "string") return "专属人物名必须是文本。";
-    if (room.room_owner_mode === "roster" && !room.room_owner_name?.trim()) return "请选择专属常驻人物。";
+    if (room.exclusive_owner != null && typeof room.exclusive_owner !== "string") return "专属归属必须是文本。";
+    if (room.room_owner_mode === "roster" && !room.room_owner_name?.trim() && !room.exclusive_owner?.trim()) return "请选择专属常驻人物。";
     return "";
   }
   function roomFunction(room) {
@@ -51,15 +52,17 @@
     for (const [value, label] of Object.entries(labels).sort(([a], [b]) => (b === "auto") - (a === "auto"))) {
       fn.add(new Option(label, value));
     }
-    const selected = room?.room_owner_name || "";
-    const people = [...new Set([...roster.map(row => row?.name), selected].filter(Boolean))];
-    people.forEach(name => owner.add(new Option(name, name)));
+    const raw = String(room?.exclusive_owner || room?.room_owner_name || "").trim();
+    const selected = roster.some(row => row.name === raw) ? [raw] : raw.split(/[,，、&＆/／和]/u).map(value => value.trim());
+    const people = new Set([...roster.map(row => row?.name), ...selected].filter(name => name && !ownerModes.includes(name)));
+    people.forEach(name => owner.add(new Option(name, name, false, selected.includes(name))));
     fn.value = room?.room_function || "auto";
-    mode.value = room?.room_owner_mode || "public";
-    owner.value = selected;
+    mode.value = ["protagonist", "core_user"].includes(room?.room_owner_mode) ? room.room_owner_mode
+      : raw ? (ownerModes.includes(raw) ? raw : "roster") : room?.room_owner_mode || "public";
     const update = () => { owner.closest("label").hidden = mode.value !== "roster"; };
     const read = () => ({ room_function: fn.value || "auto", room_owner_mode: mode.value || "public",
-      room_owner_name: mode.value === "roster" ? owner.value : "" });
+      ...(room?.exclusive_owner != null ? { exclusive_owner: "" } : {}),
+      room_owner_name: mode.value === "roster" ? Array.from(owner.selectedOptions, option => option.value).join("、") : "" });
     [fn, mode, owner].forEach(input => input.addEventListener("change", () => { update(); onChange(read()); }));
     update();
     host.replaceChildren(fragment);

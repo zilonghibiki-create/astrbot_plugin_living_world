@@ -1,0 +1,137 @@
+/* 工坊设计令牌：主题色与旧变量兼容桥接。 */
+:root,
+:root[data-theme="mint"],
+:root[data-theme="forest"],
+:root[data-theme="light"] {
+  --studio-canvas: #faf9f6;
+  --studio-surface: #ffffff;
+  --studio-soft: #f7f8fa;
+  --studio-border: #e2ebe8;
+  --studio-text: #1c2625;
+  --studio-muted: #627370;
+  --studio-accent: #0d9488;
+  --studio-accent-hover: #0f766e;
+  --studio-accent-soft: #ecfdf9;
+  --studio-accent-rgb: 13, 148, 136;
+  --studio-accent-color: #f28c52;
+  --studio-danger: #dc4c4c;
+  --studio-danger-bg: rgba(220, 76, 76, 0.1);
+  --studio-frost: rgba(255, 255, 255, 0.84);
+  --studio-shadow: 0 2px 12px rgba(28, 38, 37, 0.06);
+  --studio-shadow-lg: 0 14px 36px rgba(28, 38, 37, 0.13);
+}
+
+:root[data-theme="azure"],
+:root[data-theme="foggy"] {
+  --studio-canvas: #f6f8fb;
+  --studio-surface: #ffffff;
+  --studio-soft: #f7f8fa;
+  --studio-border: #e2e8f0;
+  --studio-text: #182230;
+  --studio-muted: #64748b;
+  --studio-accent: #2563eb;
+  --studio-accent-hover: #1d4ed8;
+  --studio-accent-soft: #eff6ff;
+  --studio-accent-rgb: 37, 99, 235;
+  --studio-accent-color: #e87158;
+  --studio-danger: #dc4c4c;
+  --studio-danger-bg: rgba(220, 76, 76, 0.1);
+  --studio-frost: rgba(255, 255, 255, 0.84);
+  --studio-shadow: 0 2px 12px rgba(24, 34, 48, 0.06);
+  --studio-shadow-lg: 0 14px 36px rgba(24, 34, 48, 0.13);
+}
+
+:root[data-theme="indigo"],
+:root[data-theme="dusk"] {
+  --studio-canvas: #f7f7fb;
+  --studio-surface: #ffffff;
+  --studio-soft: #f7f8fa;
+  --studio-border: #e4e4f0;
+  --studio-text: #1e1b3a;
+  --studio-muted: #686685;
+  --studio-accent: #4f46e5;
+  --studio-accent-hover: #4338ca;
+  --studio-accent-soft: #eef2ff;
+  --studio-accent-rgb: 79, 70, 229;
+  --studio-accent-color: #d97757;
+  --studio-danger: #dc4c4c;
+  --studio-danger-bg: rgba(220, 76, 76, 0.1);
+  --studio-frost: rgba(255, 255, 255, 0.84);
+  --studio-shadow: 0 2px 12px rgba(30, 27, 58, 0.06);
+  --studio-shadow-lg: 0 14px 36px rgba(30, 27, 58, 0.13);
+}
+
+:root[data-theme="parchment"] {
+  --studio-canvas: #f5f2eb;
+  --studio-surface: #ffffff;
+  --studio-soft: #f7f8fa;
+  --studio-border: #e5dfd3;
+  --studio-text: #222624;
+  --studio-muted: #6e6a60;
+  --studio-accent: #236b5e;
+  --studio-accent-hover: #1b544a;
+  --studio-accent-soft: #eaf4f1;
+  --studio-accent-rgb: 35, 107, 94;
+  --studio-accent-color: #c87a45;
+  --studio-danger: #c94a4a;
+  --studio-danger-bg: rgba(201, 74, 74, 0.1);
+  --studio-frost: rgba(255, 255, 255, 0.84);
+  --studio-shadow: 0 2px 12px rgba(34, 38, 36, 0.06);
+  --studio-shadow-lg: 0 14px 36px rgba(34, 38, 36, 0.13);
+}
+
+:root[data-theme="nightblue"],
+:root[data-theme="dark"] {
+  --studio-canvas: #0e131b;
+  --studio-surface: #161e2b;
+  --studio-soft: #1c2636;
+  --studio-border: #263347;
+  --studio-text: #e6edf5;
+  --studio-muted: #8b9bb2;
+  --studio-accent: #38bdf8;
+  --studio-accent-hover: #0ea5e9;
+  --studio-accent-soft: rgba(56, 189, 248, 0.14);
+  --studio-accent-rgb: 56, 189, 248;
+  --studio-accent-color: #f59e0b;
+  --studio-danger: #f87171;
+  --studio-danger-bg: rgba(248, 113, 113, 0.14);
+  --studio-frost: rgba(22, 30, 43, 0.84);
+  --studio-shadow: 0 4px 18px rgba(0, 0, 0, 0.36);
+  --studio-shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.52);
+}
+
+/* 旧样式变量桥接到统一设计令牌。 */
+:root,
+:root[data-theme="mint"],
+:root[data-theme="azure"],
+:root[data-theme="indigo"],
+:root[data-theme="parchment"],
+:root[data-theme="nightblue"],
+:root[data-theme="dark"],
+:root[data-theme="forest"],
+:root[data-theme="light"],
+:root[data-theme="foggy"],
+:root[data-theme="dusk"] {
+  --bg: var(--studio-canvas);
+  --dot-color: color-mix(in srgb, var(--studio-muted) 18%, transparent);
+  --card: var(--studio-surface);
+  --card-soft: var(--studio-soft);
+  --card-frost: var(--studio-frost);
+  --border: var(--studio-border);
+  --primary: var(--studio-accent);
+  --primary-hover: var(--studio-accent-hover);
+  --primary-soft: var(--studio-accent-soft);
+  --text: var(--studio-text);
+  --muted: var(--studio-muted);
+  --danger: var(--studio-danger);
+  --danger-bg: var(--studio-danger-bg);
+  --ok: #23845a;
+  --ok-bg: rgba(35, 132, 90, 0.1);
+  --warn: var(--studio-accent-color);
+  --warn-bg: color-mix(in srgb, var(--studio-accent-color) 12%, transparent);
+  --region-fill: color-mix(in srgb, var(--studio-accent) 6%, transparent);
+  --region-stroke: color-mix(in srgb, var(--studio-accent) 28%, transparent);
+  --shadow: var(--studio-shadow);
+  --shadow-lg: var(--studio-shadow-lg);
+  --radius: 14px;
+}

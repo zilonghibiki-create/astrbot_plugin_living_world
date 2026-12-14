@@ -3,6 +3,7 @@
   "use strict";
 
   const looks = {
+    celadon: { ground: "#dce8d7", road: "#adc8bf", curb: "#587e7c", plaza: "#f2dfbc", ink: "#244958", wall: "#fff0cc", roofs: ["#318e89", "#bc5841", "#40658b", "#62a992"], water: "#298ea1", gleam: "#cefdf0", sign: "#fff8df", lamp: "#ffdf83", font: "system-ui", round: 2 },
     watercolor: { ground: "#f3e8d5", road: "#d8d5d1", curb: "#aaa39b", plaza: "#e5dac9", ink: "#625446", wall: "#bd9d83", roofs: ["#ac6857", "#6e8795", "#b28a67"], water: "#75adb9", gleam: "#e3f8f5", sign: "#fff6e5", lamp: "#ffdc9c", font: "system-ui", round: 2 },
     pixel: { ground: "#9ac969", road: "#d7ba85", curb: "#8c785c", plaza: "#edce96", ink: "#30403a", wall: "#f0d8a5", roofs: ["#bd393e", "#365cbb", "#aa493e"], water: "#387bce", gleam: "#9ce7ff", sign: "#fff0c5", lamp: "#ffdf70", font: "monospace", round: 0 },
     bricks: { ground: "#79af53", road: "#959ca6", curb: "#586471", plaza: "#c6cbd2", ink: "#354352", wall: "#f0c54f", roofs: ["#ce4941", "#2876ba", "#e49a32"], water: "#248eca", gleam: "#a4e5ff", sign: "#f9e05b", lamp: "#ffd998", font: "system-ui", round: 3 },
@@ -66,6 +67,15 @@
     const prefix = `lw-city-${++sceneSerial}-`;
     const sheet = add(svg, "g", { "pointer-events": "none", "shape-rendering": hard ? "crispEdges" : "auto" });
     const patterns = new Map();
+    const wash = (name, stops) => {
+      const paint = add(defs, "linearGradient", { id: prefix + name, x2: ".32", y2: "1" });
+      stops.forEach(([color, alpha], i) => add(paint, "stop", { offset: i / (stops.length - 1), "stop-color": color, "stop-opacity": alpha }));
+      return `url(#${prefix}${name})`;
+    };
+    const sun = wash("sun", [["#fff5d8", .46], ["#fff", .09]]);
+    const shade = wash("shade", [["#332338", .08], ["#263144", .32]]);
+    const panes = wash("panes", [[look.ink, 1], ["#f2c08e", 1], ["#fff1c9", 1]]);
+    const meadow = wash("meadow", [[colors[3], 1], [colors[1], 1], [colors[0], 1]]);
 
     // 每套材质只创建少量可复用的平铺纹样，流畅档省略细纹和高光。
     const pattern = (name, size, paint) => {
@@ -82,8 +92,14 @@
       add(tile, "circle", { cx: s / 2, cy: s / 2, r: s * 0.24, fill: "#fff", opacity: 0.28 });
     });
     const tileSurface = (name, base, size) => pattern(name, size, (tile, s) => {
+      if (id === "celadon" && name === "plaza") {
+        rect(tile, 0, 0, s, s, base);
+        path(tile, "M0 6L6 0L12 6L6 12Z", "#fff6db", "#d3aa6b", { "stroke-width": .65 });
+        path(tile, "M3 6L6 4L9 6L6 8Z", look.roofs[0]);
+        return;
+      }
       rect(tile, 0, 0, s, s, base);
-      path(tile, `M0 0H${s}M0 0V${s}M0 ${s / 2}H${s}M${s / 2} 0V${s / 2}`, "none", look.ink, { opacity: id === "deck" ? 0.45 : 0.23 });
+      path(tile, `M0 0H${s}M0 0V${s}M0 ${s / 2}H${s}M${s / 2} 0V${s / 2}`, "none", look.ink, { opacity: id === "deck" ? .32 : .13 });
       if (hd) path(tile, `M2 ${s - 2}h${s / 3}`, "none", "white", { opacity: 0.22 });
     });
     const ground = id === "deck" ? look.ground : view.season === "winter" ? "#e3e9e5" : look.ground;
@@ -103,7 +119,9 @@
     const plazaFill = id === "bricks" ? studs("plaza", look.plaza, 8) : tileSurface("plaza", id === "watercolor" ? "#d2b38c" : look.plaza, 12);
     const waterColor = ({ ocean: view.colors?.water, desert: "#478e85", snowfield: "#a3cede", cloud_sea: "#b0c8df", deep_space: "#275882" })[view.cityBiome] || look.water;
     const waterFill = id === "bricks" ? studs("water", waterColor, 7) : pattern("water", 16, tile => {
-      rect(tile, 0, 0, 16, 16, waterColor);
+      rect(tile, 0, 0, 16, 16, hard ? waterColor : wash("depth", [[waterColor, 1], [look.gleam, 1], [waterColor, 1]]));
+      if (!hard) rect(tile, 0, 0, 16, 16, waterColor, { opacity: .84 });
+      if (hd && !hard) path(tile, "M2 9q3-1 6 0m2-6h3", "none", "#fff", { opacity: .48, "stroke-width": .6 });
       path(tile, hard ? "M0 0h16v1H0zM0 0h1v16H0zM5 9h6v2H5z" : "M1 6q4 -3 8 0m2 7h4", hard ? look.gleam : "none", hard ? "none" : look.gleam, { opacity: hd ? 0.56 : 0.32 });
     });
     const lawnFill = id === "bricks" ? studs("lawn", colors[4], 10) : id === "deck" || hard ? tileSurface("lawn", colors[4], 16) : colors[4];
@@ -166,6 +184,16 @@
     function tree(parent, x, y, size, variant = 0) {
       const g = add(parent, "g", { transform: `translate(${Math.round(x)} ${Math.round(y)}) scale(${size / 10})`, "pointer-events": "none" });
       const [deep, middle, top, pale] = colors;
+      add(g, "ellipse", { cx: 4, cy: 7, rx: 10, ry: 5, fill: deep, opacity: .21 });
+      add(g, "ellipse", { cx: 1, cy: 7, rx: 6, ry: 3, fill: look.ink, opacity: .19 });
+      if (id === "celadon") {
+        path(g, "M-9 1L-5-7L2-10L9-4L10 3L4 8L-4 7Z", middle, deep);
+        path(g, "M-9 1L-5-7L2-10L0 0L-4 7Z", top);
+        path(g, "M0 0L9-4L10 3L4 8Z", deep, "none", { opacity: .56 });
+        path(g, "M-5-7L2-10L0 0Z", pale);
+        if (hd) path(g, "M-6-2L0 0L4-5M0 0L3 6", "none", "#ffe4a2", { "stroke-width": .65 });
+        return;
+      }
       if (id === "watercolor") {
         const crown = "M-9 2Q-12-3-7-6Q-6-11-1-9Q4-12 7-7Q12-7 10-2Q14 4 7 6Q4 10-1 7Q-8 10-9 2Z";
         path(g, crown, deep, "none", { opacity: 0.65 });
@@ -201,12 +229,16 @@
       const split = Math.ceil(glyphs.length / lineCount);
       const font = Math.min(fontLimit, ((vertical ? depth : span) - 4) / Math.max(1, split), ((vertical ? span : depth) - 4) / (lineCount * 1.18));
       if (!Number.isFinite(font) || font <= 0) return;
+      const w = Math.min(vertical ? depth : span, split * font + 8);
+      const h = Math.min(vertical ? span : depth, lineCount * font * 1.18 + 4);
+      rect(parent, cx - w / 2, cy - h / 2, w, h, "var(--lw-city-label-halo)", {
+        rx: Math.min(7, w / 2, h / 2), "fill-opacity": .88, stroke: "var(--lw-city-label-ink)", "stroke-opacity": .16, "stroke-width": .7 });
+      if (id === "celadon") rect(parent, cx - w / 2, cy - h / 2, w, h, "none", { rx: 4, stroke: "#d9a248", "stroke-width": 1.1 });
       for (let i = 0; i < lineCount; i += 1) {
         add(parent, "text", { x: cx, y: cy + (i - (lineCount - 1) / 2) * font * 1.18,
           "dominant-baseline": "central", "font-family": "system-ui, sans-serif", "font-size": font,
           "font-weight": 700, "text-anchor": "middle", fill: "var(--lw-city-label-ink)",
-          stroke: "var(--lw-city-label-halo)", "stroke-width": 2.4, "stroke-opacity": 0.76,
-          "stroke-linejoin": "round", "paint-order": "stroke fill" }).textContent = glyphs.slice(i * split, (i + 1) * split).join("");
+        }).textContent = glyphs.slice(i * split, (i + 1) * split).join("");
       }
     }
 
@@ -216,8 +248,13 @@
       const span = (right - left + 1) * step - 8, depth = (bottom - top + 1) * step - 13;
       const flat = cells.length === (right - left + 1) * (bottom - top + 1);
       const body = add(parent, "g", { "shape-rendering": hard ? "crispEdges" : "auto" });
-      const roof = look.roofs[model.source_landmark ? 1 : index % look.roofs.length];
       const type = `${model.type || ""} ${model.name || ""}`;
+      const civic = /神殿|教堂|广场|temple|plaza/iu.test(type);
+      const skylight = /图书馆|学校|library|school/iu.test(type);
+      const terrace = /疗养|医院|旅馆|clinic|hotel/iu.test(type);
+      const store = /商铺|商店|市场|shop|market/iu.test(type);
+      const tone = civic ? 1 : skylight ? 2 : terrace ? 3 : store ? 0 : model.source_landmark ? 1 : index;
+      const roof = look.roofs[tone % look.roofs.length];
       const tower = id === "deck" && !model.is_ambient;
       const chapel = id === "fantasy" && /教堂|神殿|塔|chapel|church/iu.test(type);
       const castle = id === "fantasy" && /堡|宫|城垣|castle/iu.test(type);
@@ -226,23 +263,44 @@
         const x = gx * step + 3, y = gy * step + 2;
         const w = flat ? span : step - 8, h = flat ? depth : step - 13;
         if (/公园|花园|绿地|\bpark\b/iu.test(type)) {
-          rect(body, x, y, w, h + 7, colors[1], { rx: look.round, stroke: selected ? "#f4b925" : look.ink });
+          rect(body, x, y, w, h + 7, hard ? colors[1] : meadow, { rx: look.round, stroke: selected ? "#f4b925" : look.ink });
           tree(body, x + w * .3, y + h * .45, Math.min(w, h) * .26, index);
           tree(body, x + w * .72, y + h * .62, Math.min(w, h) * .27, index + 1);
           return;
         }
         const ridge = y + h * 0.44;
-        if (id === "watercolor" || id === "bricks" || id === "fantasy") {
-          rect(body, x + 3, y + 5, w, h + 6, look.ink, { rx: look.round, opacity: 0.22, "pointer-events": "none" });
-        }
+        path(body, `M${x} ${y + h + 8}h${w}v${-h - 6}l5 5v${h + 6}h${-w}Z`, look.ink, "none", { opacity: .19, "pointer-events": "none" });
         rect(body, x, y + 4, w, h + 6, look.wall, { rx: look.round, stroke: look.ink });
         rect(body, x, y, w, h, roof, { rx: look.round, stroke: selected ? "#f4b925" : look.ink, "stroke-width": selected ? 2.5 : 1.2 });
+        if (id === "celadon") {
+          const gold = "#ffda86", hip = Math.min(w * .32, h * .54);
+          const a = x + hip, b = x + w - hip, end = x + w, base = y + h;
+          const face = add(body, "g", { "pointer-events": "none", class: "city-glaze" });
+          path(face, `M${x} ${y}H${end}L${b} ${ridge}H${a}Z`, sun);
+          path(face, `M${end} ${y}V${base}H${x}L${a} ${ridge}H${b}Z`, shade);
+          path(face, `M${end} ${y}V${base}L${b} ${ridge}Z`, look.ink, "none", { opacity: .36 });
+          if (hd) {
+            const scales = pattern("scales", 8, tile => {
+              path(tile, "M0 0Q4 7 8 0M-4 4Q0 11 4 4Q8 11 12 4", "none", "#f3ffed", { opacity: .42, "stroke-width": .65 });
+            });
+            rect(face, x + 1, y + 1, w - 2, h - 2, scales);
+          }
+          path(face, `M${x+1} ${y+1}L${a} ${ridge}H${b}L${end-1} ${y+1}M${x+1} ${base-1}L${a} ${ridge}M${b} ${ridge}L${end-1} ${base-1}`, "none", gold, { "stroke-width": 1.3 });
+          path(face, `M${x} ${base}h${w}v2h${-w}Z`, look.ink);
+          if (hd && h >= 20) {
+            const cx = x + w / 2, cy = base - 3;
+            path(face, `M${cx-6} ${cy}v-5l6-5 6 5v5Z`, look.wall, look.ink);
+            path(face, `M${cx-8} ${cy-4}l8-7 8 7`, "none", gold, { "stroke-width": 2 });
+            rect(face, cx-3, cy-5, 6, 5, look.water, { stroke: look.ink });
+            lamps.push([cx-3, cy-5, 6, 5]);
+          }
+        } else
         if (hard) {
           path(body, `M${x + 2} ${y + h - 4}v-6h4v-6h4v-6h${w - 20}v6h4v6h4v6Z`, roof, look.ink);
           rect(body, x + 10, y + h - 21, w - 20, 3, "#fff", { opacity: 0.36 });
         } else if (id === "bricks") {
           for (const offset of [2, 6]) rect(body, x + 1, y + h + offset, w - 2, 3, offset === 2 ? roof : look.wall, { stroke: look.ink, "stroke-width": 0.7 });
-          rect(body, x + 2, y + 2, w - 4, h - 4, studs(`roof-${index % 3}-${model.source_landmark ? 1 : 0}`, roof, hd ? 8 : 12));
+          rect(body, x + 2, y + 2, w - 4, h - 4, studs(`roof-${tone % look.roofs.length}`, roof, hd ? 8 : 12));
         } else if (id === "deck") {
           rect(body, x + 4, y + 4, w - 8, h - 8, look.ground, { stroke: look.gleam, "stroke-width": 0.8 });
           const cx = x + w / 2, cy = y + h / 2;
@@ -250,8 +308,11 @@
           if (tower && hd) add(body, "ellipse", { cx, cy, rx: 11, ry: 3, fill: "none", stroke: look.gleam, opacity: 0.7 });
         } else {
           const inset = chapel ? w / 2 - 1 : 4;
-          path(body, `M${x + 1} ${y + 1}H${x + w - 1}L${x + w - inset} ${ridge}H${x + inset}Z`, "#fff", "none", { opacity: 0.27 });
-          path(body, `M${x + inset} ${ridge}H${x + w - inset}L${x + w - 1} ${y + h - 1}H${x + 1}Z`, "#372a25", "none", { opacity: 0.17 });
+          path(body, `M${x + 1} ${y + 1}H${x + w - 1}L${x + w - inset} ${ridge}H${x + inset}Z`, sun);
+          path(body, `M${x + inset} ${ridge}H${x + w - inset}L${x + w - 1} ${y + h - 1}H${x + 1}Z`, shade);
+          path(body, `M${x + inset} ${ridge - 1}H${x + w - inset}M${x + 2} ${y + h - 2}h${w - 4}`, "none", "#fff4cf", { opacity: .71, "stroke-width": civic ? 1.4 : .8, "stroke-dasharray": store ? "4 2" : "none" });
+          if (skylight) rect(body, x + 5, y + 3, 9, 5, look.water, { rx: 1, stroke: "#fff5da" });
+          if (terrace) rect(body, x + 4, y + 3, 12, 5, meadow, { rx: 2.5, stroke: colors[0] });
           path(body, chapel ? `M${x + 2} ${y + h - 1}L${x + w / 2} ${y + 2}L${x + w - 2} ${y + h - 1}Z` : `M${x + 3} ${ridge}h${w - 6}`, "none", look.ink);
           if (castle) path(body, `M${x + 2} ${y + 6}v-4h4v4h4v-4h4v4H${x + w - 2}v-4`, "none", look.ink, { "stroke-width": 2 });
           if (hd) {
@@ -263,7 +324,7 @@
         const count = hd ? Math.min(9, Math.max(2, Math.floor(w / 12))) : 2;
         for (let i = 0; i < count; i += 1) {
           const wx = Math.round(x + (i + 1) * w / (count + 1) - 2), wy = y + h + (id === "bricks" ? 5 : 3);
-          rect(body, wx, wy, tower ? 6 : 4, 4, look.ink, { rx: hard ? 0 : 0.5, "pointer-events": "none" });
+          rect(body, wx, wy, tower ? 6 : 4, 4, hard || tower ? look.ink : panes, { rx: hard ? 0 : .9, stroke: look.ink, "stroke-width": .55, "pointer-events": "none" });
           lamps.push([wx, wy, tower ? 6 : 4, 4]);
         }
       });
@@ -405,6 +466,7 @@
       for (const kind of ["road", "bridge"]) {
         const run = road.filter(item => item.kind === kind);
         for (const item of run) path(g, item.d, "none", look.curb, { "stroke-width": item.size + 4, "stroke-linejoin": "round" });
+        for (const item of run) path(g, item.d, "none", "#fff6df", { "stroke-width": item.size + 2.5, "stroke-linejoin": "round", "stroke-dasharray": kind === "bridge" ? "12 1" : "6 1", opacity: kind === "bridge" ? .86 : .44 });
         for (const item of run) path(g, item.d, "none", id === "fantasy" && item.size > 18 && kind === "road" ? look.road : roadFill, { "stroke-width": item.size, "stroke-linejoin": "round" });
         if (id === "deck" || kind === "bridge") {
           for (const item of run) path(g, item.d, "none", id === "deck" ? look.gleam : look.ink, { "stroke-width": id === "deck" ? 1.6 : 2.2, "stroke-dasharray": id === "deck" ? "10 6" : "2 5", opacity: 0.85 });
@@ -496,9 +558,10 @@
       rect(svg, 0, 0, width, height, "none", { class: "city-light-wash", "pointer-events": "none" });
       const glow = add(svg, "g", { "pointer-events": "none", opacity: "var(--lw-city-night, 0)", "shape-rendering": hard ? "crispEdges" : "auto" });
       for (const [x, y, w, h] of lamps) rect(glow, x, y, w, h, look.lamp);
-      const halo = hd && !hard ? add(defs, "radialGradient", { id: prefix + "halo" }) : null;
+      const halo = !hard ? add(defs, "radialGradient", { id: prefix + "halo" }) : null;
       if (halo) {
-        add(halo, "stop", { offset: 0, "stop-color": look.lamp, "stop-opacity": 0.55 });
+        add(halo, "stop", { offset: 0, "stop-color": look.lamp, "stop-opacity": .9 });
+        add(halo, "stop", { offset: .42, "stop-color": "#ffbf68", "stop-opacity": .35 });
         add(halo, "stop", { offset: 1, "stop-color": look.lamp, "stop-opacity": 0 });
       }
       for (const [x, y] of streetLamps) {

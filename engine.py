@@ -17,6 +17,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.api import logger
 
@@ -51,6 +52,25 @@ _FLOOR_MATERIALS = frozenset({
 })
 _ROOM_GRID_COLS, _ROOM_GRID_ROWS = 12, 10
 _WEATHER_CATEGORIES = {"clear", "rain_storm", "snow_cold", "wind_dust_fog_hot", "catastrophe"}
+
+_SUNNY_ONLY_WORDS = ("晒太阳", "烈日", "艳阳", "晴空万里", "阳光刺眼", "沐浴阳光", "晒暖", "阳光明媚")
+_WET_SNOW_OUTDOOR_WORDS = ("冒雨", "撑伞走过雨幕", "漫天大雪")
+
+
+def _weather_text_allowed(text: Any, category: str, *, night: bool = False) -> bool:
+    """判断事件短文本是否与天气类别及昼夜相容。"""
+    value = str(text or "")
+    if (night or category in {"rain", "rain_storm", "storm", "snow", "snow_cold", "fog", "overcast", "windy", "wind_dust_fog_hot", "catastrophe"}) and any(word in value for word in _SUNNY_ONLY_WORDS):
+        return False
+    if category in {"clear", "sunny"} and any(word in value for word in _WET_SNOW_OUTDOOR_WORDS):
+        return False
+    return True
+
+
+def _weather_safe_pool(values: list[Any], category: str, *, night: bool = False) -> list[str]:
+    """从事件池保留相容文本；全被过滤时返回中性室内兜底。"""
+    allowed = [str(value).strip() for value in values if str(value).strip() and _weather_text_allowed(value, category, night=night)]
+    return allowed or ["在室内安静整理手边的小事，喝口水歇一会儿"]
 _WORLD_TERRAIN_KINDS = frozenset({
     "mountain", "hill", "forest", "grassland", "wetland", "desert",
     "ocean", "lake", "river", "cloud_sea", "deep_space",
@@ -826,8 +846,7 @@ def _read_json_dict(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(default)
 
 
-def _current_season() -> str:
-    m = dt.datetime.now().month
+def _current_season(m: int) -> str:
     return "spring" if m in (3, 4, 5) else ("summer" if m in (6, 7, 8) else ("autumn" if m in (9, 10, 11) else "winter"))
 
 
@@ -889,9 +908,10 @@ class LivingWorldEngine:
         self.dynamic_state: dict[str, Any] = {}
         self.relationships: dict[str, Any] = {}
         self._compiled_cache: dict[str, re.Pattern[str] | None] = {}
+        self._flavor_egg_recent: dict[str, list[str]] = {}
         self._sessions_dirty: bool = False
         self._last_flush_ts: float = 0.0
-        self._companion_clock: tuple[dt.tzinfo, str, dt.datetime] | None = None
+        self.companion_zone: ZoneInfo | None = None
 
         for directory in (self.data_dir, self.imports_dir, self.packs_dir):
             try:
@@ -1919,7 +1939,7 @@ class LivingWorldEngine:
 
             pack["pack_meta"].update({
                 "name": world_name,
-                "version": "1.1.2",
+                "version": "1.2.0",
                 "author": "给TA的世界 · 向导构建",
                 "desc": world_desc,
                 "world_template": tid,
@@ -2436,7 +2456,7 @@ class LivingWorldEngine:
             return {
                 "plugin": "astrbot_plugin_living_world",
                 "display_name": "给TA的世界",
-                "version": "1.1.2",
+                "version": "1.2.0",
                 "pack_revision": self._full_pack_revision,
                 "config_flags": {
                     "enabled": self.enabled,
@@ -2476,50 +2496,33 @@ class LivingWorldEngine:
 # ========== engine.py [Part 2/3] 结束 ==========
 # ========== engine.py [Part 3/3] ==========
     # ---------- 每日生态状态机、海陆空 AI 择路、状态槽、生理节律双模与静默双向桥接 ----------
-    def set_companion_clock(self, context: Mapping[str, Any] | None) -> None:
-        """Accept an already validated Companion projection."""
-        from zoneinfo import ZoneInfo
+    @staticmethod
+    def resolve_zone(name: Any) -> ZoneInfo | None:
+        """解析配置或桥接接口中的 IANA 时区。"""
+        if not isinstance(name, str) or not name.strip() or name.strip().lower() == "auto":
+            return None
+        try:
+            return ZoneInfo(name.strip())
+        except (ValueError, ZoneInfoNotFoundError, OSError):
+            return None
 
-        clock = None
-        if context is not None:
-            clock = (
-                ZoneInfo(context["timezone"]),
-                context["effective_date"],
-                dt.datetime.fromisoformat(context["stale_after"]),
-            )
-        with self._lock:
-            self._companion_clock = clock
-
-    def _active_companion_clock(self, utc_now: dt.datetime) -> tuple[dt.datetime, dt.datetime] | None:
-        companion_clock = self._companion_clock
-        if companion_clock is not None:
-            zone, day, deadline = companion_clock
-            local_now = utc_now.astimezone(zone)
-            if utc_now < deadline and local_now.date().isoformat() == day:
-                return local_now, deadline
-        return None
-
-    def _world_pack_now_aware(self, utc_now: dt.datetime) -> dt.datetime:
-        meta = self.active_pack.get("pack_meta") if isinstance(self.active_pack, dict) else {}
-        tz_mode = str((meta or {}).get("timezone_mode") or "sync").strip().lower()
-        if tz_mode not in {"fixed", "offset"}:
-            return utc_now.astimezone()
-        offset_h = _safe_float((meta or {}).get("timezone_offset_hours"), 8.0, -12.0, 14.0)
-        offset = dt.timedelta(hours=offset_h)
-        if tz_mode == "offset":
-            offset += utc_now.astimezone().utcoffset() or dt.timedelta()
-        if -dt.timedelta(days=1) < offset < dt.timedelta(days=1):
-            return utc_now.astimezone(dt.timezone(offset))
-        # Offset mode also supports combined shifts outside the fixed-zone range.
-        return (utc_now + offset).replace(tzinfo=dt.timezone.utc)
+    def _world_zone(self) -> dt.tzinfo:
+        configured = self.resolve_zone(self._cfg("general", "world_timezone", "auto"))
+        if configured is not None:
+            return configured
+        if self.companion_zone is not None:
+            return self.companion_zone
+        system_zone = self.resolve_zone(os.environ.get("TZ"))
+        if system_zone is not None and str(system_zone) not in {
+            "UTC", "Etc/UTC", "Etc/UCT", "UCT", "Universal", "Etc/Universal", "Zulu", "Etc/Zulu",
+            "GMT", "Etc/GMT", "GMT0", "Etc/GMT0", "Greenwich", "Etc/Greenwich", "Etc/GMT+0", "Etc/GMT-0",
+        }:
+            return system_zone
+        return self.resolve_zone("Asia/Shanghai") or dt.timezone(dt.timedelta(hours=8))
 
     def _world_now(self) -> dt.datetime:
-        """Use the world pack clock for simulation and operating-day cutoffs."""
-        utc_now = dt.datetime.now(dt.timezone.utc)
-        companion_clock = self._active_companion_clock(utc_now)
-        if companion_clock is not None:
-            return companion_clock[0].replace(tzinfo=None)
-        return self._world_pack_now_aware(utc_now).replace(tzinfo=None)
+        """以统一世界时区返回模拟使用的本地时间。"""
+        return dt.datetime.now(self._world_zone()).replace(tzinfo=None)
 
     def _format_traditional_time(self, hour: int, minute: int, world_style: str) -> str:
         st = str(world_style or "modern").strip().lower()
@@ -2570,14 +2573,9 @@ class LivingWorldEngine:
 
     def build_clock_snapshot(self, day_key: str = "") -> dict[str, Any]:
         utc_now = dt.datetime.now(dt.timezone.utc)
-        companion_clock = self._active_companion_clock(utc_now)
-        pack_now = self._world_pack_now_aware(utc_now)
-        now = companion_clock[0] if companion_clock else pack_now
-        today_iso = (
-            companion_clock[0].date().isoformat()
-            if companion_clock
-            else day_key or self._resolved_today_key()
-        )
+        zone = self._world_zone()
+        now = utc_now.astimezone(zone)
+        today_iso = day_key or self._resolved_today_key()
         try:
             d0 = dt.date.fromisoformat(today_iso)
             y_iso = (d0 - dt.timedelta(days=1)).isoformat()
@@ -2589,7 +2587,8 @@ class LivingWorldEngine:
         trad_lbl = "时辰" if style in {"ancient", "xianxia"} else ("纪时" if style == "wasteland" else "时段")
         clock = {
             **self._build_wall_clock_fields(now, style),
-            "source": "private_companion" if companion_clock else "living_world",
+            "source": "living_world",
+            "world_timezone": str(zone),
             "sampled_at_ms": int(utc_now.timestamp() * 1000),
             "iso_date": today_iso,
             "world_style": style,
@@ -2599,9 +2598,6 @@ class LivingWorldEngine:
             "default_notation": str((meta or {}).get("default_time_notation") or "numeric"),
             "trad_label": trad_lbl,
         }
-        if companion_clock:
-            clock["lease_remaining_ms"] = int((companion_clock[1] - utc_now).total_seconds() * 1000)
-            clock["fallback"] = self._build_wall_clock_fields(pack_now, style)
         return clock
 
     def _build_wall_clock_fields(self, now: dt.datetime, style: str) -> dict[str, Any]:
@@ -3892,9 +3888,11 @@ class LivingWorldEngine:
         random.shuffle(shuffled_zones)
 
         def available_zone(name: str, offset: int) -> tuple[str, str]:
-            own = [z for z in shuffled_zones if z.get("room_owner_mode") == "roster" and z.get("room_owner_name") == name]
-            public = [z for z in shuffled_zones if z.get("room_owner_mode", "public") == "public"]
-            options = own or public
+            aliases = self.primary_user_aliases
+            zones = [(z, rs.room_access(z, name, wc.get("roster", []), aliases=aliases)) for z in shuffled_zones]
+            options = ([z for z, access in zones if access == "own"] or
+                       [z for z, access in zones if access == "group"] or
+                       [z for z, access in zones if access == "public"])
             if not options:
                 return f"{base_name}公共区域", ""
             zone = options[offset % len(options)]
@@ -4136,16 +4134,17 @@ class LivingWorldEngine:
 
     def _build_zone_beat(self, *, zone: Mapping[str, Any], wc: dict[str, Any], weather_cat: str, safe_pool: list[str], prev_descs: set[str]) -> dict[str, str] | None:
         z_name, z_id, z_attr = str(zone.get("name") or "").strip(), str(zone.get("id") or "").strip(), str(zone.get("attr") or "").strip()
-        pool = _safe_str_list(zone.get("exclusive_events"))
+        pool = _weather_safe_pool(_safe_str_list(zone.get("exclusive_events")), weather_cat)
         excl = [x for x in pool if x not in prev_descs] or pool
         events = [e for e in (wc.get("event_seeds") or []) if isinstance(e, dict) and str(e.get("name") or "").strip()]
         valid_events = [
             e for e in events
             if ("any" in (set(_safe_str_list(e.get("weather_tags"))) or {"any"}) or weather_cat in set(_safe_str_list(e.get("weather_tags"))))
+            and _weather_text_allowed(e.get("desc"), weather_cat)
             and _safe_float(e.get("weight"), 1.0) > 0
         ]
         if excl and (not valid_events or random.random() < 0.62):
-            picked_desc, ev_name = random.choice(excl), "房间专属日常"
+            picked_desc, ev_name = random.choice(_weather_safe_pool(excl, weather_cat)), "房间专属日常"
         elif valid_events:
             ev = random.choices(valid_events, weights=[_safe_float(e.get("weight"), 1.0, 0.0, 10000.0) for e in valid_events], k=1)[0]
             picked_desc, ev_name = str(ev.get("desc") or ""), str(ev["name"])
@@ -4222,8 +4221,8 @@ class LivingWorldEngine:
             ret_suffix = "（刚会合归来）" if spot.endswith("（刚会合归来）") else ("（刚归来）" if spot.endswith("（刚归来）") else "")
             raw_spot = spot[:-len(ret_suffix)] if ret_suffix else spot
             matched = by_id.get(z_id) if z_id else by_name.get(raw_spot)
-            personal = [z for z in eligible_zones if z.get("room_owner_mode") == "roster" and z.get("room_owner_name") == loc.get("name")]
-            allowed = personal or [z for z in eligible_zones if z.get("room_owner_mode", "public") == "public"]
+            aliases = self.primary_user_aliases
+            allowed = [z for z in eligible_zones if rs.room_access(z, loc.get("name"), wc.get("roster", []), aliases=aliases) != "denied"]
             if matched in allowed:
                 new_spot, m_id = f"{str(matched.get('name')).strip()}{ret_suffix}", str(matched.get("id") or "").strip()
                 if spot != new_spot:
@@ -4232,7 +4231,7 @@ class LivingWorldEngine:
                 if m_id and z_id != m_id:
                     loc["zone_id"] = m_id
                     mutated = True
-            elif raw_spot and (raw_spot not in by_name or (matched is not None and _safe_float(matched.get("weight"), 1.0) <= 0)) and raw_spot not in generic_spots:
+            elif matched is not None or (raw_spot and raw_spot not in generic_spots):
                 if allowed:
                     fallback = random.choice(allowed)
                     fb_name, fb_id = fallback["name"], str(fallback.get("id") or "")
@@ -4538,6 +4537,7 @@ class LivingWorldEngine:
         carry_item: str,
         base_name: str,
         weather_precursor: str,
+        weather_category: str = "clear",
     ) -> list[dict[str, str]]:
         """把三餐与当日切片编排为清晰的「几点到几点干什么」分时段日程。"""
         bf = str(meals.get("breakfast") or "温热早餐")
@@ -4561,8 +4561,12 @@ class LivingWorldEngine:
             "start": "18:45", "end": "19:45", "area": f"{base_name} · 餐厅",
             "title": "晚餐时光", "desc": f"吃顿暖胃晚餐：{dn}", "source": "meal",
         }
-        morning = next((b for b in beats if b.get("source") in {"eco_work", "eco_shop", "outbound", "voyage"}), beats[0] if beats else None)
-        remaining = [b for b in beats if b is not morning]
+        compatible_beats = [b for b in beats if _weather_text_allowed(
+            b.get("raw_event_desc") or b.get("event_desc"), weather_category,
+            night=(str(b.get("start") or "") >= "21:30" or str(b.get("start") or "") < "06:00"),
+        )]
+        morning = next((b for b in compatible_beats if b.get("source") in {"eco_work", "eco_shop", "outbound", "voyage"}), compatible_beats[0] if compatible_beats else None)
+        remaining = [b for b in compatible_beats if b is not morning]
         beat_slots = [
             {"start": start, "end": end, "area": str(beat.get("area") or base_name),
              "title": str(beat.get("event_type") or title), "desc": str(beat.get("raw_event_desc") or beat.get("event_desc") or desc),
@@ -4601,8 +4605,10 @@ class LivingWorldEngine:
         rooms_by_name = {room["name"]: room for room in rooms if room.get("name")}
         names = sorted(rooms_by_name, key=len, reverse=True)
         room_names = re.compile("|".join(map(re.escape, names))) if names else None
-        accessible = [room for room in rooms if room.get("room_owner_mode", "public") != "roster"]
-        bedroom = rs.protagonist_bedroom(rooms)
+        lead_name = self.active_pack.get("pack_meta", {}).get("character_name", "")
+        aliases = self.primary_user_aliases
+        accessible = [room for room in rooms if rs.room_access(room, lead_name, lead=True, aliases=aliases) != "denied"]
+        bedroom = rs.protagonist_bedroom(accessible, lead_name)
         for slot in slots:
             title, desc = str(slot.get("title") or ""), str(slot.get("desc") or "")
             function = rs.activity_function(title, desc)
@@ -4612,8 +4618,8 @@ class LivingWorldEngine:
             explicit = next((room for room in accessible if room.get("id") and room["id"] == slot.get("zone_id")), None)
             bound = ([explicit] if explicit else []) + [rooms_by_name[name] for name in mentioned if rooms_by_name[name] in accessible]
             matching = [room for room in accessible if rs.room_function(room) == function]
-            owned = [room for room in matching if room.get("room_owner_mode") == "protagonist"]
-            public = [room for room in matching if room.get("room_owner_mode", "public") == "public"]
+            owned = [room for room in matching if rs.room_access(room, lead_name, lead=True) == "own"]
+            public = [room for room in matching if room not in owned]
             choices = ([bedroom] if bedroom else []) if function == "bedroom" else (bound or owned or public)
             if choices:
                 room = choices[0]
@@ -4642,26 +4648,28 @@ class LivingWorldEngine:
             今日出场人名到五段日程的映射；不修改状态。
         """
         schedules = state.get("npc_schedules")
-        if isinstance(schedules, dict) and set(schedules) == set(ns.daily_cast(state)):
+        if state.get("room_policy_version") == 1 and isinstance(schedules, dict) and set(schedules) == set(ns.daily_cast(state)):
             return schedules
         wc = self.active_pack.get("world_config") or {}
         travel = state.get("travel") or {}
         city = travel.get("city") if travel.get("status") == "docked" else ""
         home = (self.active_pack.get("pack_meta") or {}).get("home_city", "") if self._effective_state_subject(state) == "character_solo" else ""
         mutex, _ = self._build_mutex_map(wc)
-        return ns.build_npc_schedules(state, wc, mutex, city or home, residence_city=home)
+        return ns.build_npc_schedules(state, wc, mutex, city or home, residence_city=home, aliases=self.primary_user_aliases)
 
     def _refresh_rule_schedule(self, state: dict[str, Any], *, reset_attempt: bool = False) -> None:
         """重建独立日程并更新用于拒收过期 AI 结果的标记。"""
         state.pop("npc_schedules", None)
         schedules = self.npc_schedules_for(state)
         state["npc_schedules"] = schedules
+        state["room_policy_version"] = 1
         state.update(
             daily_schedule=self._build_daily_schedule(
                 travel_state=state.get("travel") or {}, meals=state.get("meals") or {},
-                beats=state.get("daily_beats") or [], carry_item=state.get("carry_item") or "",
+             beats=state.get("daily_beats") or [], carry_item=state.get("carry_item") or "",
                 base_name=state.get("base_name") or self._subject_names()[0],
-                weather_precursor=state.get("weather_precursor") or "",
+                 weather_precursor=state.get("weather_precursor") or "",
+                 weather_category=state.get("weather_category") or "clear",
             ),
             daily_schedule_count=self.daily_schedule_count,
             schedule_ai_enabled=self.ai_daily_schedule_enabled,
@@ -4683,7 +4691,7 @@ class LivingWorldEngine:
                 if source not in {"indoor", "meal", "outbound", "eco_work", "eco_shop"}:
                     continue
                 room = rooms.get(slot.get("zone_id"), {})
-                public = room and room.get("room_owner_mode", "public") == "public" and not room.get("room_owner_name")
+                public = room and rs.room_access(room) == "public"
                 sleep = rs.activity_function(slot["title"], slot["desc"]) == "bedroom"
                 desc = slot["desc"]
                 named = set(pattern.findall(desc)) if pattern else set()
@@ -4697,7 +4705,7 @@ class LivingWorldEngine:
                     actual_room = rooms.get(npc["room_id"], {})
                     floor = room.get("floor_id")
                     exact = ns.same_place(npc, slot["area"], slot.get("zone_id"), slot.get("building_id"))
-                    nearby = public and floor and actual_room.get("floor_id") == floor and actual_room.get("room_owner_mode", "public") == "public" and not actual_room.get("room_owner_name")
+                    nearby = public and floor and actual_room.get("floor_id") == floor and rs.room_access(actual_room) == "public"
                     if exact or nearby:
                         options.append((not exact, name in used, name not in named,
                                         hashlib.sha256(f"{state.get('date')}|{slot['start']}|{name}".encode()).digest(), name, npc))
@@ -4736,6 +4744,7 @@ class LivingWorldEngine:
     def _schedule_settings_changed(self, state: Mapping[str, Any]) -> bool:
         return (state.get("daily_schedule_count") != self.daily_schedule_count
                 or state.get("schedule_ai_enabled") != self.ai_daily_schedule_enabled
+                or state.get("room_policy_version") != 1
                 or not isinstance(state.get("npc_schedules"), dict)
                 or set(state["npc_schedules"]) != set(ns.daily_cast(state))
                 or not state.get("schedule_guard")
@@ -4903,7 +4912,7 @@ class LivingWorldEngine:
                         )
                     state_mutated = True
                 elif weather_on and not updated.get("weather"):
-                    w_info = self._pick_weather(wc, updated.get("travel") or {})
+                    w_info = self._pick_weather(wc, updated.get("travel") or {}, month=int(today[5:7]))
                     updated["weather"], updated["weather_category"] = w_info["text"], w_info["category"]
                     state_mutated = True
 
@@ -5121,7 +5130,7 @@ class LivingWorldEngine:
 
             state = {
                 "date": today,
-                "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "generated_at": self._world_now().strftime("%Y-%m-%d %H:%M:%S"),
                 "highest_refreshed_date": highest_refreshed,
                 "last_auto_advance_eff_date": next_eff_adv,
                 "last_auto_advance_date": next_eff_adv,
@@ -5506,7 +5515,7 @@ class LivingWorldEngine:
                 bias["outbound_delta"] += 0.12
         return bias
 
-    def _pick_weather(self, wc: dict[str, Any], travel: dict[str, Any]) -> dict[str, str]:
+    def _pick_weather(self, wc: dict[str, Any], travel: dict[str, Any], *, month: int | None = None) -> dict[str, str]:
         if not self._cfg_bool("travel_and_ecology", "enable_random_weather", True):
             return {"text": "", "category": "clear"}
         meta = self.active_pack.get("pack_meta") if isinstance(self.active_pack, dict) else {}
@@ -5522,7 +5531,7 @@ class LivingWorldEngine:
             return {"text": "强烈暴风雨与狂风沙尘逼近，户外出行需格外留神防风避险", "category": "catastrophe"}
         city_obj = self._find_city(wc, str(travel.get("city") or "")) if travel.get("status") == "docked" else None
         clim = str((city_obj or {}).get("climate") or ("arid_desert" if travel.get("status") == "cruising" else "temperate"))
-        season = _current_season()
+        season = _current_season(month if month is not None else int(self._resolved_today_key()[5:7]))
         if seasonal_on:
             clim_map = _DEFAULT_SEASON_WEATHERS.get(clim) or _DEFAULT_SEASON_WEATHERS["temperate"]
             raw_defaults = list(clim_map.get(season) or []) + list(clim_map.get("all") or [])
@@ -5562,7 +5571,8 @@ class LivingWorldEngine:
 
         city_obj = self._find_city(wc, str(travel.get("city") or "")) if travel.get("status") == "docked" else None
         clim = str((city_obj or {}).get("climate") or ("arid_desert" if travel.get("status") == "cruising" else "temperate"))
-        season = _current_season()
+        today_date = dt.date.fromisoformat(today)
+        season = _current_season(today_date.month)
         base_lo, base_hi = self._climate_temp_band(clim, season)
 
         # 1) 决定今日天气：若昨天锁定了明日预报，按世界观准确率兑现
@@ -5574,7 +5584,7 @@ class LivingWorldEngine:
             t_lo = _safe_int(prev_fc.get("temp_low"), base_lo, -45, 45)
             t_hi = _safe_int(prev_fc.get("temp_high"), base_hi, t_lo + 3, 55)
         else:
-            picked = self._pick_weather(wc, travel)
+            picked = self._pick_weather(wc, travel, month=today_date.month)
             today_text, today_cat = picked["text"], picked["category"]
             prev_lo = prev_state.get("temp_low") if isinstance(prev_state, Mapping) else None
             prev_hi = prev_state.get("temp_high") if isinstance(prev_state, Mapping) else None
@@ -5589,7 +5599,7 @@ class LivingWorldEngine:
             t_hi = max(t_lo + 4, t_hi)
 
         # 2) 提前预演并锁存明天的预报天气，并根据明天是否转坏生成今天的前兆提示
-        tmr_pick = self._pick_weather(wc, travel)
+        tmr_pick = self._pick_weather(wc, travel, month=(today_date + dt.timedelta(days=1)).month)
         tmr_cat = tmr_pick["category"]
         tmr_drift = -5 if tmr_cat == "snow_cold" else (-2 if tmr_cat == "rain_storm" else random.randint(-2, 2))
         tmr_lo = int(round(t_lo * 0.65 + base_lo * 0.35)) + tmr_drift
@@ -5800,17 +5810,15 @@ class LivingWorldEngine:
             return []
         safe_pool = _safe_str_list(roster_info.get("social_safe_pool"))
         terrain_events = wc.get("terrain_events") if isinstance(wc.get("terrain_events"), dict) else {}
-        city_excl = [x for x in _safe_str_list(c_obj.get("exclusive_events")) if x not in prev_descs]
-        city_comm = [x for x in _safe_str_list(wc.get("city_common_events")) if x not in prev_descs]
-        if weather_cat == "rain_storm":
-            city_comm = [x for x in city_comm if "晒" not in x]
+        city_excl = [x for x in _weather_safe_pool(_safe_str_list(c_obj.get("exclusive_events")), weather_cat) if x not in prev_descs]
+        city_comm = [x for x in _weather_safe_pool(_safe_str_list(wc.get("city_common_events")), weather_cat) if x not in prev_descs]
 
         out: list[dict[str, str]] = []
         valid_buildings = [b for b in (c_obj.get("buildings") or []) if isinstance(b, dict) and str(b.get("name") or "").strip() and not _safe_bool(b.get("is_ambient"), False)]
         if valid_buildings:
             for b in random.sample(valid_buildings, min(len(valid_buildings), random.choice((1, 2)))):
                 b_name, b_id, b_type = str(b.get("name")).strip(), str(b.get("id") or "").strip(), str(b.get("type") or "建筑").strip()
-                b_events = [e for e in _safe_str_list(b.get("events")) if e not in prev_descs]
+                b_events = [e for e in _weather_safe_pool(_safe_str_list(b.get("events")), weather_cat) if e not in prev_descs]
                 desc = random.choice(b_events) if b_events else (f"前往「{b_name}」（{b_type}）：{str(b.get('desc')).strip()}" if str(b.get("desc") or "").strip() else f"前往「{b_name}」（{b_type}）走走看看")
                 out.append(self._make_beat(area=f"{travel_state['city']}·{b_name}", attr="城市地标拜访", event_type="城市建筑拜访", raw_desc=desc, safe_pool=safe_pool, source="outbound", building_id=b_id))
 
@@ -5831,7 +5839,7 @@ class LivingWorldEngine:
 
         if c_terrains := _safe_str_list(c_obj.get("terrains")):
             if tp := _safe_str_list(terrain_events.get(random.choice(c_terrains))):
-                out.append(self._make_beat(area=f"{travel_state['city']}风貌", attr="地形风光", event_type="当地地貌", raw_desc=random.choice(tp), safe_pool=safe_pool, source="outbound"))
+                out.append(self._make_beat(area=f"{travel_state['city']}风貌", attr="地形风光", event_type="当地地貌", raw_desc=random.choice(_weather_safe_pool(tp, weather_cat)), safe_pool=safe_pool, source="outbound"))
         return out
 
     def _pick_daily_beats(
@@ -5865,7 +5873,7 @@ class LivingWorldEngine:
             cat_area = "旅途应急避险" if (subj == "character_solo" and has_travel) else f"{base_name}应急避险"
             return [self._make_beat(area=cat_area, attr="安全避险", event_type="恶劣天气应对", raw_desc=d, safe_pool=safe_pool, source="catastrophe") for d in random.sample(cat_pool, min(4, len(cat_pool)))]
 
-        valid_events = [e for e in events if ("any" in (set(_safe_str_list(e.get("weather_tags"))) or {"any"}) or weather_cat in set(_safe_str_list(e.get("weather_tags")))) and _safe_float(e.get("weight"), 1.0) > 0]
+        valid_events = [e for e in events if ("any" in (set(_safe_str_list(e.get("weather_tags"))) or {"any"}) or weather_cat in set(_safe_str_list(e.get("weather_tags")))) and _weather_text_allowed(e.get("desc"), weather_cat) and _safe_float(e.get("weight"), 1.0) > 0]
         prefer_tags = set(mood_bias.get("prefer_tags") or [])
 
         def _zw(z: dict[str, Any]) -> float:
@@ -6007,7 +6015,7 @@ class LivingWorldEngine:
         seed = {
             "schema_version": 2, "date": eff_date, "effective_date": eff_date,
             "state_hash": self._seed_fingerprint(state),
-            "generated_at": str(state.get("generated_at") or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            "generated_at": str(state.get("generated_at") or self._world_now().strftime("%Y-%m-%d %H:%M:%S")),
             "refresh_hour": rh, "refresh_minute": rm, "tag": tag,
             "travel_subject": subj, "state": state, "prompt_text": "\n".join(lines)[:1250],
         }
@@ -6513,8 +6521,13 @@ class LivingWorldEngine:
             if not companion_linked and self._cfg_bool("persona_guards", "enable_context_persona_split", True) and (sh := self._build_persona_split_hint(user_id=user_id, is_group=is_group)):
                 aux_dynamic_sections.append(sh)
             if self._cfg_bool("lorebook_engine", "enable_random_flavor_egg", True) and (eggs := _safe_str_list(self.active_pack.get("flavor_eggs"))):
-                if random.random() < _safe_float(self._cfg("lorebook_engine", "flavor_egg_probability", 0.12), 0.12, 0.0, 1.0):
-                    aux_dynamic_sections.append(f"[此刻微弱生活质感（顺口带过或忽略）] {random.choice(eggs)}")
+                recent_eggs = self._flavor_egg_recent.setdefault(session_id or user_id or group_id or "default", [])
+                available_eggs = [egg for egg in eggs if egg not in recent_eggs]
+                if available_eggs and random.random() < _safe_float(self._cfg("lorebook_engine", "flavor_egg_probability", 0.12), 0.12, 0.0, 1.0):
+                    picked_egg = random.choice(available_eggs)
+                    recent_eggs.append(picked_egg)
+                    del recent_eggs[:-5]
+                    aux_dynamic_sections.append(f"[此刻微弱生活质感（顺口带过或忽略；避免复述近期聊过的同一环境细节）] {picked_egg}")
             if self._cfg_bool("persona_guards", "enable_drift_sentinel", True) and recent_assistant_replies and (sentinel := self._check_drift_sentinel(recent_assistant_replies)):
                 aux_dynamic_sections.append(sentinel)
             if self._cfg_bool("persona_guards", "unknown_entity_search_hint", True) and re.search(r"(认识|知道).{1,12}(吗|嘛|是谁)|这是谁|强不强|怎么用", current_msg or ""):
@@ -6559,8 +6572,13 @@ class LivingWorldEngine:
             if speaker_lock := self._build_speaker_identity_lock(
                 user_id=user_id, nickname=nickname, is_group=is_group,
                 current_msg=cur_msg_clean, companion_linked=companion_linked,
+                group_id=group_id, history_text=history_text,
             ):
-                append_text += f"\n\n【当前发言人身份锁定】\n{speaker_lock}"
+                speaker_header = f"【最高优先级·当前对话对象身份锁定】\n{speaker_lock}"
+                if is_group and not companion_linked and not self.is_primary_user(user_id):
+                    append_text = f"{speaker_header}\n\n{append_text}\n\n【身份收尾】当前发言人仍是普通群友，不是核心绑定对象。"
+                else:
+                    append_text += f"\n\n【当前发言人身份锁定】\n{speaker_lock}"
             self.flush_sessions()
             return append_text
 
@@ -6604,8 +6622,9 @@ class LivingWorldEngine:
     def _build_speaker_identity_lock(
         self, *, user_id: str, nickname: str = "", is_group: bool = True,
         current_msg: str = "", companion_linked: bool = False,
+        group_id: str = "", history_text: str = "",
     ) -> str:
-        """生成注入系统提示词末尾的高优先级发言人身份与称呼强锁定区块。"""
+        """生成当前发言人身份与群友称呼的强锁定区块。"""
         uid = str(user_id or "").strip()
         nick = " ".join(str(nickname or "").split()).strip()
         if not uid and not nick:
@@ -6619,6 +6638,8 @@ class LivingWorldEngine:
         identity_mode = str((member or {}).get("identity_mode") or "friend").strip()
         bound_role = " ".join(str((member or {}).get("bound_role_name") or "").split()).strip()
         lines: list[str] = []
+        if is_group and not call_name and disp_nick:
+            lines.append(f"- 当前发言人未设置自定义称呼，按群名片「{disp_nick}」称呼。")
         id_desc = f"ID: {uid or '未知'}" + (f"，当前显示名: {disp_nick}" if disp_nick else "")
         if not companion_linked and uid:
             core_title = " ".join((self.primary_user_role_title or "搭档").split())
@@ -6628,8 +6649,9 @@ class LivingWorldEngine:
             elif self.primary_user_id:
                 speaker_type = "群友" if is_group else "用户"
                 lines.append(
-                    f"- 当前发言人（ID: {uid}）是普通{speaker_type}，绝不是你的核心绑定对象「{core_title}」。"
-                    f"核心对象另有其人，严禁对当前发言人使用核心专属称呼「{core_title}」。"
+                    f"- 当前正在对你说话的是普通{speaker_type}「{disp_nick or '未设置群名片'}」（群名片「{disp_nick or '未设置'}」，user_id「{uid}」），"
+                    f"TA 绝不是你的核心绑定对象「{core_title}」；严禁对 TA 使用核心专属称呼「{core_title}」。"
+                    f"背景设定、日常行程或聊天中出现核心对象及其别名时，只指第三方，眼前发言人不是核心对象。"
                 )
                 if call_name.casefold() == core_title.casefold():
                     call_name = ""
@@ -6637,8 +6659,31 @@ class LivingWorldEngine:
                 if is_group and aliases:
                     lines.append(
                         f"- 消息中提到的「{'、'.join(aliases)}」是当前发言人在向你提起第三方核心对象"
-                        f"「{core_title}」，发言人本人并非「{core_title}」。"
+                        f"「{core_title}」，提及时自然使用你对核心对象的习惯称呼，不生硬照抄群聊别名；发言人本人并非「{core_title}」。"
                     )
+        if is_group and group_id:
+            recent_text = f"{current_msg}\n{history_text}".casefold()
+            now_ts = time.time()
+            mappings: list[str] = []
+            for other_id, other in members.items():
+                if len(mappings) >= 5 or str(other_id) in {uid, str(self.primary_user_id or "")} or not isinstance(other, Mapping):
+                    continue
+                groups = other.get("groups") if isinstance(other.get("groups"), list) else []
+                if not any(isinstance(row, Mapping) and str(row.get("group_id") or "") == str(group_id) for row in groups):
+                    continue
+                fixed = " ".join(str(other.get("bot_address_as") or "").split()).strip()
+                card = " ".join(str(other.get("last_nickname") or self._member_card(other) or "").split()).strip()
+                if not fixed or not card:
+                    continue
+                mentioned = card.casefold() in recent_text or fixed.casefold() in recent_text
+                recent_custom = (now_ts - _safe_float(other.get("last_seen_at", other.get("last_seen_ts")), 0.0) <= 86400)
+                if mentioned or recent_custom:
+                    mappings.append(f"- 群名片「{card}」↔ 平时固定称呼「{fixed}」（同一人）")
+            if mappings:
+                lines.append("【群友称呼对照】\n" + "\n".join(mappings))
+                lines.append("群名片与平时固定称呼不同很正常，两者是同一个人。被追问时淡定解释“平时就是这么叫他的，群名片另起了名字”；绝不要心虚认错或说喊错、顺嘴说错，也不提幕后机制。")
+        if is_group:
+            lines.append("看到群友发送的梗图、表情包或二创图片，辨认画中角色发色与外貌；若与自己不符，切勿随意错认成自己。")
         if call_name and not call_name.isdecimal():
             lines.append(
                 f"- 「{call_name}」是你平时习惯叫当前发言人的亲切称呼。称呼对方时自然使用这个叫法，"
@@ -7003,7 +7048,7 @@ class LivingWorldEngine:
         splits = self.active_pack.get("persona_splits") or {}
         if not isinstance(splits, dict):
             return ""
-        now_h = dt.datetime.now().hour
+        now_h = self._world_now().hour
         ln_start = _safe_int(self._cfg("persona_guards", "late_night_start_hour", 23), 23, 0, 23)
         ln_end = _safe_int(self._cfg("persona_guards", "late_night_end_hour", 4), 4, 0, 23)
         is_late = (now_h >= ln_start or now_h <= ln_end) if ln_start > ln_end else (ln_start <= now_h <= ln_end)

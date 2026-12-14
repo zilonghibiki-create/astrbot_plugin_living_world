@@ -87,6 +87,7 @@ def _build_context(engine, state: dict[str, Any]) -> dict[str, Any]:
         "resource_stance": state.get("resource_stance"), "position": position,
         "travel": {field: trip.get(field) for field in ("city", "from_city", "status")},
         "outbound": state.get("is_outbound"), "weather": state.get("weather"),
+        "weather_category": state.get("weather_category") or "clear",
         "forecast": [state.get("weather_precursor"), state.get("tomorrow_forecast")],
         "meals": state.get("meals"), "yesterday": {"date": yesterday_date,
             "activities": yesterday.get("summary_beats") or [],
@@ -297,6 +298,7 @@ class ScheduleAIService:
                                 "写偶遇、交接或结伴时，从对应时段实际在同一地点的今日人物中选取，言行、话题和语气贴合性格、爱好与语风；"
                                 "跨时段时也必须全程同地；无合适对象就写独处。夜间段跨午夜至 06:00。"
                                 "三餐、天气、衣物与预算以资料为准，在途不要提前抵达。若有昨日未完成的小事，可自然接续。"
+                                "硬约束：所有户外行程、偶遇与环境描写必须与今日真实天气分类、气象描述及昼夜严格一致；雨雪、雷雨、阴雾天和夜间严禁出现‘晒太阳、阳光明媚、晴空万里’等描写；雨雪天户外场景应自然体现打伞、避雨、屋檐、潮湿路面，或优先改为室内活动。晴天不得安排冒雨、撑伞走过雨幕、漫天大雪等冲突户外条目。"
                                  "每段用一至两句具体动作、可感知的细节或自然过渡，避免套话与重复，不编造重大事件。\n"
                                  + NAMED_COMPANION_GUIDANCE + "\n"
                                  + json.dumps({field: value for field, value in context.items()

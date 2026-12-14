@@ -457,6 +457,35 @@
     return out;
   }
 
+  function rotateSelectedRoom() {
+    const { floor, rooms } = getFloorsAndRooms(true);
+    const room = rooms.find(item => item.id === state.selectedRoomId);
+    if (!floor || !room || room.locked) return toast("请先选择未锁定的房间。", "err");
+    const oldLayout = room.layout || { x: 0, y: 0, w: room.w || 1, h: room.h || 1 };
+    const oldW = Math.max(1, Number(oldLayout.w) || 1), oldH = Math.max(1, Number(oldLayout.h) || 1);
+    const nextW = oldH, nextH = oldW;
+    const nextX = Math.max(0, Math.min((floor.grid_cols || DEF_COLS) - nextW, Number(oldLayout.x) || 0));
+    const nextY = Math.max(0, Math.min((floor.grid_rows || DEF_ROWS) - nextH, Number(oldLayout.y) || 0));
+    const sourceShape = normalizeShapeCells(room.shape_cells, oldW, oldH);
+    const nextShape = sourceShape?.map(([x, y]) => [oldH - 1 - y, x]);
+    const cells = getRoomOccupiedCells(room, { x: nextX, y: nextY, w: nextW, h: nextH }, nextShape);
+    if (!isCellsFree(floor, rooms, cells, room.id) || hasNoiseConflict(room, { x: nextX, y: nextY, w: nextW, h: nextH }, rooms)) {
+      return toast("旋转后会越界、重叠或违反动静分区，已保留原形状。", "err");
+    }
+    const rotatedRoom = { ...room, layout: { x: nextX, y: nextY, w: nextW, h: nextH }, shape_cells: nextShape };
+    const furniture = fitFurnitureAfterResize(getRoomInteriorMetrics(floor, rotatedRoom), room.furniture || []);
+    if (!furniture) return toast("旋转后无法安全容纳现有家具，已保留原形状。", "err");
+    room.layout = { x: nextX, y: nextY, w: nextW, h: nextH };
+    room.w = nextW;
+    room.h = nextH;
+    room.furniture = furniture;
+    if (nextShape) room.shape_cells = nextShape; else delete room.shape_cells;
+    const door = computeDoorTowardCorridor(floor, room.layout, [], room);
+    if (door) room.door = door; else delete room.door;
+    markDirty();
+    renderAll();
+  }
+
   function getFloorValidCellSet(floor) {
     const cols = clampInt(floor && floor.grid_cols, DEF_COLS, MIN_COLS, MAX_COLS);
     const rows = clampInt(floor && floor.grid_rows, DEF_ROWS, MIN_ROWS, MAX_ROWS);
@@ -1156,7 +1185,12 @@
         const original = entranceList(virtualFloor)[0] || { x: 0, y: Math.floor(rows / 2) };
         const sides = [[-1, 0, "left", "right"], [1, 0, "right", "left"], [0, -1, "top", "bottom"], [0, 1, "bottom", "top"]];
         const valid = (x, y) => x >= 0 && y >= 0 && x < cols && y < rows && (!outline || outline.has(`${x},${y}`));
-        const { w, h } = r.layout || r;
+        const entranceVertical = ["left", "right"].includes(original.side);
+        const entranceSpan = Math.max(2, Number(original.span) || Number(entranceVertical ? original.h : original.w) || 1);
+        const entrySize = entry
+          ? { w: entranceVertical ? 2 : entranceSpan, h: entranceVertical ? entranceSpan : 2 }
+          : (r.layout || r);
+        const w = Math.max(1, Number(entrySize.w) || 1), h = Math.max(1, Number(entrySize.h) || 1);
         let best = Infinity, exteriorDoor;
         for (let y = 0; y <= rows - h; y += 1) {
           for (let x = 0; x <= cols - w; x += 1) {
@@ -1178,7 +1212,7 @@
                 if (score >= best) continue;
                 best = score;
                 slot = { ...layout, interiorDoor: { x: ix, y: iy, side: innerSide } };
-                exteriorDoor = { ...original, x: ox, y: oy, side, w: 1, h: 1, span: 1, orientation: side === "left" || side === "right" ? "vertical" : "horizontal", label: original.label || "主入户门" };
+                exteriorDoor = { ...original, x: ox, y: oy, side, w: entranceVertical ? 1 : entranceSpan, h: entranceVertical ? entranceSpan : 1, span: entranceSpan, orientation: side === "left" || side === "right" ? "vertical" : "horizontal", label: original.label || "主入户门" };
               }
             }
           }
@@ -1628,6 +1662,18 @@
     if (badge) badge.textContent = `${Math.round(100 * (state.fitWidth || w) / w)}%`;
   }
 
+  let floorViewportFrame = 0;
+  function scheduleFloorViewport(svg) {
+    if (floorViewportFrame) return;
+    floorViewportFrame = requestAnimationFrame(() => {
+      floorViewportFrame = 0;
+      if (state.inRoomInterior) {
+        const { x, y, w, h } = state.roomVb;
+        svg.setAttribute("viewBox", `${x} ${y} ${w} ${h}`);
+      } else applyFloorViewport(svg);
+    });
+  }
+
   let floorZoomTimer;
   function zoomFloor(factor, point) {
     const svg = el("feSvg");
@@ -1638,7 +1684,7 @@
     const anchor = point || { x: vb.x + vb.w / 2, y: vb.y + vb.h / 2 };
     state.vb = { x: anchor.x + (vb.x - anchor.x) * ratio, y: anchor.y + (vb.y - anchor.y) * ratio,
       w: vb.w * ratio, h: vb.h * ratio };
-    applyFloorViewport(svg);
+    scheduleFloorViewport(svg);
     clearTimeout(floorZoomTimer);
     floorZoomTimer = setTimeout(() => { if (!state.drag && !state.pan && !state.inRoomInterior) renderSvg(); }, 120);
   }
@@ -2013,6 +2059,8 @@
     const frame = svgEl("g", { "pointer-events": "none" });
     const place = ({ x, y }) => frame.setAttribute("transform", `translate(${x - width / 2} ${y - groupHeight / 2})`);
     place(start);
+    if (kind === "room") frame.appendChild(svgEl("rect", { width, height: groupHeight, rx: Math.min(5, size / 3),
+      fill: "var(--card)", "fill-opacity": positions.length > 1 ? .84 : .69, "pointer-events": "none" }));
     if (editable) {
       frame.setAttribute("data-fe-label", kind);
       const hit = svgEl("rect", { class: "fe-label-hit", width, height: groupHeight, rx: 3, "pointer-events": "all" });
@@ -2533,7 +2581,8 @@
       const x = Number(st.x) * CELL, y = Number(st.y) * CELL;
       const w = cw * CELL, h = ch * CELL;
       const isSel = state.selectedPortal?.kind === "stairs" && state.selectedPortal?.id === st.id;
-      const isElev = st.kind === "elevator";
+      const platform = st.kind === "lift_platform";
+      const isElev = platform || st.kind === "elevator";
       const horiz = (st.orientation || (w >= h ? "horizontal" : "vertical")) === "horizontal";
 
       otherFloorStairs.forEach(os => {
@@ -2561,17 +2610,19 @@
 
       gSt.appendChild(svgEl("rect", {
         x: x + 2, y: y + 2, width: w - 4, height: h - 4, rx: 3,
-        fill: isElev ? skin.look.tile : skin.look.trim,
+        fill: isElev ? skin.look.tile : skin.metals[horiz ? "across" : "up"],
         stroke: isSel ? "#2563eb" : skin.look.wall,
         "stroke-width": isSel ? 2.2 : 1.5
       }));
 
       if (isElev) {
-        gSt.appendChild(svgEl("rect", { x: x + 6, y: y + 6, width: w - 12, height: h - 12, rx: 2, fill: "#cbd5e1", stroke: "#475569", "stroke-width": 1 }));
-        gSt.appendChild(svgEl("line", { x1: x + 6, y1: y + 6, x2: x + w - 6, y2: y + h - 6, stroke: "#64748b", "stroke-width": 1 }));
-        gSt.appendChild(svgEl("line", { x1: x + w - 6, y1: y + 6, x2: x + 6, y2: y + h - 6, stroke: "#64748b", "stroke-width": 1 }));
+        gSt.appendChild(svgEl("rect", { x: x + 5, y: y + 5, width: w - 10, height: h - 10, rx: 2, fill: skin.metals.lift, stroke: "#475569" }));
+        const seam = platform ? `M${x+8} ${y+8}v${h-16}M${x+w-8} ${y+8}v${h-16}` : `M${x+w/2} ${y+5}v${h-10}`;
+        gSt.appendChild(svgEl("path", { d: `${seam}M${x+w/2-8} ${y+h/2}l3-3 3 3m4 0 3 3 3-3`, fill: "none", stroke: "#34475a", "stroke-width": 1.4 }));
+        gSt.appendChild(svgEl("path", { d: `M${x+6} ${y+6}h${w-12}M${x+6} ${y+h-6}h${w-12}`, stroke: "white", opacity: .85 }));
       } else {
         const treadCount = Math.max(4, Math.round((horiz ? w : h) / 7));
+        const rails = horiz ? `M${x+4} ${y+5}h${w-8}M${x+4} ${y+h-5}h${w-8}` : `M${x+5} ${y+4}v${h-8}M${x+w-5} ${y+4}v${h-8}`;
         if (horiz) {
           for (let i = 1; i < treadCount; i += 1) {
             const lx = x + 3 + ((w - 6) / treadCount) * i;
@@ -2589,6 +2640,8 @@
           gSt.appendChild(svgEl("line", { x1: midX, y1: y + h - 7, x2: midX, y2: y + 8, stroke: "#78350f", "stroke-width": 1.4 }));
           gSt.appendChild(svgEl("polyline", { points: `${midX - 3.5},${y + 12} ${midX},${y + 7} ${midX + 3.5},${y + 12}`, fill: "none", stroke: "#78350f", "stroke-width": 1.4 }));
         }
+        gSt.appendChild(svgEl("path", { d: rails, stroke: skin.look.wall, "stroke-width": 2.2, "stroke-linecap": "round" }));
+        gSt.appendChild(svgEl("path", { d: rails, stroke: "white", opacity: .65, "stroke-width": .7 }));
       }
 
       gSt.dataset.floorPortal = "stairs";
@@ -2687,7 +2740,7 @@
     }
 
     const wallCol = conflict ? "#dc2626" : (isSel ? "#2563eb" : (room.locked ? "#d97706" : skin.look.wall));
-    drawRoomWallsAndDoor(g, cells, cellSet, door, wallCol, (isSel || conflict) ? 4.8 : 4.2);
+    drawRoomWallsAndDoor(g, cells, cellSet, door, wallCol, (isSel || conflict) ? 4.8 : 3.6);
     skin.finishRoom(g, cells, CELL, true, door);
 
     if (door) {
@@ -2773,8 +2826,11 @@
       arcPath = `M ${hx} ${hy} L ${hx - r} ${hy} A ${r} ${r} 0 0 0 ${hx} ${hy + r}`;
     }
     layer.appendChild(svgEl("path", {
-      d: arcPath, fill: paint, "fill-opacity": 0.16, stroke: paint, "stroke-width": 1.6, "pointer-events": "none"
+      d: arcPath, fill: paint, "fill-opacity": .09, stroke: paint, "stroke-opacity": .55, "stroke-width": 1, "pointer-events": "none"
     }));
+    const jamb = ["top", "bottom"].includes(door.side) ? `M${hx} ${hy-2}v4m${r} -4v4` : `M${hx-2} ${hy}h4m-4 ${r}h4`;
+    layer.appendChild(svgEl("path", { d: arcPath.split(" A ")[0] + jamb, fill: "none", stroke: paint,
+      "stroke-width": 2, "stroke-linecap": "round", "pointer-events": "none" }));
   }
 
   function layoutTarget(floor, rooms) {
@@ -2805,8 +2861,8 @@
     select.value = styles.normalizeMaterial(item.floor_material);
     el("feLayoutSize").hidden = state.inRoomInterior;
     const width = el("feLayoutWidth"), height = el("feLayoutHeight");
-    width.min = kind === "floor" ? MIN_COLS : kind === "room" ? 2 : 1;
-    height.min = kind === "floor" ? MIN_ROWS : kind === "room" ? 2 : 1;
+    width.min = kind === "floor" ? MIN_COLS : 1;
+    height.min = kind === "floor" ? MIN_ROWS : 1;
     width.max = kind === "floor" ? MAX_COLS : floor.grid_cols || DEF_COLS;
     height.max = kind === "floor" ? MAX_ROWS : floor.grid_rows || DEF_ROWS;
     width.value = kind === "floor" ? floor.grid_cols || DEF_COLS : rect?.w || item.w || 3;
@@ -2859,7 +2915,7 @@
   function planLayoutResize(floor, rooms, target, rect) {
     const { kind, item } = target;
     const { x, y, w, h } = rect;
-    if (item.locked || w < 1 || h < 1 || (kind === "room" ? w < 2 || h < 2 : w * h < 2)) return null;
+    if (item.locked || w < 1 || h < 1 || (kind !== "room" && w * h < 2)) return null;
     if (x < 0 || y < 0 || x + w > (floor.grid_cols || DEF_COLS) || y + h > (floor.grid_rows || DEF_ROWS)) return null;
     const outline = getFloorValidCellSet(floor);
     const shape = kind === "room" ? normalizeShapeCells(item.shape_cells, w, h) : null;
@@ -3063,26 +3119,24 @@
 
     const outlineGroup = svgEl("g", { class: "fe-floor-footprint", "pointer-events": "none" });
     const wallOuterCol = envTheme.skin.look.wall;
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        if (validOutline && !validOutline.has(`${x},${y}`)) continue;
-        outlineGroup.appendChild(svgEl("rect", {
-          x: x * CELL - 0.3, y: y * CELL - 0.3, width: CELL + 0.6, height: CELL + 0.6,
-          fill: floorFill
-        }));
-      }
-    }
+    let perimeter = "", footprintPath = "";
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
         if (validOutline && !validOutline.has(`${x},${y}`)) continue;
         const x0 = x * CELL, y0 = y * CELL, x1 = x0 + CELL, y1 = y0 + CELL;
+        footprintPath += `M${x0} ${y0}H${x1}V${y1}H${x0}Z`;
         const isOut = (nx, ny) => nx < 0 || ny < 0 || nx >= cols || ny >= rows || (validOutline && !validOutline.has(`${nx},${ny}`));
-        if (isOut(x, y - 1)) outlineGroup.appendChild(svgEl("line", { x1: x0, y1: y0, x2: x1, y2: y0, stroke: wallOuterCol, "stroke-width": 4.8, "stroke-linecap": "square" }));
-        if (isOut(x, y + 1)) outlineGroup.appendChild(svgEl("line", { x1: x0, y1: y1, x2: x1, y2: y1, stroke: wallOuterCol, "stroke-width": 4.8, "stroke-linecap": "square" }));
-        if (isOut(x - 1, y)) outlineGroup.appendChild(svgEl("line", { x1: x0, y1: y0, x2: x0, y2: y1, stroke: wallOuterCol, "stroke-width": 4.8, "stroke-linecap": "square" }));
-        if (isOut(x + 1, y)) outlineGroup.appendChild(svgEl("line", { x1: x1, y1: y0, x2: x1, y2: y1, stroke: wallOuterCol, "stroke-width": 4.8, "stroke-linecap": "square" }));
+        if (isOut(x, y - 1)) perimeter += `M${x0} ${y0}H${x1}`;
+        if (isOut(x, y + 1)) perimeter += `M${x0} ${y1}H${x1}`;
+        if (isOut(x - 1, y)) perimeter += `M${x0} ${y0}V${y1}`;
+        if (isOut(x + 1, y)) perimeter += `M${x1} ${y0}V${y1}`;
       }
     }
+    for (const [offset, width, opacity] of [["4 7", 15, .10], ["2 4", 11, .19]]) {
+      outlineGroup.appendChild(svgEl("path", { d: perimeter, transform: `translate(${offset})`, stroke: "#101c32", "stroke-width": width, "stroke-linecap": "round", opacity, fill: "none" }));
+    }
+    outlineGroup.appendChild(svgEl("path", { d: footprintPath, fill: floorFill }));
+    outlineGroup.appendChild(svgEl("path", { d: perimeter, stroke: wallOuterCol, "stroke-width": 7.6, "stroke-linecap": "square", fill: "none" }));
     svg.appendChild(outlineGroup);
 
     const dotLayer = svgEl("g", { "pointer-events": "none" });
@@ -3092,7 +3146,7 @@
           if (editOutline && !editOutline.has(`${x},${y}`)) continue;
           dotLayer.appendChild(svgEl("rect", {
             x: x * CELL, y: y * CELL, width: CELL, height: CELL,
-            fill: "none", stroke: "var(--border)", "stroke-width": 0.65, "stroke-opacity": 0.42, "stroke-dasharray": "2,3"
+            fill: "none", stroke: "var(--border)", "stroke-width": 0.55, "stroke-opacity": .24, "stroke-dasharray": "2,3"
           }));
         } else if (x > 0 && y > 0 && (!validOutline || validOutline.has(`${x},${y}`))) {
           dotLayer.appendChild(svgEl("circle", { cx: x * CELL, cy: y * CELL, r: 0.75, fill: envTheme.isDarkTheme ? "rgba(148,163,184,0.22)" : "rgba(100,116,139,0.20)" }));
@@ -3283,11 +3337,38 @@
     }
   }
 
+  function buildingRoomPeople() {
+    const groups = new Map();
+    const city = window.pack.world_config.cities.find(item => item.name === state.cityName);
+    if (!city) return groups;
+    const presence = window.studioPresence();
+    const { assigned, leadSite } = window.cityAttendance(city, presence);
+    const { floors, floor } = getFloorsAndRooms();
+    const ordered = [...floors].sort((a, b) => Math.abs(a.level - 1) - Math.abs(b.level - 1));
+    const rooms = ordered.flatMap(item => item.rooms || []).filter(room => room.layout);
+    if (!rooms.length) return groups;
+    const first = ordered.find(item => item.rooms?.includes(rooms[0]));
+    const lobby = first.rooms.find(room => room.layout && /主厅|大厅|门厅|前厅|接待/.test(room.name)) || rooms[0];
+    const rows = [];
+    if (leadSite?.b.id === state.buildingId) rows.push({ name: window.getSubjectDisplayInfo().charName || "TA",
+      lead: true, ref: window.studioImageRef("character_avatar_ref"), status: presence.status, desc: presence.desc });
+    for (const { row, site } of assigned.values()) {
+      if (site.b.id === state.buildingId) rows.push({ ...row, ref: row.ref || window.studioPersonRef(row.name) });
+    }
+    for (const row of rows) {
+      const room = window.studioPlace(rooms, row.current?.room_name || row.room_name || row.spot,
+        row.current?.room_id || row.room_id) || lobby;
+      if (!floor.rooms?.includes(room)) continue;
+      if (!groups.has(room.id)) groups.set(room.id, []);
+      groups.get(room.id).push(row);
+    }
+    return groups;
+  }
+
   function getFloorPresenceMarkers(isBase, rooms, previewPlacements) {
     const markers = [];
-    if (!isBase) return markers;
-    const presence = window.studioPresence?.();
-    const groups = new Map();
+    const presence = isBase && window.studioPresence?.();
+    const groups = isBase ? new Map() : buildingRoomPeople();
     const add = (id, person) => {
       if (!groups.has(id)) groups.set(id, []);
       const people = groups.get(id);
@@ -3298,7 +3379,7 @@
         ref: window.studioImageRef?.("character_avatar_ref"), lead: true, status: presence.status, desc: presence.desc });
     }
     const zones = window.pack.world_config.indoor_zones || [];
-    if (showStudioPeople) for (const row of window.studioPeople?.() || []) {
+    if (isBase && showStudioPeople) for (const row of window.studioPeople?.() || []) {
       if (!row.zone_id && row.location_type !== "indoor") continue;
       const zone = row.current ? zones.find(item => item.id === row.zone_id) : window.studioPlace?.(zones, row.spot, row.zone_id);
       if (zone) add(zone.id, { ...row, ref: row.ref || window.studioPersonRef?.(row.name) });
@@ -3319,7 +3400,7 @@
         const slot = Math.floor(index / lower.length);
         const cx = x * CELL + (CELL - pitch * columns) / 2 + (slot % columns + .5) * pitch;
         const cy = y * CELL + (narrow ? 25 : 3) + (Math.floor(slot / columns) + .5) * pitch;
-        markers.push({ cx, cy, radius: Math.min(10, pitch * .35), room, person });
+        markers.push({ cx, cy, radius: Math.min(13, pitch * (columns === 1 ? .465 : .40)), room, person });
       });
     }
     return markers;
@@ -3810,15 +3891,16 @@
     redrawFloorLabels();
 
     // 单房人物使用本地格坐标定位，在家具之后绘制。
-    if (state.mode !== "building" && paintedCells.length) {
-      const presentPeople = [];
+    if (paintedCells.length) {
+      const building = state.mode === "building";
+      const presentPeople = building ? buildingRoomPeople().get(room.id) || [] : [];
       const pos = window.studioPresence?.();
-      if (pos?.room?.id === room.id) {
+      if (!building && pos?.room?.id === room.id) {
         const leadName = window.pack?.pack_meta?.character_name || window.getSubjectDisplayInfo?.().charName || "TA";
         const leadRef = window.studioImageRef?.("character_avatar_ref") || "";
         presentPeople.push({ name: leadName, status: pos.status || "在房内", desc: pos.desc, ref: leadRef, lead: true, role: "主角 TA" });
       }
-      if (typeof showStudioPeople === "undefined" || showStudioPeople) {
+      if (!building && (typeof showStudioPeople === "undefined" || showStudioPeople)) {
         const zones = window.pack?.world_config?.indoor_zones || [];
         for (const row of window.studioPeople?.() || []) {
           if (!(row.zone_id || row.location_type === "indoor")) continue;
@@ -4196,8 +4278,7 @@
         vb.y = state.pan.oy - (pt.y - state.pan.startSvgPt.y);
         state.pan.moved = true;
         svg.classList.add("fe-panning");
-        if (state.inRoomInterior) svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
-        else applyFloorViewport(svg);
+        scheduleFloorViewport(svg);
       }
     };
     window.addEventListener("pointermove", moveCanvasGesture, { signal });
@@ -4233,6 +4314,16 @@
         return;
       }
       const hadMovedDrag = Boolean(state.drag && state.drag.moved);
+      if (floorViewportFrame) {
+        cancelAnimationFrame(floorViewportFrame);
+        floorViewportFrame = 0;
+      }
+      if (state.pan) {
+        if (state.inRoomInterior) {
+          const vb = state.roomVb;
+          svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
+        } else applyFloorViewport(svg);
+      }
       state.drag = null;
       state.pan = null;
       svg.classList.remove("fe-panning");
@@ -4415,6 +4506,15 @@
     }, true);
   }
 
+  function switchFloorHost(building) {
+    state.selectedCorridorId = state.selectedPortal = state.drag = state.pan = null;
+    state.drawCorridorMode = false;
+    state.corridorDraftStart = state.corridorHoverCell = state.afterResizeChoice = null;
+    document.querySelector(".fe-stage > .studio-edit-drawer.is-open")?.closeEditor();
+    el("buildingFloorEditorHost").style.display = building ? "block" : "none";
+    el("cityInteriorWorkspace").style.display = building ? "none" : "";
+  }
+
   function renderAll() {
     const hostId = state.mode === "building" ? "buildingFloorEditorHost" : "baseFloorEditorHost";
     const host = el(hostId);
@@ -4426,14 +4526,15 @@
     if (state.mode !== "building" && pageIo && pageIo.parentNode !== pageTools) pageTools.appendChild(pageIo);
     pageTools.hidden = state.mode === "building";
 
-    const { floors, floor, rooms, isBase } = getFloorsAndRooms();
+    const { floors, floor, rooms, isBase, owner } = getFloorsAndRooms();
     const titleEl = el("feHeaderTitle");
-    if (titleEl) titleEl.textContent = isBase ? "住所楼层平面图与房间编辑器" : `城市建筑内部楼层编辑器 · ${state.cityName}`;
+    if (titleEl) titleEl.textContent = isBase ? "住所楼层平面图与房间编辑器" : `城市建筑内部楼层 · ${state.cityName} · ${owner?.name || "未命名建筑"}`;
     const closeBldBtn = el("feCloseBuildingBtn");
+    if (!isBase) el("cityInteriorHeaderTitle").parentElement.prepend(closeBldBtn);
     if (closeBldBtn) closeBldBtn.style.display = isBase ? "none" : "inline-flex";
     const peopleControl = el("feShowPeople");
     if (peopleControl) {
-      peopleControl.parentElement.hidden = !isBase;
+      peopleControl.parentElement.hidden = false;
       peopleControl.checked = showStudioPeople;
     }
 
@@ -4704,7 +4805,7 @@
             <button type="button" onclick="window.LivingWorldFloorEditor.autoPlace()">自动补摆</button>
             <button type="button" id="feSmartRelayoutBtn" class="warn-btn" onclick="window.LivingWorldFloorEditor.previewRelayout()">智能重排</button>
             <label class="studio-people-toggle"><input type="checkbox" id="feShowPeople" data-studio-people checked onchange="setStudioPeople(this.checked)" /> 显示 NPC</label>
-            <button type="button" id="feCloseBuildingBtn" style="display:none;" onclick="window.LivingWorldFloorEditor._closeBuildingEditor()">收起楼层</button>
+            <button type="button" id="feCloseBuildingBtn" class="primary" style="display:none;" onclick="window.LivingWorldFloorEditor._closeBuildingEditor()">← 返回城市街区</button>
             <button type="button" id="feRoomBack" class="fe-room-back" hidden onclick="window.LivingWorldFloorEditor._exitRoom()">← 返回楼层</button>
             <details class="studio-more">
               <summary>⚙ 更多工具 ▾</summary>
@@ -4722,7 +4823,7 @@
         <dialog id="feFurnitureReplaceDialog" aria-label="替换家具">
           <form method="dialog">
             <p></p>
-            <div class="toolbar"><button value="cancel" autofocus>取消</button><button class="primary" value="apply">应用</button></div>
+            <div class="toolbar"><button value="cancel">取消</button><button class="primary" value="apply">应用</button></div>
           </form>
         </dialog>
         <div id="feViewportTools" class="toolbar fe-viewport-tools">
@@ -4844,6 +4945,7 @@
               <div style="margin-top:8px; display:flex; gap:6px; flex-wrap:wrap;">
                 <button type="button" onclick="window.LivingWorldFloorEditor._unplaceRoom()">移回待摆放</button>
                 <button type="button" onclick="window.LivingWorldFloorEditor._resetRectShape()">恢复矩形</button>
+                <button type="button" onclick="window.LivingWorldFloorEditor._rotateRoom()">旋转 90°</button>
               </div>
             </div>
             <div id="feFurnInspector" class="card" style="display:none; margin-bottom:0;">
@@ -5458,13 +5560,17 @@
       renderAll();
     },
     _applyLayoutSize: applyLayoutSize,
+    _rotateRoom: rotateSelectedRoom,
     resetOnPackSwitch: () => {
+      if (state.mode === "building") switchFloorHost(false);
       state.mode = "base"; state.floorIdx = 0; state.selectedRoomId = null;
       state.inRoomInterior = false; state.relayoutPreview = null; state.importPreview = null;
       fitFloorViewBox();
       renderAll();
     },
     openBaseEditor: () => {
+      if (state.mode === "building") switchFloorHost(false);
+      state.selectedRoomId = null;
       state.mode = "base"; state.floorIdx = 0;
       state.inRoomInterior = false; state.relayoutPreview = null; state.importPreview = null;
       fitFloorViewBox();
@@ -5472,12 +5578,13 @@
     },
     openBuildingEditor: (cityName, buildingId) => {
       state.mode = "building"; state.cityName = cityName; state.buildingId = buildingId;
-      state.floorIdx = 0; state.selectedRoomId = null;
+      state.floorIdx = Math.max(0, getFloorsAndRooms().floors.findIndex(item => Number(item.level) === 1));
+      state.selectedRoomId = null;
       state.inRoomInterior = false; state.relayoutPreview = null; state.importPreview = null;
-      const host = el("buildingFloorEditorHost");
-      if (host) host.style.display = "block";
+      switchFloorHost(true);
       fitFloorViewBox();
       renderAll();
+      el("cityInteriorView").scrollIntoView({ block: "start", behavior: "instant" });
     },
     refresh: () => renderAll(),
     refreshPresence: () => {
@@ -5965,13 +6072,10 @@
       refreshFurnitureCatalogList();
     },
     _closeBuildingEditor: () => {
-      state.mode = "base";
-      state.selectedRoomId = null;
-      state.inRoomInterior = false;
-      state.relayoutPreview = null;
-      state.importPreview = null;
-      const host = el("buildingFloorEditorHost");
-      if (host) host.style.display = "none";
+      if (state.mode !== "building") return;
+      window.LivingWorldFloorEditor.openBaseEditor();
+      window.renderCityInteriorMap();
+      el("cityInteriorView").scrollIntoView({ block: "start", behavior: "instant" });
     },
     _syncFloorSwatchSel: (containerId, hexVal) => {
       // 供自定义拾色器 onchange 时更新色块选中边框

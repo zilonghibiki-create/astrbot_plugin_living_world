@@ -3042,7 +3042,8 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
 
   // ---------- 4) 平时浏览直接交互风物（悬停轻提示 + 右侧风物/危险度卡片 + 一键登记 + AI 润色） ----------
   const KIND_ICONS = {
-    mountain: "🏔️", ocean: "🌊", river: "〰️", lake: "💧", forest: "🌲",
+    mountain: "🏔️", river: "〰️", lake: "💧", forest: "🌲",
+    get ocean() { return window.lwIcon("waves", { size: 16 }); },
     grassland: "🌾", wetland: "🪷", desert: "🏜️", hill: "⛰️",
     cloud_sea: "☁️", deep_space: "🌌", sky_island: "🏝️", star_region: "✨", snowfield: "❄️"
   };
@@ -3202,13 +3203,15 @@ const g = createSvgEl("g", { transform: `translate(${inter[0].toFixed(1)}, ${int
         const def = WORLD_TERRAIN_DEFS[hit.kind] || { label: "地貌" };
         const icon = KIND_ICONS[hit.kind] || "🗺️";
         const nationText = hit.ownerNation?.name ? ` · 所属：${hit.ownerNation.name}` : (hit.kind === "ocean" ? " · 公共海域" : " · 无主荒野");
-        tip.textContent = `${icon} ${def.label}${nationText}（点击可登记风物）`;
+        tip.innerHTML = icon;
+        tip.append(` ${def.label}${nationText}（点击可登记风物）`);
       } else {
         const def = WORLD_TERRAIN_DEFS[hit.kind] || { label: "地貌" };
         const icon = KIND_ICONS[hit.kind] || "🗺️";
         const name = hit.feature.name || def.label;
         const dangerTag = hit.fogStatus === "rumored" ? "传闻区域" : (DANGER_LEVEL_LABELS[hit.info?.danger_level || "peaceful"] || "安宁");
-        tip.textContent = `${icon} ${name} · ${def.label}（${dangerTag} · 点击查看）`;
+        tip.innerHTML = icon;
+        tip.append(` ${name} · ${def.label}（${dangerTag} · 点击查看）`);
       }
       const stageRect = svg.closest(".world-map-stage").getBoundingClientRect();
       const left = Math.max(10, Math.min(stageRect.width - 240, ev.clientX - stageRect.left + 14));

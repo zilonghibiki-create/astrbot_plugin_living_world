@@ -166,7 +166,7 @@ function currentOverviewClock() {
   let hour = hasWallTime ? now.getUTCHours() : (sample.hour ?? now.getHours());
   let minute = hasWallTime ? now.getUTCMinutes() : (sample.minute ?? now.getMinutes());
   let calendarDate = hasWallTime ? now.toISOString().slice(0, 10) : (sample.calendar_date || "");
-  if (hasWallTime && (!companion || expired) && (!meta.timezone_mode || meta.timezone_mode === "sync")) {
+  if (!hostConnected && hasWallTime && (!companion || expired) && (!meta.timezone_mode || meta.timezone_mode === "sync")) {
     // 同步模式从真实时间戳读取设备时间，有效陪伴日程优先使用其时区。
     const actualNow = new Date(actualTime);
     const localNow = new Date(actualTime - actualNow.getTimezoneOffset() * 60000);
@@ -231,7 +231,7 @@ function renderOverviewClockAndTimeline(onlyIfClockChanged = false) {
   if (onlyIfClockChanged && renderedOverviewMinute === minuteKey) return;
   renderedOverviewMinute = minuteKey;
   const dEl = document.getElementById("t0EraDate"), cEl = document.getElementById("t0EraClock"), tLbl = document.getElementById("t0TradLabel"), pill = document.getElementById("t0TimeNotationPill");
-  if (dEl) dEl.textContent = clk.calendar_display || clk.display_date || worldState.date || "-";
+  if (dEl) dEl.textContent = clk.display_date || clk.calendar_display || worldState.date || "-";
   if (cEl) cEl.textContent = t0TimeNotation === "traditional" ? clk.time_traditional : clk.time_numeric;
   if (tLbl) tLbl.textContent = clk.trad_label || "时段";
   if (pill) pill.classList.toggle("right", t0TimeNotation === "traditional");
@@ -253,15 +253,15 @@ function renderOverviewPersonAndWeather() {
   setText("hudEnergyVal", `${energy} / 100`);
   setText("hudOutfitLine", uiExtras.today_outfit || "随心搭配");
   setText("hudBodyCondLine", uiExtras.body_condition_text || "心境安稳恬静");
-  setText("t0TempNow", typeof st.temp_now === "number" ? `${st.temp_now}°C` : "—");
-  setText("t0TempRange", typeof st.temp_low === "number" && typeof st.temp_high === "number"
-    ? `${st.temp_low}°C ~ ${st.temp_high}°C` : "");
   const stale = liveTimelineState ? st.stale_day : computeThreeDayOverview().today.isStaleDay;
-  setText("ovWeather", stale ? "今日天气待刷新" : (st.weather || "—"));
-  setText("t0WeatherPrecursor", String(st.weather_precursor || ""));
+  setText("t0TempNow", !stale && typeof st.temp_now === "number" ? `${st.temp_now}°C` : "—");
+  setText("t0TempRange", !stale && typeof st.temp_low === "number" && typeof st.temp_high === "number"
+    ? `${st.temp_low}°C ~ ${st.temp_high}°C` : "");
+  setText("ovWeather", stale ? "世界日待刷新" : (st.weather || "—"));
+  setText("t0WeatherPrecursor", stale ? "" : String(st.weather_precursor || ""));
   const forecast = document.getElementById("t0ForecastBox");
   if (forecast) {
-    forecast.textContent = st.tomorrow_forecast?.display_text || "";
+    forecast.textContent = stale ? "" : (st.tomorrow_forecast?.display_text || "");
     forecast.style.display = forecast.textContent ? "block" : "none";
   }
 }
@@ -346,7 +346,8 @@ function renderOverviewTimeline(clk = currentOverviewClock()) {
       : travel.city ? `${solo ? "当前位于" : "停靠在"} ${travel.city}` : baseName;
   }
   const companionSlots = companionTimelineSlots(clk);
-  const canViewCompanion = !yesterday && companionSlots.length > 0;
+  const stale = liveTimelineState?.stale_day ?? isLiveStateStale();
+  const canViewCompanion = !stale && !yesterday && companionSlots.length > 0;
   const useCompanionSchedule = canViewCompanion && !preferWorldSchedule;
   const sourceButton = document.getElementById("t0ScheduleSourceButton");
   if (sourceButton) {
@@ -382,6 +383,8 @@ function renderOverviewTimeline(clk = currentOverviewClock()) {
         area: beat.area, title: beat.event_type || "昨日片段", desc: beat.event_desc, _status: "done",
       }));
     }
+  } else if (stale) {
+    appendTimelineText(headEl, "strong", "", "世界日待刷新");
   } else if (useCompanionSchedule) {
     const planDate = companionDailyContext.schedule.plan_date;
     const display = planDate === clk.calendar_date ? (clk.calendar_display || planDate) : planDate;
@@ -496,7 +499,10 @@ function renderIntegrationStatus(status, expired) {
   if (memories.length) memories.forEach(item => {
     const mode = isPlainObj(item.mode)
       ? [
-          memoryBridgeLabels[item.mode.state] || (item.mode.bridge_enabled ? "可用" : "未启用"),
+          item.mode.state === "connected" && item.mode.interface_ready ? "已连接 · 建议接口就绪" : memoryBridgeLabels[item.mode.state] || (item.mode.bridge_enabled ? "可用" : "未启用"),
+          item.mode.version_label || "",
+          `记忆→世界开关${item.mode.consume_enabled ? "开启" : "关闭"}`,
+          `世界→记忆开关${item.mode.publish_enabled ? "开启" : "关闭"}`,
           item.mode.directions?.memory_to_world ? "记忆→世界" : "",
           item.mode.directions?.world_to_memory ? "世界→记忆" : "",
         ].filter(Boolean).join(" · ")
@@ -817,7 +823,7 @@ function renderOverviewEcosystem(data) {
   const on = value => value ? "开启" : "关闭";
   const cards = [
     [data.world, "🌍 给 TA 的世界", `${data.world.name || "世界包"} · ${data.world.location || "位置待更新"}`, `世界日 ${data.world.day || "待更新"} · 主机${names[data.world.state]}`, [["进入大地图", 1], ["进入住所", 2]]],
-    [data.companion, "💜 我会永远陪着你 · 陪伴 1.1", `只读双向桥接 ${on(data.companion.bridge)} · 今日联动 ${on(data.companion.sync)}`, [data.companion.diagnostic, data.companion.mode].filter(Boolean).join(" · "), [["桥接设置", 6, "companion_bridge"]]],
+    [data.companion, data.companion.generation === "7.x" ? "💜 陪伴小屋 · 7.x" : "💜 我会永远陪着你 · 陪伴 1.1", `只读世界背景发布 ${on(data.companion.bridge)} · 今日联动 ${on(data.companion.sync)}`, [data.companion.diagnostic, data.companion.mode].filter(Boolean).join(" · "), [["桥接设置", 6, "companion_bridge"]]],
     [data.memory, "🧠 我会牢牢记住你 · MemoryCompanion", `记忆建议接口 ${on(data.memory.bridge_enabled)}`, `记忆 → 世界 ${on(data.memory.directions.memory_to_world)} · 世界 → 记忆 ${on(data.memory.directions.world_to_memory)}`, [["记忆接口", 6, "memory_suggestions"]]],
     [data.open, "🧊 开放世界联动总线 v1", `indoor_zones · ${data.open.zones} 个区域`, data.open.coordinates ? "主角实时坐标可用" : "当前无对外坐标", [["开放接口", 6, "open_world_bridge"]]],
     [data.ai, "✨ 工坊 AI 润色引擎", data.ai.selected || "跟随默认模型", data.ai.resolved ? `当前 Provider ID：${data.ai.resolved}` : "尚无可用模型", [["切换模型", 6, "studio_ai"]]],
@@ -860,7 +866,6 @@ function renderOverview() {
   const subj = (st.travel_subject === "character_solo" || st.travel_subject === "mobile_base") ? st.travel_subject : appliedSubj;
   const three = computeThreeDayOverview();
   const isStaleDay = Boolean(three.today && three.today.isStaleDay);
-  const clk = isPlainObj(uiExtras.clock) ? uiExtras.clock : {};
 
   // 左栏 HUD：立绘/剪影、名字、精力、着装小物、5维心境、核心羁绊、低调节律感受
   const pStage = document.getElementById("hudPortraitStage");
@@ -941,32 +946,31 @@ function renderOverview() {
     }
   }
 
-  const yDate = document.getElementById("ovYesterdayDate"), yTr = document.getElementById("ovYesterdayTravel"), yWt = document.getElementById("ovYesterdayWeather");
-  if (yDate) yDate.textContent = clk.yesterday_display || three.yesterday.date || "昨日";
-  if (yTr) yTr.textContent = three.yesterday.travelText || "暂无记录";
-  if (yWt) yWt.textContent = st.yesterday_ledger_summary ? `昨日一结：${st.yesterday_ledger_summary}` : (three.yesterday.weather || "");
-  renderDayActivitiesList("ovYesterdayActivities", three.yesterday.activities, three.yesterday.hasRecord ? "" : "暂无昨日摘要");
-
-  const tDate = document.getElementById("ovTodayDate"), tTr = document.getElementById("ovTodayTravel"), tNote = document.getElementById("ovTodaySubjectNote");
-  if (tDate) tDate.textContent = clk.display_date || three.today.date || "今日";
-  if (tTr) tTr.textContent = three.today.travelText || "-";
-  if (tNote) tNote.textContent = three.today.subjectNote || "";
-  renderDayActivitiesList("ovTodayActivities", three.today.activities.slice(0, 2), "");
-
-  const tmDate = document.getElementById("ovTomorrowDate"), tmTr = document.getElementById("ovTomorrowTravel"), tmNote = document.getElementById("ovTomorrowNote");
-  if (tmDate) tmDate.textContent = clk.tomorrow_display || three.tomorrow.date || "明日";
-  if (tmTr) tmTr.textContent = three.tomorrow.travelText || "-";
-  if (tmNote) tmNote.textContent = "具体时段安排将于明日刷新后生成";
-
+  renderOverviewDayCards();
   renderOverviewClockAndTimeline();
-
-
   const ovMeals = document.getElementById("ovMeals");
   if (ovMeals) {
     if (isStaleDay) ovMeals.textContent = "今日三餐待刷新";
     else {
       const fest = st.festival && st.festival.name ? ` · ${st.festival.name}` : "";
-      ovMeals.textContent = `早：${meals.breakfast || "-"} ｜ 午：${meals.lunch || "-"} ｜ 晚：${meals.dinner || "-"}${fest}`;
+      ovMeals.replaceChildren();
+      [["早", meals.breakfast || "-"], ["午", meals.lunch || "-"], ["晚", meals.dinner || "-"]].forEach(([label, value]) => {
+        const row = document.createElement("div");
+        row.className = "lw-meal-row";
+        const badge = document.createElement("span");
+        badge.className = "lw-meal-badge";
+        badge.textContent = label;
+        const text = document.createElement("span");
+        text.textContent = value;
+        row.append(badge, text);
+        ovMeals.appendChild(row);
+      });
+      if (fest) {
+        const note = document.createElement("span");
+        note.className = "lw-meal-festival";
+        note.textContent = fest;
+        ovMeals.appendChild(note);
+      }
     }
   }
   const awayTitle = document.getElementById("ovAwayTitle");
@@ -977,6 +981,32 @@ function renderOverview() {
 
   renderNextDestControls();
 
+}
+
+function renderOverviewDayCards() {
+  const st = liveTimelineState || worldState || {};
+  const three = computeThreeDayOverview();
+  const clk = currentOverviewClock();
+  const travel = document.getElementById("ovTravel");
+  if (travel && liveTimelineState) {
+    travel.textContent = three.today.isStaleDay ? "世界日待刷新" : three.today.travelText;
+  }
+  const yDate = document.getElementById("ovYesterdayDate"), yTr = document.getElementById("ovYesterdayTravel"), yWt = document.getElementById("ovYesterdayWeather");
+  if (yDate) yDate.textContent = clk.yesterday_display || three.yesterday.date || "昨日";
+  if (yTr) yTr.textContent = three.yesterday.travelText || "暂无记录";
+  if (yWt) yWt.textContent = !three.today.isStaleDay && st.yesterday_ledger_summary ? `昨日一结：${st.yesterday_ledger_summary}` : (three.yesterday.weather || "");
+  renderDayActivitiesList("ovYesterdayActivities", three.yesterday.activities, three.yesterday.hasRecord ? "" : "暂无昨日摘要");
+
+  const tDate = document.getElementById("ovTodayDate"), tTr = document.getElementById("ovTodayTravel"), tNote = document.getElementById("ovTodaySubjectNote");
+  if (tDate) tDate.textContent = clk.display_date || three.today.date || "今日";
+  if (tTr) tTr.textContent = three.today.travelText || "-";
+  if (tNote) tNote.textContent = three.today.isStaleDay ? "世界日待刷新" : (three.today.subjectNote || "");
+  renderDayActivitiesList("ovTodayActivities", three.today.activities.slice(0, 2), "");
+
+  const tmDate = document.getElementById("ovTomorrowDate"), tmTr = document.getElementById("ovTomorrowTravel"), tmNote = document.getElementById("ovTomorrowNote");
+  if (tmDate) tmDate.textContent = clk.tomorrow_display || three.tomorrow.date || "明日";
+  if (tmTr) tmTr.textContent = three.tomorrow.travelText || "-";
+  if (tmNote) tmNote.textContent = "具体时段安排将于明日刷新后生成";
 }
 
 function changeOverviewCast(value) {
@@ -1256,16 +1286,112 @@ function updateOverviewCompanionBanner() {
   if (banner) banner.hidden = !overviewCompanionLinked;
 }
 
+const configDirectory = new Map([
+  ["general", ["基础与核心用户", "settings"]],
+  ["studio_ai", ["AI 润色与向导", "wand-2"]],
+  ["open_world_bridge", ["开放世界联动", "globe"]],
+  ["custom_world_panel", ["快捷地图住所", "map-pin"]],
+  ["companion_bridge", ["陪伴同步", "users"]],
+  ["memory_suggestions", ["记忆建议", "sparkles"]],
+  ["travel_and_ecology", ["航线气候生态", "cloud-sun"]],
+  ["relationship_engine", ["多维动态关系", "layers"]],
+  ["lorebook_engine", ["扩展世界书", "book-open"]],
+  ["persona_guards", ["人设场景防崩", "lock"]],
+  ["config-diagnostics", ["诊断与备份", "shield-check"]]
+]);
+let selectedConfigSection = "general";
+let configModules = [];
+
+function buildConfigDirectory() {
+  const root = document.querySelector(".lw-tab-config");
+  const nav = root.querySelector(".cfg-directory nav");
+  configModules = Array.from(root.querySelectorAll(".config-fold"), panel => {
+    const section = panel.id.replace(/^config-section-/, "");
+    const heading = panel.querySelector("summary");
+    const [title, icon] = configDirectory.get(section) || [heading.textContent, "settings"];
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("aria-controls", panel.id);
+    button.innerHTML = window.lwIcon(icon, { size: 16 });
+    appendTimelineText(button, "span", "", title);
+    button.onclick = () => openConfigSection(section);
+    if (!heading.querySelector("small")) {
+      heading.insertAdjacentHTML("afterbegin", window.lwIcon(icon, { size: 22 }));
+      const count = panel.querySelectorAll("[data-cfg-sec]").length;
+      appendTimelineText(heading, "small", "", count ? `${count} 项参数` : "工具");
+      heading.onclick = event => event.preventDefault();
+    }
+    return { section, panel, button, title };
+  });
+  nav.replaceChildren(...configModules.map(entry => entry.button));
+  filterConfigModules();
+}
+
+function filterConfigModules() {
+  const root = document.querySelector(".lw-tab-config");
+  const query = root.querySelector(".cfg-search input").value.trim().toLowerCase();
+  let matches = 0;
+  const current = configModules.find(entry => entry.section === selectedConfigSection) || configModules[0];
+  for (const entry of configModules) {
+    const { panel, button, title } = entry;
+    // 只匹配可读文案，跳过下拉选项、实时状态和编辑值。
+    const hit = !query || title.toLowerCase().includes(query) || Array.from(
+      panel.querySelectorAll("summary, label, label > span, .hint:not([role]), button")
+    ).some(node => Array.from(node.childNodes).some(child =>
+      child.nodeType === 3 && child.textContent.toLowerCase().includes(query)));
+    if (hit) matches++;
+    button.hidden = !hit;
+    button.classList.toggle("cfg-hit", !!query && hit);
+    button.setAttribute("aria-current", String(entry === current));
+    panel.hidden = query ? !hit : entry !== current;
+    if (!panel.hidden) {
+      panel.open = true;
+      const advanced = panel.querySelector("details");
+      if (advanced) advanced.open = true;
+    }
+  }
+  root.querySelector(".cfg-caption span").textContent = `全部配置模块 (${query ? matches + "/" : ""}${configModules.length})`;
+  root.querySelector(".cfg-empty").hidden = !query || matches > 0;
+  const nav = root.querySelector(".cfg-directory nav");
+  if (!query && current && nav.scrollWidth > nav.clientWidth) {
+    const item = current.button.getBoundingClientRect();
+    const strip = nav.getBoundingClientRect();
+    nav.scrollLeft += Math.min(0, item.left - strip.left) + Math.max(0, item.right - strip.right);
+  }
+}
+
 function renderConfigPanel() {
   const container = document.getElementById("configContainer");
   if (!container) return;
   const expanded = new Map([...container.querySelectorAll("details[id]")].map(panel => [panel.id, panel.open]));
-  container.innerHTML = "";
   const entries = Object.entries(configSchema || {});
-  if (!entries.length) { setBoxMessage(container, "hint", "离线模式下无法读取宿主配置表，请在 AstrBot 侧边栏打开。"); return; }
+  if (!expanded.size) {
+    if (!entries.length) {
+      setBoxMessage(container, "hint", "离线模式下无法读取宿主配置表，请在 AstrBot 侧边栏打开。");
+      buildConfigDirectory();
+      return;
+    }
+    container.replaceChildren();
+  }
 
   entries.forEach(([secKey, secDef]) => {
     if (!isPlainObj(secDef) || !isPlainObj(secDef.items)) return;
+    // 宿主重新拉取时就地刷新已有控件，保留节点及事件绑定。
+    const existing = document.getElementById(`config-section-${secKey}`);
+    if (existing) {
+      existing.querySelectorAll("[data-cfg-sec]").forEach(control => {
+        const id = control.getAttribute("data-cfg-key");
+        const value = pluginConfig[secKey]?.[id];
+        const def = secDef.items[id];
+        if (!def) return;
+        const val = value === undefined ? def.default : value;
+        if (def.type === "bool") control.checked = safeBool(val, Boolean(def.default));
+        else if (def.type === "list") control.value = Array.isArray(val) ? val.join("\n") : "";
+        else if (secKey === "studio_ai" && control.tagName === "SELECT") renderStudioModelOptions(control, String(val || ""));
+        else control.value = String(val ?? "");
+      });
+      return;
+    }
     const card = document.createElement("details");
     card.className = "card config-fold";
     card.id = `config-section-${secKey}`;
@@ -1281,7 +1407,7 @@ function renderConfigPanel() {
     }
     if (secDef.hint) { const sh = document.createElement("div"); sh.className = "hint"; sh.textContent = secDef.hint; card.appendChild(sh); }
 
-    const swGrid = document.createElement("div"); swGrid.className = "cfg-switch-grid"; swGrid.style.marginTop = "10px";
+    const swGrid = document.createElement("div"); swGrid.className = "cfg-switch-grid";
     const fieldGrid = document.createElement("div"); fieldGrid.className = "cfg-fields-grid";
     const curSec = isPlainObj(pluginConfig[secKey]) ? pluginConfig[secKey] : {};
     if (secKey === "companion_bridge") {
@@ -1355,14 +1481,18 @@ function renderConfigPanel() {
     }
     container.appendChild(card);
   });
+  buildConfigDirectory();
   renderIntegrationStatus(integrationStatus, currentOverviewClock().expired);
 }
 
 function openConfigSection(section) {
+  selectedConfigSection = section;
+  document.querySelector(".lw-tab-config .cfg-search input").value = "";
+  filterConfigModules();
   const panel = document.getElementById(section === "config-diagnostics" ? section : `config-section-${section}`);
   if (!panel) return;
   panel.open = true;
   panel.scrollIntoView({ block: "start", behavior: "smooth" });
-  panel.querySelector("summary")?.focus({ preventScroll: true });
+  if (window.navigator?.userActivation?.isActive !== false) panel.querySelector("summary")?.focus({ preventScroll: true });
 }
 

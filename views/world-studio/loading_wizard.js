@@ -1362,7 +1362,7 @@
         <button type="submit" value="preserve">保留世界包原坐标</button>
         <button type="submit" value="relayout">按大区与地貌重新排布</button>
         <small>重新排布会保留锁定城市、原有城市资料与航线设置。</small>
-        <button type="submit" value="cancel" autofocus>取消导入</button>
+        <button type="submit" value="cancel">取消导入</button>
       </form>`;
     document.body.appendChild(dialog);
     return new Promise(resolve => {
@@ -2273,7 +2273,7 @@
     return {
       pack_meta: {
         name: ans.world_name || `${eraInfo.label.split("/")[0].trim()}世界`,
-        version: "1.1.2",
+        version: "1.2.0",
         author: "给TA的世界 · 向导构建",
         desc: `题材：${eraInfo.label}；地理：${ans.geography}；气候：${ans.climate}；载体：${ans.carrier}`,
         world_template: eraInfo.template_id,

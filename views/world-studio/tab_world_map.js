@@ -3,18 +3,28 @@ function resetLinkModeState() {
   const btn = document.getElementById("linkModeBtn"); if (btn) btn.textContent = "开启点击连线";
   const ls = document.getElementById("linkStatus"); if (ls) ls.textContent = "";
 }
+function setWorldMapButtonIcon(button, name) {
+  const icon = button.firstElementChild;
+  icon.setAttribute("data-lw-icon", name);
+  icon.innerHTML = window.lwIcon?.(name) || "";
+}
 function resetMapEditLock() {
   mapEditLocked = true;
   const btn = document.getElementById("btnMapEditLock");
-  if (btn) { btn.textContent = "🔒 城市位置已锁定"; btn.className = "warn-btn"; }
+  if (btn) {
+    btn.lastElementChild.textContent = "城市位置已锁定";
+    setWorldMapButtonIcon(btn, "lock");
+    btn.setAttribute("aria-pressed", "true");
+  }
 }
 function toggleMapEditLock() {
   mapEditLocked = !mapEditLocked;
   if (!mapEditLocked && window.LivingWorldStudioMapEngine?.getMapQuality() === "3d") renderMap();
   const btn = document.getElementById("btnMapEditLock");
   if (btn) {
-    btn.textContent = mapEditLocked ? "🔒 城市位置已锁定" : "🔓 解锁城市拖动";
-    btn.className = mapEditLocked ? "warn-btn" : "primary";
+    btn.lastElementChild.textContent = mapEditLocked ? "城市位置已锁定" : "解锁城市拖动";
+    setWorldMapButtonIcon(btn, mapEditLocked ? "lock" : "unlock");
+    btn.setAttribute("aria-pressed", String(mapEditLocked));
   }
   showToast(mapEditLocked ? "城市位置已锁定，无法随意拖动。" : "已解锁城市拖动，可直接拖拽调整城市坐标。", mapEditLocked ? "info" : "ok");
 }
@@ -537,16 +547,19 @@ function cycleWorldBorderMode() {
   const order = ["dashed", "tinted", "hidden"];
   const idx = order.indexOf(worldBorderMode);
   worldBorderMode = order[(idx + 1) % order.length];
-  const labels = { dashed: "🗺️ 国界：虚线", tinted: "🗺️ 国界：政区填色", hidden: "🗺️ 国界：隐藏" };
+  const labels = { dashed: "国界：虚线", tinted: "国界：政区填色", hidden: "国界：隐藏" };
   const btn = document.getElementById("btnBorderMode");
-  if (btn) btn.textContent = labels[worldBorderMode];
+  if (btn) btn.lastElementChild.textContent = labels[worldBorderMode];
   renderMap();
 }
 
 function toggleShowAllRoutes() {
   showAllMapRoutes = !showAllMapRoutes;
   const btn = document.getElementById("btnToggleAllRoutes");
-  if (btn) btn.textContent = showAllMapRoutes ? "仅显活跃航线" : "显示全部航线";
+  if (btn) {
+    btn.textContent = showAllMapRoutes ? "仅显活跃航线" : "显示全部航线";
+    btn.setAttribute("aria-pressed", String(showAllMapRoutes));
+  }
   renderMap();
 }
 
@@ -554,8 +567,10 @@ function toggleMapPerspective() {
   mapPerspectiveMode = mapPerspectiveMode === "role" ? "god" : "role";
   const btn = document.getElementById("btnToggleFogView");
   if (btn) {
-    btn.textContent = mapPerspectiveMode === "role" ? "👁️ 角色感知视角" : "🛠️ 上帝编辑视角";
-    btn.className = mapPerspectiveMode === "role" ? "primary" : "warn-btn";
+    const roleView = mapPerspectiveMode === "role";
+    btn.lastElementChild.textContent = roleView ? "角色感知视角" : "上帝编辑视角";
+    setWorldMapButtonIcon(btn, roleView ? "eye" : "settings");
+    btn.setAttribute("aria-pressed", String(roleView));
   }
   renderMap();
 }
@@ -659,7 +674,10 @@ function restoreWorldMapViewPref() {
 function syncWorldMapWorkspaceButtons() {
   const ws = document.getElementById("worldMapView"), expandBtn = document.getElementById("btnExpandWorldMap"), sideBtn = document.getElementById("btnToggleWorldSidebar");
   if (ws) { ws.classList.toggle("world-map-expanded", Boolean(worldMapExpanded)); ws.classList.toggle("world-sidebar-collapsed", Boolean(worldSidebarCollapsed)); }
-  if (expandBtn) expandBtn.textContent = worldMapExpanded ? "退出放大" : "放大编辑";
+  if (expandBtn) {
+    expandBtn.textContent = worldMapExpanded ? "退出放大" : "放大编辑";
+    expandBtn.setAttribute("aria-pressed", String(worldMapExpanded));
+  }
   if (sideBtn) {
     sideBtn.textContent = worldSidebarCollapsed ? "展开下方属性" : "收起下方属性";
     sideBtn.setAttribute("aria-expanded", String(!worldSidebarCollapsed));
@@ -996,35 +1014,35 @@ function worldMobileTrackState(city, presence) {
 
 function mountWorldMapControls(svg) {
   const stage = svg.closest(".world-map-stage");
-  if (!stage || stage.querySelector(".world-map-dock")) return;
+  const workbench = stage?.closest(".lw-map-workbench");
+  const dock = workbench?.querySelector(".world-map-dock");
+  if (!dock || dock.dataset.mounted) return;
+  dock.dataset.mounted = "true";
   worldMapControlBinding?.abort();
   worldMapControlBinding = new AbortController();
   const { signal } = worldMapControlBinding;
-  const dock = document.createElement("div");
-  dock.className = "world-map-dock";
-  Object.assign(dock.style, {
-    position: "absolute", top: "12px", right: "12px", width: "min(248px, calc(100% - 24px))",
-    maxHeight: "calc(100% - 24px)", overflowY: "auto", zIndex: "2", padding: "6px",
-    border: "1px solid var(--border)", borderRadius: "10px",
-    background: "color-mix(in srgb, var(--card) 86%, transparent)"
-  });
-  const nav = document.createElement("div");
-  nav.className = "toolbar";
-  nav.setAttribute("aria-label", "地图导航");
-  const fullscreen = document.createElement("button");
-  fullscreen.type = "button";
-  nav.appendChild(fullscreen);
+  const nav = dock.querySelector(".lw-map-nav");
+  const fullscreen = nav.querySelector("[data-map-fullscreen]");
+  const season = dock.querySelector(".lw-map-season");
   let changingFullscreen = false;
   let refreshFrame = 0;
   const preview = document.getElementById("mobilePreviewBar");
-  const previewSlot = document.createComment("mobile preview");
+  const previewSlot = document.createComment("未来预测原位");
   preview?.before(previewSlot);
   const updateFullscreen = () => {
     const expanded = document.fullscreenElement === stage || stage.classList.contains("world-map-fullscreen");
-    fullscreen.textContent = expanded ? "退出全屏" : "⛶ 全屏看图";
+    fullscreen.lastElementChild.textContent = expanded ? "退出全屏" : "全屏看图";
+    setWorldMapButtonIcon(fullscreen, expanded ? "minimize-2" : "maximize-2");
     fullscreen.setAttribute("aria-pressed", String(expanded));
+    // 全屏时只移动控制栏，不改变地图画布与浮层的父节点。
+    const dockHost = expanded ? stage : workbench;
+    if (dock.parentNode !== dockHost) {
+      const focused = dock.contains(document.activeElement) ? document.activeElement : null;
+      dockHost.append(dock);
+      focused?.focus({ preventScroll: true });
+    }
     if (preview) {
-      if (expanded && preview.parentNode !== dock) dock.append(preview);
+      if (expanded && preview.parentNode !== dock) nav.after(preview);
       if (!expanded && preview.parentNode === dock) previewSlot.after(preview);
     }
     cancelAnimationFrame(refreshFrame);
@@ -1098,15 +1116,18 @@ function mountWorldMapControls(svg) {
   }
 
   const tracks = document.createElement("label");
-  tracks.className = "world-mobile-tracks-control";
+  tracks.className = "world-mobile-tracks-control lw-switch";
   const checkbox = document.createElement("input");
   checkbox.type = "checkbox";
+  checkbox.checked = allMobileTracks;
   checkbox.onchange = () => {
     allMobileTracks = checkbox.checked;
     renderMap();
   };
-  tracks.append(checkbox, "显示全部移动轨迹");
-  dock.append(tracks);
+  const tracksLabel = document.createElement("span");
+  tracksLabel.textContent = "显示全部移动轨迹";
+  tracks.append(checkbox, tracksLabel);
+  nav.before(tracks);
 
   let press;
   svg.addEventListener("pointerdown", event => { press = [event.clientX, event.clientY]; });
@@ -1116,27 +1137,17 @@ function mountWorldMapControls(svg) {
     setWorldMobileTrackSelection("");
     renderMap();
   });
-  const toolbar = document.querySelector("#worldMapCard .map-toolbar");
-  for (const action of ["zoomMapBy(1.25)", "zoomMapBy(0.8)", "fitAllCitiesInView()", "focusCurrentTravelOnMap()"]) {
-    const button = toolbar?.querySelector(`button[onclick="${action}"]`);
-    if (!button) continue;
-    if (action === "fitAllCitiesInView()") {
-      button.removeAttribute("onclick");
-      button.addEventListener("click", () => {
-        const { w, h } = getActiveMapWorldSize();
-        mapViewBox = { x: 0, y: 0, w, h };
-        applyMapViewBox(true);
-        renderMap();
-      });
-    }
-    nav.appendChild(button);
-  }
-  dock.appendChild(nav);
+  const fit = nav.querySelector('button[onclick="fitAllCitiesInView()"]');
+  fit.onclick = () => {
+    const { w, h } = getActiveMapWorldSize();
+    mapViewBox = { x: 0, y: 0, w, h };
+    applyMapViewBox(true);
+    renderMap();
+  };
 
-  // 右上角快捷双画质切换 + 7套画风直选栏
+  // 保留地图引擎现有的底图和画质下拉接口。
   const quickRow = document.createElement("div");
-  quickRow.className = "toolbar";
-  quickRow.style.cssText = "display:grid; grid-template-columns:1fr auto; gap:4px; margin:2px 0;";
+  quickRow.className = "lw-map-quality";
   const quickStyleSel = document.createElement("select");
   quickStyleSel.id = "mapQuickStyleSelect";
   quickStyleSel.title = "切换自定义底图或预览内置画风（不改动地形与城市数据）";
@@ -1163,12 +1174,16 @@ function mountWorldMapControls(svg) {
   quickQualityBtn.append(new Option("轻量流畅", "smooth"), new Option("高清质感", "hd"), new Option("3D 立体", "3d"));
   quickQualityBtn.value = window.LivingWorldStudioMapEngine?.getMapQuality() || "hd";
   quickQualityBtn.onchange = () => window.LivingWorldStudioMapEngine?.setQuality(quickQualityBtn.value);
-  quickRow.append(quickStyleSel, quickQualityBtn);
-  dock.appendChild(quickRow);
+  for (const [text, select] of [["底图模式", quickStyleSel], ["画质", quickQualityBtn]]) {
+    const label = document.createElement("label");
+    label.append(text, select);
+    quickRow.append(label);
+  }
+  season.before(quickRow);
 
   const visual = document.getElementById("worldProceduralTerrainControls");
   if (visual) {
-    dock.appendChild(visual);
+    season.after(visual);
     visual.addEventListener("input", ev => {
       if (ev.target.matches("[data-studio-time]")) syncWorldMapLighting(svg);
     });
@@ -1181,17 +1196,6 @@ function mountWorldMapControls(svg) {
       if (ev.target.closest("[data-studio-live-time]")) syncWorldMapLighting(svg);
     });
   }
-  const season = document.getElementById("seasonPreviewSelect");
-  if (season) dock.appendChild(season);
-  const legend = document.getElementById("worldTerrainLegend");
-  if (legend) {
-    const section = document.createElement("details");
-    const summary = document.createElement("summary");
-    summary.textContent = "地貌图例";
-    section.append(summary, legend);
-    dock.appendChild(section);
-  }
-  stage.appendChild(dock);
 }
 
 function isWorldWaterRoute(type) {
@@ -1941,7 +1945,8 @@ function renderMap() {
   const worldGeography = window.LivingWorldLoaderWizard?.readMapProfile?.(pack)?.geography || pack.pack_meta.geography;
   const routeTheme = worldGeography || mapVisual?.theme;
   const skyRoutes = mapVisual?.theme === "cloud_sky_islands" || mapVisual?.theme === "cloud_sea";
-  const travelers = new Set(showStudioPeople ? studioPeople().filter(row => row.location_type === "in_transit").map(row => row.name) : []);
+  const mapPeople = studioMapPeople();
+  const travelers = new Set(mapPeople.filter(row => row.location_type === "in_transit").map(row => row.name));
   const personRoutes = new Map(travelers.size ? studioPersonRoutes().filter(row => travelers.has(row.name)).map(row => [row.name, row]) : []);
   const personCurves = new Map();
   let cruisingCurvePts = null;
@@ -2416,43 +2421,8 @@ function renderMap() {
   if (window.LivingWorldTerrain && typeof window.LivingWorldTerrain.renderWorldFogLayer === "function") {
     window.LivingWorldTerrain.renderWorldFogLayer(svg, { perspective: mapPerspectiveMode, knowledgeMap });
   }
-  const stationedPeople = [];
-  if (showStudioPeople) {
-    const activeNames = new Set(studioPeople().map(r => r.name));
-    const leadName = getSubjectDisplayInfo().charName;
-    if (leadName) activeNames.add(leadName);
-    (pack?.world_config?.roster || []).forEach(r => {
-      if (!r || !r.name || activeNames.has(r.name)) return;
-      if (Number(r.weight ?? 1) <= 0) return;
-      const ref = studioPersonRef(r.name);
-      if (!ref) return;
-      const onlyCities = safeStrArr(r.only_cities);
-      if (!onlyCities.length) return;
-      onlyCities.forEach(cityName => {
-        if (!cityName || !citiesByName.has(cityName)) return;
-        if (isRoleView && getCityKnow(cityName) === "unknown") return;
-        stationedPeople.push({
-          name: r.name,
-          role: r.role || "驻留干员",
-          city: cityName,
-          spot: "地区常驻",
-          status: r.identity || r.faction || "常驻城邦",
-          presence_tag: "地区常驻",
-          weight: r.weight ?? 1,
-          intimacy: r.intimacy,
-          appearance_priority: r.appearance_priority,
-          ref,
-          _stationedCity: cityName
-        });
-      });
-    });
-  }
   drawStudioPeople(svg, 10, row => {
     const mapPoint = name => name && citiesByName.has(name) && (!isRoleView || getCityKnow(name) !== "unknown") ? getDisplayNodePos(name) : null;
-    if (row._stationedCity) {
-      const point = mapPoint(row._stationedCity);
-      return point ? [point.x + 12, point.y - 32, row._stationedCity] : null;
-    }
     const leg = row.location_type === "in_transit" && personRoutes.get(row.name);
     if (leg?.from && leg.to) {
       const start = mapPoint(leg.from), end = mapPoint(leg.to);
@@ -2466,7 +2436,7 @@ function renderMap() {
     const city = studioPersonCity(row, presence);
     const point = mapPoint(city);
     return point ? [point.x + 12, point.y - 32, city] : null;
-  }, svg.id, stationedPeople);
+  }, svg.id, mapPeople);
   if (selectedRouteKey || document.getElementById("sbRouteTerrainPreview")) renderSelectedRouteTerrain();
   if (spatial && !backdropPending && svg.clientWidth && svg.clientHeight) {
     const travel = svg.querySelector(".studio-travel-button[data-studio-anchor]");

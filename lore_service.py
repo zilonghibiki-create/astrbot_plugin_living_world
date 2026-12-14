@@ -1409,18 +1409,20 @@ def run_lore_pipeline(
         if c_scope == "group" and not is_group:
             return False, "scope", "仅限群聊生效，当前为私聊"
         u_scope = _safe_str_list(e.get("scope_users"))
+        u_scope_ids = {value[5:].strip() if value.lower().startswith("user:") else value.strip() for value in u_scope}
+        u_scope_ids.discard("")
         g_scope = _safe_str_list(e.get("scope_groups"))
         s_scope = _safe_str_list(e.get("scope_sessions"))
         any_scope = _safe_str_list(e.get("scope_any"))
         sm_mode = str(e.get("scope_match_mode") or "all").strip().lower()
+        if u_scope and (not uid_s or uid_s not in u_scope_ids):
+            return False, "scope", f"未命中限定用户（当前：{uid_s or '空'}）"
         if sm_mode == "any":
             if not (u_scope or g_scope or s_scope or any_scope):
                 return True, "", ""
-            if (u_scope and uid_s and uid_s in u_scope) or (g_scope and gid_s and gid_s in g_scope) or (s_scope and sid_s and sid_s in s_scope) or (any_scope and any(v and v in any_scope for v in (uid_s, gid_s, sid_s))):
+            if (u_scope and uid_s and uid_s in u_scope_ids) or (g_scope and gid_s and gid_s in g_scope) or (s_scope and sid_s and sid_s in s_scope) or (any_scope and any(v and v in any_scope for v in (uid_s, gid_s, sid_s))):
                 return True, "", ""
             return False, "scope", "未命中任一限定范围（用户/群聊/会话/scope_any）"
-        if u_scope and uid_s not in u_scope:
-            return False, "scope", f"未命中限定用户（当前：{uid_s or '空'}）"
         if g_scope and gid_s not in g_scope:
             return False, "scope", f"未命中限定群号（当前：{gid_s or '空'}）"
         if s_scope and sid_s not in s_scope:

@@ -160,7 +160,7 @@ async function clearRosterSelection(skipConfirm = false) {
   rosterFormRevision += 1;
   document.getElementById("rosterPolishStatus").textContent = "";
   for (const [, id] of rosterTraitFields) document.getElementById(id).value = "";
-  document.getElementById("rosterTitle").textContent = "日程轮换人物池（点击卡片可编辑）";
+  document.getElementById("rosterTitle").textContent = "日程轮换人物池";
   ["rName", "rGroup", "rOnlyCities", "rTags", "rTransportPrefs"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
   document.getElementById("rWeight").value = 2;
   const ta = document.getElementById("rTrackAway"); if (ta) ta.checked = false;
@@ -244,7 +244,7 @@ function addMutex() {
 async function clearCharDictSelection(skipConfirm = false) {
   if (!skipConfirm && isFormDirty("charDict") && !await studioConfirm("切回新建词条将丢弃未提交输入，是否继续？")) return;
   editingCharDictName = null; setFormDirty("charDict", false);
-  document.getElementById("charDictTitle").textContent = "全人物/外号快查字典（点击卡片可编辑）";
+  document.getElementById("charDictTitle").textContent = "全人物 / 外号快查字典";
   ["cName", "cAliases", "cDesc"].forEach(id => { document.getElementById(id).value = ""; });
 }
 async function loadCharDictIntoForm(c) {
@@ -610,27 +610,35 @@ function renderTab3WeatherList() {
   list.forEach((raw, idx) => {
     const parts = String(raw || "").split("|");
     const desc = parts[0].trim();
-    const cat = parts[1] ? (catNames[parts[1].trim()] || parts[1].trim()) : "自动";
-    const icon = document.createElement("span"); icon.className = "journal-weather-icon";
+    const category = parts[1]?.trim() || "自动";
+    const cat = Object.hasOwn(catNames, category) ? catNames[category] : category;
+    const icon = document.createElement("span"); icon.className = "diet-weather-icon";
     icon.setAttribute("aria-hidden", "true");
-    const glyphs = { clear: "☀️", rain_storm: "🌧️", snow_cold: "❄️", wind_dust_fog_hot: "🌪️", catastrophe: "🌪️" };
-    icon.textContent = /雪|霜|冰雹/.test(desc) ? "❄️" : /龙卷|沙尘|台风|飓风|风沙|大风|狂风|浓雾/.test(desc) ? "🌪️"
-      : /雨|雷/.test(desc) ? "🌧️" : /多云|阴天|云层/.test(desc) ? "🌤️" : /晴|阳光|日照/.test(desc) ? "☀️" : glyphs[parts[1]?.trim()] || "🌤️";
-    const card = makeListCard(desc, `分类：${cat}`, () => {
+    const glyphs = { clear: "sun", rain_storm: "cloud-rain", snow_cold: "snowflake", wind_dust_fog_hot: "wind", catastrophe: "alert-triangle" };
+    const detail = desc.match(/微雨|小雨|多云|晴冷|晴朗|细雪|薄雾/)?.[0];
+    const label = category !== "catastrophe" && Object.hasOwn(catNames, category) && detail ? detail : cat;
+    const symbol = category === "catastrophe" ? "alert-triangle" : /雪|霜|晴冷/.test(desc) ? "snowflake"
+      : /雨|雷/.test(desc) ? "cloud-rain" : /多云|阴天/.test(desc) ? "cloud-sun"
+      : Object.hasOwn(glyphs, category) ? glyphs[category] : "cloud-sun";
+    icon.innerHTML = window.lwIcon(symbol);
+    const card = makeListCard(desc, label, () => {
       pack.world_config.weathers.splice(idx, 1);
       const area = document.getElementById("weathersArea");
       if (area) area.value = pack.world_config.weathers.join("\n");
       markPackDirty();
       renderTab3WeatherList();
     });
-    card.classList.add("journal-leading");
+    card.querySelector(".hint").title = `分类：${cat}`;
+    const remove = card.querySelector("button");
+    remove.setAttribute("aria-label", `删除天气：${desc}`);
+    remove.innerHTML = window.lwIcon("trash-2");
     card.prepend(icon);
     host.appendChild(card);
   });
 }
 function toggleTab3WeatherAdd() {
   const box = document.getElementById("t3WeatherAddBox");
-  if (box) box.style.display = box.style.display === "none" ? "block" : "none";
+  if (box) box.style.display = box.style.display === "none" ? "grid" : "none";
 }
 function addTab3WeatherItem() {
   const txt = (document.getElementById("t3NewWText")?.value || "").trim();

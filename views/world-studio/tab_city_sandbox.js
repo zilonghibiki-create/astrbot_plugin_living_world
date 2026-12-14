@@ -83,7 +83,7 @@ async function polishCityWithAI() {
   if (cityAiPolishing) return showToast("AI 正在润色当前城市，请稍候…", "info");
 
   const btn = document.querySelector("button[onclick='polishCityWithAI()']");
-  const origLabel = btn ? btn.textContent : "";
+  const origLabel = Array.from(btn?.childNodes || []);
   cityAiPolishing = true;
   if (btn) {
     btn.disabled = true;
@@ -174,7 +174,7 @@ async function polishCityWithAI() {
     cityAiPolishing = false;
     if (btn) {
       btn.disabled = false;
-      btn.textContent = origLabel || "✨ AI 润色城市";
+      btn.replaceChildren(...origLabel);
     }
   }
 }
@@ -1570,8 +1570,16 @@ async function deleteSelectedBuilding() {
 
 async function openSelectedBuildingFloors() {
   if (!activeInteriorCityName || !selectedBuildingId) return showToast("请先选中一座建筑。", "err");
+  const building = getActiveInteriorCityObj()?.buildings?.find(b => b.id === selectedBuildingId);
   if (isFormDirty("building") && !await studioConfirm("进入内部楼层前有未提交表单修改，是否直接进入？")) return;
+  if (!building || building.id !== selectedBuildingId || !getActiveInteriorCityObj()?.buildings?.includes(building)) return showToast("建筑已变更，请重新选择。", "err");
   if (window.LivingWorldFloorEditor && typeof window.LivingWorldFloorEditor.openBuildingEditor === "function") {
+    if (!Array.isArray(building.floors) || !building.floors.length) {
+      ensureCityInteriorSkeleton(building);
+      markPackDirty();
+    }
+    cityInspectorCollapsed = true;
+    syncCityWorkspaceButtons();
     window.LivingWorldFloorEditor.openBuildingEditor(activeInteriorCityName, selectedBuildingId);
   } else showToast("楼层编辑器脚本尚未加载，请检查 floor_editor.js。", "err");
 }
@@ -1694,6 +1702,51 @@ function getCitySceneView(cityObj) {
   return view;
 }
 
+function cityAttendance(cityObj, presence = studioPresence()) {
+  const buildings = cityObj.buildings || [];
+  const base = pack.pack_meta.base_name;
+  const plotted = buildings.flatMap((b, index) => {
+    const lay = (cityLayoutPreviewMap && hasOwnProp(cityLayoutPreviewMap, b.id)) ? cityLayoutPreviewMap[b.id] : b.layout;
+    const cells = lay ? getCityBuildingOccupiedCells(b, lay) : [];
+    return cells.length ? [{ b, index, lay, cells }] : [];
+  });
+  const homeHere = presence.subject === "character_solo" ? presence.home === cityObj.name : !presence.cruising && presence.city === cityObj.name;
+  const homeSite = homeHere && (plotted.find(({ b }) => base && b.name === base)
+    || plotted.find(({ b }) => /^(?:住所|基地|住宅)$/u.test(b.type || "") && !b.is_ambient));
+  let leadSite = null;
+  if (!presence.cruising && presence.city === cityObj.name) {
+    leadSite = plotted.find(({ b }) => b.name && presence.parts.includes(b.name)) || (presence.indoors || !presence.area ? homeSite : null);
+  }
+  const destinations = plotted.map(site => site.b);
+  const ordinary = plotted.filter(site => !site.b.is_ambient);
+  const assigned = new Map();
+  for (const row of studioMapPeople()) {
+    if (!plotted.length || assigned.has(row.name)
+        || studioPersonCity(row, presence) !== cityObj.name) continue;
+    const spot = String(row.spot || "").split(/\s*[·／/]\s*/u).filter(part => part.trim() !== cityObj.name).join("·");
+    const buildingId = row.current?.building_id || row.building_id;
+    const buildingName = row.current?.building_name || row.building_name;
+    // 住所房名不能模糊匹配城市建筑，也不能随机分配到街屋。
+    const atHome = !buildingId && !buildingName && (row.zone_id || row.current?.room_name);
+    const place = !atHome && studioPlace(destinations, buildingName || spot, buildingId);
+    let site = plotted.find(item => item.b === place) || ((atHome || row.location_type === "indoor") && homeSite);
+    if (atHome && !site) continue;
+    if (!site) {
+      const explicit = plotted.filter(({ b }) => safeStrArr(b.usual_npcs).includes(row.name)
+        || safeStrArr(b.characters).includes(row.name));
+      const pool = ordinary.length ? ordinary : plotted;
+      const profile = pack.world_config.roster?.find(person => person.name === row.name);
+      const types = safeStrArr(row.preferred_building_types || profile?.preferred_building_types);
+      const preferred = plotted.filter(({ b }) => types.includes(b.type));
+      const choices = explicit.length ? explicit : preferred.length ? preferred : pool;
+      const hash = makeSimpleHashHex(`${cityObj.name}|${row.name}|${row.current?.start || ""}`);
+      site = choices[parseInt(hash.slice(0, 8), 16) % choices.length];
+    }
+    assigned.set(row.name, { row, site });
+  }
+  return { plotted, homeSite, leadSite, assigned };
+}
+
 function renderCityInteriorMap(visualOnly = false) {
   bindCityMapInteractions();
   const cityObj = getActiveInteriorCityObj(); if (!cityObj) return;
@@ -1735,11 +1788,8 @@ function renderCityInteriorMap(visualOnly = false) {
     const styleSelect = document.getElementById("cityMapStyle");
     if (styleSelect) styleSelect.value = window.LivingWorldCityStyles.getChoice();
     applyCityMapViewBox(); svg.innerHTML = "";
-    const plotted = buildings.flatMap((b, index) => {
-      const lay = (cityLayoutPreviewMap && hasOwnProp(cityLayoutPreviewMap, b.id)) ? cityLayoutPreviewMap[b.id] : b.layout;
-      const cells = lay ? getCityBuildingOccupiedCells(b, lay) : [];
-      return cells.length ? [{ b, index, lay, cells }] : [];
-    });
+    const presence = studioPresence();
+    const { plotted, homeSite, leadSite, assigned } = cityAttendance(cityObj, presence);
     const sceneView = getCitySceneView(cityObj);
     const skin = window.LivingWorldCityStyles.create(svg, sceneView, {
       cols: CITY_GRID_COLS, rows: CITY_GRID_ROWS, step: CITY_CELL_SIZE, occupied: plotted.flatMap(item => item.cells),
@@ -1779,42 +1829,25 @@ function renderCityInteriorMap(visualOnly = false) {
       svg.appendChild(g);
     });
     skin.finish();
-    const presence = studioPresence();
     const base = pack.pack_meta.base_name;
     const buildingPoint = site => [(site.lay.x + site.lay.w / 2) * CITY_CELL_SIZE,
       Math.max(13, site.lay.y * CITY_CELL_SIZE + 2)];
-    const homeHere = presence.subject === "character_solo" ? presence.home === cityObj.name : !presence.cruising && presence.city === cityObj.name;
-    const homeSite = homeHere && (plotted.find(({ b }) => base && b.name === base)
-      || plotted.find(({ b }) => /^(?:住所|基地|住宅)$/u.test(b.type || "") && !b.is_ambient));
     if (homeSite) {
       const [x, y] = homeSite.cells[0];
       studioBadge(svg, (x + 0.76) * CITY_CELL_SIZE, (y + 0.3) * CITY_CELL_SIZE, 9, base || homeSite.b.name, true);
     }
     if (!presence.cruising && presence.city === cityObj.name) {
-      const site = plotted.find(({ b }) => b.name && presence.parts.includes(b.name)) || (presence.indoors || !presence.area ? homeSite : null);
+      const site = leadSite;
       const feature = !site && (cityObj.city_terrains || []).find(item => item.name && presence.parts.includes(item.name) && item.points?.length);
       const point = site ? buildingPoint(site)
         : feature ? feature.points.reduce(([x, y], [a, b]) => [x + a / feature.points.length, y + b / feature.points.length], [0, 0]) : null;
       if (point) studioBadge(svg, point[0], point[1], 11, `${presence.area || site?.b.name || cityObj.name} · ${presence.status}`, false, svg, "", site?.b.id || feature?.id);
     }
-    const buildingsByObject = new Map(plotted.map(site => [site.b, site]));
     const features = (cityObj.city_terrains || []).filter(item => item?.points?.length);
-    const destinations = [...buildings, ...features];
-    const regulars = plotted.flatMap(({ b }) => studioCityBuildingPeople(cityObj, b)
-      .filter(row => row.presence_tag === "常出现"));
     drawStudioPeople(svg, 8, row => {
-      if (["in_transit", "offstage"].includes(row.location_type) || studioPersonCity(row, presence) !== cityObj.name) return null;
-      if (row.location_type === "indoor") {
-        return homeSite ? [...buildingPoint(homeSite), homeSite.b.id] : null;
-      }
-      const spot = String(row.spot || "").split(/\s*[·／/]\s*/u).filter(part => part.trim() !== cityObj.name).join("·");
-      const place = row.current && row.building_id ? buildings.find(item => item.id === row.building_id)
-        : studioPlace(destinations, row.current?.building_name || spot, row.building_id);
-      const site = buildingsByObject.get(place);
-      if (site) return [...buildingPoint(site), site.b.id];
-      if (!features.includes(place)) return null;
-      return [...place.points.reduce(([x, y], [a, b]) => [x + a / place.points.length, y + b / place.points.length], [0, 0]), place.id];
-    }, cityObj.name, regulars);
+      const { site } = assigned.get(row.name);
+      return [...buildingPoint(site), site.b.id];
+    }, cityObj.name, Array.from(assigned.values(), item => item.row));
     const engine = window.LivingWorldStudioMapEngine;
     const quality = document.getElementById("citySceneQuality");
     if (quality) quality.value = engine.getMapQuality();

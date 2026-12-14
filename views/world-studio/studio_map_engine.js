@@ -1735,6 +1735,9 @@
       return node;
     };
     const group = add(parent, "g", { class: "studio-image-badge", transform: `translate(${x} ${y})` });
+    if (parent.id === "cityMapSvg" || parent.ownerSVGElement?.id === "cityMapSvg") {
+      add(group, "circle", { cy: 2, r: radius + 1, fill: "#14253e", opacity: .25, "pointer-events": "none" });
+    }
     add(group, "title").textContent = label;
     if (live) add(group, "circle", { r: radius + 3, class: "studio-image-pulse", "pointer-events": "none" });
     if (!imageOnly) add(group, "circle", { r: radius, fill: live ? "#426281" : person ? "#788aa6" : nodeMode === "planet" ? "#18254e" : nodeMode === "island" ? "#4c9bc1" : "#986c35", "pointer-events": "visiblePainted" });

@@ -8,7 +8,6 @@ import inspect
 import time
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -97,6 +96,7 @@ class LivingWorldPlugin(Star):
         self._companion_snapshot_store = CompanionSnapshotStore(self.data_dir)
         self._companion_members_cache: tuple[Any, int, float, dict[str, Any]] | None = None
         self.companion_snapshot_status = "尚未检查陪伴日程"
+        self._companion_v7_detected = False
         self._memory_suggestion_capabilities: dict[int, Any] = {}
         self._memory_suggestion_timeout: float = 1.5
         self.open_world_bridge = OpenWorldBridge(self.engine)
@@ -150,6 +150,12 @@ class LivingWorldPlugin(Star):
         for _, identity in self._active_companion_apis():
             if (identity["persona_scope_hash"], identity["timezone"]) == (persona_scope, timezone_name):
                 return self._build_world_context(identity)
+        if self.companion_v7_detected():
+            return self._build_world_context({
+                "persona_scope_hash": str(persona_scope or ""),
+                "timezone": str(timezone_name or ""),
+                "sync_today": False,
+            })
         return None
 
     def current_world_background(self) -> dict[str, Any] | None:
@@ -167,6 +173,8 @@ class LivingWorldPlugin(Star):
             await self._cancel_daily_refresh_task()
             self.engine.reload(defer_advance=True)
             self._ai_route_tried_date = ""
+            self._active_memory_apis()
+            self._active_companion_apis(diagnostics=[])
             if self.engine.enabled:
                 await self._run_daily_refresh_if_needed(
                     umo=self._last_umo,
@@ -237,6 +245,7 @@ class LivingWorldPlugin(Star):
         return self.engine._cfg_bool("companion_bridge", "sync_companion_today", False)
 
     def _active_companion_apis(self, *, relationships: bool = False, diagnostics: list[str] | None = None):
+        self._companion_v7_detected = False
         candidates = []
         lookup = getattr(self.context, "get_registered_star", None)
         if callable(lookup):
@@ -271,6 +280,36 @@ class LivingWorldPlugin(Star):
                 continue
             seen.add(id(instance))
             api = getattr(instance, "extension_api", None)
+            instance_names = (type(instance).__name__, type(instance).__module__)
+            api_names = (type(api).__name__, type(api).__module__) if api is not None else ()
+            config = getattr(instance, "config", None)
+            try:
+                install_settings = config.get("installation") if config is not None else None
+                legacy_settings = config.get("basic_config") if config is not None else None
+            except Exception:
+                install_settings, legacy_settings = None, None
+            if install_settings is None:
+                install_settings = getattr(config, "installation", None)
+            if legacy_settings is None:
+                legacy_settings = getattr(config, "basic_config", None)
+            if not self.engine.primary_user_id and not getattr(self, "_companion_primary_user_id", ""):
+                primary_user = install_settings.get("primary_user") if isinstance(install_settings, dict) else getattr(install_settings, "primary_user", None)
+                if isinstance(primary_user, dict):
+                    bound_user = primary_user.get("user_id") or primary_user.get("id")
+                else:
+                    bound_user = primary_user if isinstance(primary_user, str) else getattr(primary_user, "user_id", None) or getattr(primary_user, "id", None)
+                old_targets = legacy_settings.get("target_user_ids") if isinstance(legacy_settings, dict) else getattr(legacy_settings, "target_user_ids", None)
+                if not bound_user and isinstance(old_targets, (list, tuple)) and old_targets:
+                    bound_user = old_targets[0]
+                if bound_user:
+                    self._companion_primary_user_id = str(bound_user).strip()
+            if api is None or any("unifiedcompanionextensionapi" in value.casefold() for value in api_names):
+                primary_user = install_settings.get("primary_user") if isinstance(install_settings, dict) else getattr(install_settings, "primary_user", None)
+                if any("unifiedcompanionextensionapi" in value.casefold() for value in (*instance_names, *api_names)) or primary_user is not None:
+                    self._companion_v7_detected = True
+                    if diagnostics is not None:
+                        diagnostics.append(self.companion_v7_status_text)
+                    continue
             identify = getattr(api, "daily_context_identity", None)
             lifecycle = getattr(api, "bridge_lifecycle_status", None)
             if not callable(identify) or not callable(lifecycle):
@@ -310,6 +349,25 @@ class LivingWorldPlugin(Star):
 
     def companion_relationship_linked(self) -> bool:
         return self._companion_relationship_source() is not None
+
+    def companion_v7_detected(self) -> bool:
+        """检查是否存在陪伴 7.x 实例；不读取其私有日程或群友数据。"""
+        self._companion_v7_detected = False
+        self._companion_primary_user_id = ""
+        next(self._active_companion_apis(diagnostics=[]), None)
+        return self._companion_v7_detected
+
+    @property
+    def companion_v7_status(self) -> str:
+        """返回陪伴 7.x 的只读降级说明。"""
+        if not self.companion_v7_detected():
+            return ""
+        return self.companion_v7_status_text
+
+    @property
+    def companion_v7_status_text(self) -> str:
+        """提供 7.x 面板诊断文案，不触发新的实例探测。"""
+        return "已连接陪伴 7.x（单向世界背景已发布；因 7.x 未开放日程/群友外部只读接口，工坊自动使用世界原生 AI 日程与自有群友档案）"
 
     def companion_relationship_data(self, *, user_id: str | None = None) -> dict[str, Any] | None:
         source = self._companion_relationship_source()
@@ -389,13 +447,27 @@ class LivingWorldPlugin(Star):
             "stale_after": (captured + dt.timedelta(seconds=90)).isoformat(),
         }
 
+    def _companion_clock_sources(self, diagnostics: list[str] | None = None) -> list[tuple[Any, dict[str, Any], dt.tzinfo]]:
+        """先从已连接的桥接身份确定时区，日程缺失或快照过期时仍能对齐。"""
+        sources = []
+        if self.daily_context_bridge_enabled and self.bridge_lifecycle_status()["active"]:
+            for api, identity in self._active_companion_apis(diagnostics=diagnostics):
+                zone = self.engine.resolve_zone(identity["timezone"])
+                if zone is not None:
+                    sources.append((api, identity, zone))
+                elif diagnostics is not None:
+                    diagnostics.append("陪伴桥接提供了无效的 IANA 时区")
+        self.engine.companion_zone = sources[0][2] if sources else None
+        return sources
+
     def _get_active_companion_daily_context(self) -> dict[str, Any] | None:
+        diagnostics: list[str] = []
+        sources = self._companion_clock_sources(diagnostics)
         if not self.daily_context_bridge_enabled or not self.bridge_lifecycle_status()["active"]:
             self.companion_snapshot_status = "世界插件未启用" if not self.bridge_lifecycle_status()["active"] else "世界侧未启用陪伴日程桥接"
             return None
-        diagnostics: list[str] = []
         world_day = self.engine.effective_day_key()
-        for api, identity in self._active_companion_apis(diagnostics=diagnostics):
+        for api, identity, zone in sources:
             try:
                 scope = identity["persona_scope_hash"]
                 sync = self.today_sync_enabled and identity.get("sync_today") is True
@@ -403,7 +475,7 @@ class LivingWorldPlugin(Star):
                     diagnostics.append("陪伴端未开启今日同步，世界侧也未启用每日上下文桥接")
                     continue
                 timezone_name = identity["timezone"]
-                now = dt.datetime.now(ZoneInfo(timezone_name))
+                now = dt.datetime.now(zone)
                 today = now.date().isoformat()
                 yesterday = (now.date() - dt.timedelta(days=1)).isoformat()
                 previous_day = yesterday if world_day == yesterday else ""
@@ -469,6 +541,12 @@ class LivingWorldPlugin(Star):
                     projection = self._companion_snapshot_store.restore(world_day, scope, timezone_name, sync, now)
                     if projection:
                         status = f"陪伴端暂未提供有效日程，正在续用 {world_day} 历史快照"
+                # 昨日快照只用于过渡展示，每次读取仍优先检查今日的实时日程。
+                if projection is None and world_day == today:
+                    projection = self._companion_snapshot_store.restore(yesterday, scope, timezone_name, sync, now)
+                    if projection:
+                        self.companion_snapshot_status = "陪伴端今日计划尚未就绪，正在沿用昨日计划"
+                        return projection
                 max_age = 12.0
                 if projection is not None:
                     max_age = min(max_age, (dt.datetime.fromisoformat(projection["stale_after"]) - now).total_seconds())
@@ -564,19 +642,23 @@ class LivingWorldPlugin(Star):
                 if api is None:
                     api = getattr(source, "memory_companion_bridge", None)
                 if api is None:
-                    getter = getattr(source, "get_memory_companion_bridge", None)
-                    if not callable(getter):
-                        getter = getattr(source, "get_active_bridge", None)
-                    try:
-                        api = getter() if callable(getter) else None
-                    except Exception:
-                        continue
+                    for getter_name in ("get_memory_companion_bridge", "get_active_bridge"):
+                        getter = getattr(source, getter_name, None)
+                        if not callable(getter):
+                            continue
+                        try:
+                            api = getter()
+                        except Exception:
+                            api = None
+                        if api is not None:
+                            break
                 if api is None or id(api) in seen:
                     continue
                 seen.add(id(api))
                 try:
                     lifecycle = getattr(api, "bridge_lifecycle_status", None)
-                    if callable(lifecycle) and lifecycle().get("active") is not True:
+                    lifecycle_state = lifecycle() if callable(lifecycle) else None
+                    if not isinstance(lifecycle_state, dict) or lifecycle_state.get("active") is not True:
                         continue
                     identify = getattr(api, "memory_suggestions_identity", None)
                     identity = identify() if callable(identify) else None
@@ -589,6 +671,32 @@ class LivingWorldPlugin(Star):
         if include_incompatible and incompatible:
             yield None, {}
 
+    async def _try_connect_memory_bridge(self) -> list[tuple[Any, dict[str, Any]]]:
+        """按需探测活跃记忆桥接并返回有效的建议接口身份。"""
+        return list(self._active_memory_apis())
+
+    async def _memory_bridge_call(self, method: Any, *, capability: Any, **kwargs: Any) -> Any:
+        """按目标方法签名调用桥接，并在异步结果上施加超时保护。"""
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if capability is not None and "consumer_capability" in parameters:
+            kwargs["consumer_capability"] = capability
+        try:
+            if inspect.iscoroutinefunction(method):
+                result = method(**kwargs)
+            else:
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(method, **kwargs),
+                    timeout=self._memory_suggestion_timeout,
+                )
+            if inspect.isawaitable(result):
+                return await asyncio.wait_for(result, timeout=self._memory_suggestion_timeout)
+            return result
+        except Exception:
+            return None
+
     def _memory_suggestion_capability(self, api: Any) -> Any:
         """Return the cached capability for one memory bridge, registering once."""
         cached = self._memory_suggestion_capabilities.get(id(api))
@@ -598,7 +706,15 @@ class LivingWorldPlugin(Star):
         if not callable(register):
             return None
         try:
-            capability = register(self)
+            parameters = inspect.signature(register).parameters
+            accepts_consumer = "producer" in parameters or any(
+                parameter.kind == inspect.Parameter.VAR_POSITIONAL
+                for parameter in parameters.values()
+            )
+            result = register(self) if accepts_consumer else register()
+            if inspect.isawaitable(result):
+                return None
+            capability = result
         except Exception:
             return None
         if capability is not None:
@@ -636,7 +752,10 @@ class LivingWorldPlugin(Star):
             return None
         if binding["session_id"].rsplit(":", 1)[-1] != binding["user_id"]:
             return None
-        if binding["user_id"] != self.engine.primary_user_id:
+        if not self.engine.primary_user_id and not getattr(self, "_companion_primary_user_id", ""):
+            next(self._active_companion_apis(diagnostics=[]), None)
+        primary_user_id = self.engine.primary_user_id or getattr(self, "_companion_primary_user_id", "")
+        if binding["user_id"] != primary_user_id:
             return None
         bound_platform = str(self.engine._cfg("general", "primary_user_platform", "") or "").strip()
         bound_bot = str(self.engine._cfg("general", "primary_user_bot_id", "") or "").strip()
@@ -655,23 +774,23 @@ class LivingWorldPlugin(Star):
         binding = await self._memory_suggestion_binding(event)
         if binding is None:
             return []
-        for api, _identity in self._active_memory_apis():
+        for api, _identity in await self._try_connect_memory_bridge():
             directions = _identity.get("directions") or {}
             if not _identity.get("bridge_enabled") or not directions.get("memory_to_world"):
-                continue
-            capability = self._memory_suggestion_capability(api)
-            if capability is None:
                 continue
             getter = getattr(api, "get_memory_suggestions_v1", None)
             if not callable(getter):
                 continue
+            capability = self._memory_suggestion_capability(api)
             try:
-                result = await asyncio.wait_for(
-                    getter(event=event, query=query, top_k=3, consumer_capability=capability),
-                    timeout=self._memory_suggestion_timeout,
-                )
-            except Exception:
+                requires_capability = "consumer_capability" in inspect.signature(getter).parameters
+            except (TypeError, ValueError):
+                requires_capability = True
+            if requires_capability and capability is None:
                 continue
+            result = await self._memory_bridge_call(
+                getter, capability=capability, event=event, query=query, top_k=3,
+            )
             if not isinstance(result, dict) or result.get("ok") is not True:
                 continue
             if result.get("binding") != binding:
@@ -712,20 +831,24 @@ class LivingWorldPlugin(Star):
             "event_type": "world_route_locked",
             "label": "世界行程已更新",
         }
-        for api, _identity in self._active_memory_apis():
+        for api, _identity in await self._try_connect_memory_bridge():
             directions = _identity.get("directions") or {}
             if not _identity.get("bridge_enabled") or not directions.get("world_to_memory"):
                 continue
-            capability = self._memory_suggestion_capability(api)
             submit = getattr(api, "submit_world_memory_suggestion_v1", None)
-            if capability is None or not callable(submit):
+            if not callable(submit):
                 continue
+            capability = self._memory_suggestion_capability(api)
             try:
-                await asyncio.wait_for(
-                    submit(event=event, suggestion=suggestion, consumer_capability=capability),
-                    timeout=self._memory_suggestion_timeout,
-                )
-            except Exception:
+                requires_capability = "consumer_capability" in inspect.signature(submit).parameters
+            except (TypeError, ValueError):
+                requires_capability = True
+            if requires_capability and capability is None:
+                continue
+            result = await self._memory_bridge_call(
+                submit, capability=capability, event=event, suggestion=suggestion,
+            )
+            if result is None:
                 continue
             return
 
@@ -735,6 +858,10 @@ class LivingWorldPlugin(Star):
             "state": "not_detected",
             "version": 0,
             "bridge_enabled": False,
+            "interface_ready": False,
+            "consumer_registered": False,
+            "consume_enabled": self.consume_memory_suggestions,
+            "publish_enabled": self.publish_world_suggestions,
             "directions": {
                 "memory_to_world": False,
                 "world_to_memory": False,
@@ -746,18 +873,31 @@ class LivingWorldPlugin(Star):
                 break
             directions = identity.get("directions") or {}
             bridge_enabled = bool(identity.get("bridge_enabled"))
+            getter_ready = callable(getattr(api, "get_memory_suggestions_v1", None))
+            submit_ready = callable(getattr(api, "submit_world_memory_suggestion_v1", None))
+            interface_ready = getter_ready or submit_ready
+            capability = self._memory_suggestion_capability(api) if interface_ready else None
+            raw_version = identity.get("version") or 0
+            try:
+                version = int(raw_version)
+            except (TypeError, ValueError):
+                version = 0
             effective = {
                 "memory_to_world": bool(bridge_enabled and self.consume_memory_suggestions
                                         and directions.get("memory_to_world")
-                                        and callable(getattr(api, "get_memory_suggestions_v1", None))),
+                                        and getter_ready),
                 "world_to_memory": bool(bridge_enabled and self.publish_world_suggestions
                                         and directions.get("world_to_memory")
-                                        and callable(getattr(api, "submit_world_memory_suggestion_v1", None))),
+                                        and submit_ready),
             }
             status.update({
-                "state": "connected" if any(effective.values()) else "enabled" if bridge_enabled else "disabled",
-                "version": int(identity.get("version") or 0),
+                "state": "connected" if interface_ready and bridge_enabled else "enabled" if bridge_enabled else "disabled",
+                "version": version,
+                "version_label": f"建议接口 v{version}" if version else "",
                 "bridge_enabled": bridge_enabled,
+                "interface_ready": interface_ready,
+                "consumer_registered": capability is not None,
+                "consumer_capability": capability is not None,
                 "directions": effective,
             })
             break
@@ -786,16 +926,27 @@ class LivingWorldPlugin(Star):
         *,
         umo: str = "",
         recent_msg: str = "",
+        stale_only: bool = False,
     ) -> None:
+        if not self.bridge_lifecycle_status()["active"]:
+            return
+        self._companion_clock_sources()
+        if stale_only and str(self.engine.world_state.get("date") or "") >= self.engine.effective_day_key():
+            return
         async with self._daily_advance_lock:
+            if stale_only and str(self.engine.world_state.get("date") or "") >= self.engine.effective_day_key():
+                return
             if self.engine.is_today_seed_ready():
                 return
             effective_umo = umo or self._last_umo
             effective_msg = recent_msg or self._last_recent_msg
-            await self._maybe_ai_select_next_city_locked(
-                umo=effective_umo,
-                recent_msg=effective_msg,
-            )
+            try:
+                await self._maybe_ai_select_next_city_locked(
+                    umo=effective_umo,
+                    recent_msg=effective_msg,
+                )
+            except Exception as exc:
+                logger.warning(f"[living_world] AI 择路失败，使用规则推进：{type(exc).__name__}")
             self.engine.ensure_today_state()
 
     def _call_apply_ai_route_choice(
@@ -992,14 +1143,26 @@ class LivingWorldPlugin(Star):
             if hasattr(req, "extra_user_content_parts"):
                 from astrbot.core.agent.message import TextPart
 
+                marker = "\u2063living_world_context\u2063"
+                append_text = append_text + "\n" + marker
+                parts = req.extra_user_content_parts
+                prior_index = next((index for index, item in enumerate(parts)
+                                    if getattr(item, "_living_world_context", False)
+                                    or marker in str(getattr(item, "text", ""))), None)
                 part = TextPart(text=append_text)
+                try:
+                    part._living_world_context = True
+                except Exception:
+                    pass
                 if callable(getattr(part, "make_as_temp", None)):
                     marked = part.make_as_temp()
                 else:
                     marked = part.mark_as_temp()
-                req.extra_user_content_parts.append(part if marked is None else marked)
-            elif isinstance(raw_prompt, str):
-                req.prompt = raw_prompt + append_text
+                addition = part if marked is None else marked
+                if prior_index is None:
+                    parts.append(addition)
+                else:
+                    parts[prior_index] = addition
         except Exception as e:
             logger.error(f"[astrbot_plugin_living_world] on_llm_request 异常（已安全跳过防阻断）：{e}")
 

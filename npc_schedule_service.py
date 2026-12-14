@@ -3,7 +3,7 @@
 import hashlib
 import re
 
-from .room_semantics import room_function
+from .room_semantics import room_access, room_function
 
 PERIODS = (("06:00", "09:00"), ("09:00", "12:00"), ("12:00", "17:30"),
            ("17:30", "21:30"), ("21:30", "06:00"))
@@ -78,7 +78,7 @@ def same_place(slot, area, room_id="", building_id=""):
     return False
 
 
-def build_npc_schedules(state, wc, mutex, city_name, *, residence_city=""):
+def build_npc_schedules(state, wc, mutex, city_name, *, residence_city="", aliases=()):
     """依据世界日和重置序号分配地点；没有安全地点时不强行落位。
 
     Args:
@@ -87,6 +87,7 @@ def build_npc_schedules(state, wc, mutex, city_name, *, residence_city=""):
         mutex: 双向硬互斥映射。
         city_name: 今日可到达的城市；在途时为空。
         residence_city: 固定住所所在的城市（如有）。
+        aliases: 核心用户称呼。
 
     Returns:
         人名到五段行程的映射。
@@ -107,6 +108,8 @@ def build_npc_schedules(state, wc, mutex, city_name, *, residence_city=""):
             places.append(("city", {"name": name}, "outdoor"))
 
     schedules = {name: [] for name in cast}
+    permissions = {(name, id(row)): room_access(row, name, profiles.values(), aliases=aliases)
+                   for name in cast for kind, row, _ in places if kind == "indoor"}
     previous = {}
     for index, (start, end) in enumerate(PERIODS):
         occupied = {}
@@ -119,9 +122,9 @@ def build_npc_schedules(state, wc, mutex, city_name, *, residence_city=""):
             candidates = []
             choices = {}
             for kind, row, function in places:
-                owner = row.get("room_owner_name")
-                own = owner == name
-                if kind == "indoor" and not own and (owner or row.get("room_owner_mode", "public") != "public"):
+                access = permissions.get((name, id(row)), "public")
+                own = access == "own"
+                if access == "denied":
                     continue
                 if kind == "indoor" and cast[name] == ROLES["local_guests"] and not own:
                     continue
@@ -138,14 +141,18 @@ def build_npc_schedules(state, wc, mutex, city_name, *, residence_city=""):
                 if regular:
                     score += (5, 35, 18, 12, 5)[index]
                 if index == 4:
-                    if own:
-                        score += 150
+                    if own and function == "bedroom":
+                        score += 300
+                    elif access == "group":
+                        score += 220
                     elif night_work and function in ("study", "workshop"):
-                        score += 70
-                    elif function == "bedroom":
-                        score += 65
-                    elif function in ("study", "living", "general"):
+                        score += 150
+                    elif function == "bedroom" or "休息" in row["name"]:
+                        score += 100
+                    elif function == "living":
                         score += 20
+                    elif function == "general" and "公共" in row["name"]:
+                        score += 10
                     else:
                         continue
                 if index == 0 and own and function == "bedroom":
@@ -159,6 +166,8 @@ def build_npc_schedules(state, wc, mutex, city_name, *, residence_city=""):
                 choices[place_id] = (row, function, own)
             slot = dict(start=start, end=end, location="暂离公共视野", room_id="", room_name="",
                         building_name="", activity="暂未安排公开活动")
+            if not candidates and index == 4 and cast[name] != ROLES["local_guests"]:
+                slot.update(location="公共生活区", room_name="公共生活区", activity="在公共生活区休息")
             if candidates:
                 _, place_id = max(candidates)
                 row, function, own = choices[place_id]

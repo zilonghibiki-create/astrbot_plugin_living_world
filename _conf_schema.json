@@ -16,6 +16,12 @@
         "default": "modern_daily",
         "hint": "imported_pack 使用已保存或通过 /导入世界包 导入的自定义世界包；modern_daily 为内置现代都市日常模板；empty 为空白模板。"
       },
+      "world_timezone": {
+        "description": "世界时区",
+        "type": "string",
+        "default": "auto",
+        "hint": "填写 IANA 时区，例如 Asia/Tokyo 或 America/Los_Angeles。auto 或留空优先跟随已连接的陪伴时区，其次使用非 UTC 的环境变量 TZ，最后使用 Asia/Shanghai。宿主运行以此设置为准。"
+      },
       "travel_mode": {
         "description": "移动与出行模式",
         "type": "string",

@@ -72,6 +72,7 @@ def build_world_context_projection(
             names = [*names[:7], "同地偶遇或工作交接时，优先使用上述具体姓名，避免写‘值班同伴/同事/某人’。"]
     weather = world_weather(state)
     weather["summary"] = _text(state.get("weather"), 120)
+    weather["category"] = _text(state.get("weather_category"), 32) or "clear"
     world = {
         "location": {
             "city": _text(travel.get("city"), 100),

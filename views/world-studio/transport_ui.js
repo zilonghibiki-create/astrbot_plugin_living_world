@@ -86,7 +86,7 @@
       <div class="grid-2-eq map-resource-grid">
         <div class="card">
           <h3>
-            <span>海陆空交通方式与软偏好</span>
+            <span><span data-lw-icon="route"></span>海陆空交通方式与软偏好</span>
             <button type="button" id="btnTmClear">清空新建</button>
           </h3>
           <div class="row">
@@ -117,7 +117,7 @@
         </div>
       <div class="card map-resource-card">
         <h3>
-          <span>物资与结余状态槽配置</span>
+          <span><span data-lw-icon="layers"></span>物资与结余状态槽配置</span>
           <button type="button" id="btnSsClear">清空新建</button>
         </h3>
         <div class="hint" style="margin-bottom:8px;">支持普通容量条（如燃油、日常补给）与无上限库存（如金钱、弹药，不设封顶），将实时呈现在今日总览左栏并参与每日一结决策。</div>
@@ -155,6 +155,7 @@
       </div>`;
     const resourceCard = host.querySelector(".map-resource-card");
     resourceCard.parentElement.prepend(resourceCard);
+    window.hydrateLwIcons?.(host);
     document.getElementById("btnTmClear")?.addEventListener("click", clearTransportModeForm);
     document.getElementById("btnTmSave")?.addEventListener("click", saveTransportMode);
     document.getElementById("btnSsClear")?.addEventListener("click", clearStatusSlotForm);
@@ -574,8 +575,8 @@
       const fac = [...(m.required_origin_facilities || []), ...(m.required_dest_facilities || [])];
       const prefs = m.preferred_character_tags || m.required_character_tags || [];
       const speed = estimateRouteDays([1, 1], m, m.route_type).speed;
-      const subText = `${rt} ｜ ${subjs} ｜ ${speed ? `速度 ${speed}×` : "瞬达"}${fac.length ? ` ｜ 需设施：${fac.join("、")}` : ""}${prefs.length ? ` ｜ 偏好：${prefs.join("、")}` : ""}`;
-      el.appendChild(window.makeListCard(
+      const subText = `${rt} ｜ ${subjs}${fac.length ? ` ｜ 需设施：${fac.join("、")}` : ""}${prefs.length ? ` ｜ 偏好：${prefs.join("、")}` : ""}`;
+      const item = window.makeListCard(
         m.name,
         subText,
         () => {
@@ -598,7 +599,12 @@
           document.getElementById("tmCharTags").value = (m.preferred_character_tags || m.required_character_tags || []).join(",");
           document.getElementById("tmReqSrv").checked = m.requires_route_service !== false;
         }
-      ));
+      );
+      const badge = document.createElement("span");
+      badge.className = "lw-map-speed";
+      badge.textContent = speed ? `速度 ${speed}×` : "瞬达";
+      item.querySelector(".hint").append(" ", badge);
+      el.appendChild(item);
     });
   }
 

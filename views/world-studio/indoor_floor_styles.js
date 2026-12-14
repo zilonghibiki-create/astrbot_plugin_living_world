@@ -42,6 +42,13 @@
     svg.setAttribute("data-indoor-look", id);
     svg.setAttribute("shape-rendering", id === "pixel" ? "crispEdges" : "auto");
     const patterns = new Map();
+    const metals = {};
+    for (const name of ["lift", "across", "up"]) {
+      const grad = add(defs, "linearGradient", { id: prefix + name, x2: name === "up" ? 0 : 1, y2: name === "up" ? 1 : 0 });
+      const stops = name === "lift" ? ["#859aaa", "#ebf4fa", "#a6bac8", "#f5fbff", "#8197a9"] : ["#fff3d9", "#e6d3b5", "#baa98f"];
+      stops.forEach((color, i) => add(grad, "stop", { offset: i / (stops.length - 1), "stop-color": color }));
+      metals[name] = `url(#${prefix}${name})`;
+    }
     const rect = (parent, x, y, width, height, fill, attrs = {}) => add(parent, "rect", { x, y, width, height, fill, ...attrs });
     const line = (parent, d, stroke, attrs = {}) => add(parent, "path", { d, stroke, fill: "none", ...attrs });
     const dot = (parent, cx, cy, r, fill, attrs = {}) => add(parent, "circle", { cx, cy, r, fill, ...attrs });
@@ -60,15 +67,15 @@
           dot(tile, 5, 6, 3.2, "#243756", { opacity: 0.38 });
           dot(tile, 5, 4.5, 2.8, "#fff4b1", { opacity: 0.62 });
         } else if (id === "pixel") {
-          line(tile, "M0 0H16M0 8H16M4 0V8M12 8V16M6 3h4m-7 9h5", edge || look.wall, { opacity: 0.35 });
+          line(tile, "M0 0H16M0 8H16M4 0V8M12 8V16M6 3h4m-7 9h5", edge || look.wall, { opacity: .19 });
         } else if (id === "deck") {
-          line(tile, "M0 0H32V32H0ZM8 2v6H2m28 16v6h-6M14 16h4m-2-2v4", edge || look.trim, { opacity: 0.31 });
+          line(tile, "M0 0H32V32H0ZM8 2v6H2m28 16v6h-6M14 16h4m-2-2v4", edge || look.trim, { opacity: .18 });
         } else if (isStone || !isWood) {
           rect(tile, 1, 1, 22, 22, "#fff", { opacity: 0.14 });
           line(tile, "M0 0H24V24H0ZM2 20l8-8 5 1 8-10", edge || look.wall, { opacity: 0.18 });
         } else {
-          line(tile, "M0 0H24M0 8H24M0 16H24M8 0V8m8 0v8M5 16v8", edge || look.wall, { opacity: 0.29 });
-          line(tile, "M1 4q6-3 12 0t10 0M1 13q4-3 10 0t12 0M7 20q9-3 16 0", look.wall, { opacity: id === "cottage" ? 0.29 : 0.13 });
+          line(tile, "M0 0H24M0 8H24M0 16H24M8 0V8m8 0v8M5 16v8", edge || look.wall, { opacity: .15 });
+          line(tile, "M1 4q6-3 12 0t10 0M1 13q4-3 10 0t12 0M7 20q9-3 16 0", look.wall, { opacity: id === "cottage" ? .16 : .08 });
         }
       }
       const fill = `url(#${ref})`;
@@ -386,19 +393,27 @@
       const occupied = new Set(cells.map(([x, y]) => `${x},${y}`));
       const openings = opening?.openings || (opening ? Array.from({ length: Math.max(1, Math.min(8, Number(opening.span ?? (["top", "bottom"].includes(opening.side) ? opening.w : opening.h)) || 1)) }, (_, i) => ({ x: Number(opening.x) + (["top", "bottom"].includes(opening.side) ? i : 0), y: Number(opening.y) + (["left", "right"].includes(opening.side) ? i : 0), side: opening.side })) : []);
       const edges = [[0,-1,"top"],[1,0,"right"],[0,1,"bottom"],[-1,0,"left"]];
+      const shadows = add(layer, "g", {});
+      let bevel = "";
       for (const [x, y] of cells) {
         const left = x * cell, top = y * cell;
         for (const [dx, dy, side] of edges) {
           if (occupied.has(`${x + dx},${y + dy}`) || openings.some(p => p.side === side && p.x === x && p.y === y)) continue;
           const horizontal = !dx;
           const wx = left + (dx > 0 ? cell - 3 : 0), wy = top + (dy > 0 ? cell - 3 : 0);
-          rect(layer, wx, wy, horizontal ? cell : 3, horizontal ? 3 : cell, look.trim, { opacity: 0.8 });
+          bevel += horizontal ? `M${left} ${wy + 1.5}h${cell}` : `M${wx + 1.5} ${top}v${cell}`;
           if (dy !== -1 || (x + y) % 3 !== 0) continue;
           rect(layer, left + cell * 0.2, top + 1, cell * 0.6, 4, id === "deck" ? "#5cf5ed" : "#bce4ee", { stroke: look.wall });
+          line(layer, `M${left + cell * .2} ${top + 2}h${cell * .6}m0 2h${-cell * .6}m4 0 2-2m2 2 2-2`, "#fff", { "stroke-width": .85 });
           if (withLight && night < 0.75) {
             const shift = Math.max(-0.12, Math.min(0.12, ((view.hour || 12) - 12) * 0.025));
             add(layer, "polygon", { points: `${left + cell * .2},${top + 5} ${left + cell * .8},${top + 5} ${left + cell * (.88 + shift)},${top + cell} ${left + cell * (.15 + shift)},${top + cell}`, fill: "#fff0b5", opacity: (1 - night) * (id === "cottage" ? .45 : .26) });
           }
+        }
+      }
+      if (bevel) {
+        for (const [width, opacity, color] of [[10, .055, "#192639"], [6, .10, "#192639"], [2.6, .72, look.trim]]) {
+          line(shadows, bevel, color, { "stroke-width": width, opacity });
         }
       }
     }
@@ -432,14 +447,14 @@
       const tile = add(defs, "pattern", { id: ref, width, height: 24, patternUnits: "userSpaceOnUse" });
       rect(tile, 0, 0, width, 24, base);
       if (name === "courtyard") line(tile, "M2 3l1-2M3 13l1-2M21 7l1-2M22 19l1-2M2 23l1-2", "#829678", { opacity: .35, fill: "none" });
-      line(tile, path, detail, { opacity: .65, fill: name === "courtyard" ? detail : "none",
+      line(tile, path, detail, { opacity: .39, fill: name === "courtyard" ? detail : "none",
         "stroke-dasharray": name.startsWith("carpet_") ? "1 2" : "none" });
       const fill = `url(#${ref})`;
       patterns.set(name, fill);
       return fill;
     }
 
-    return { id, look, surface, material, outdoor, finishRoom, decorateFurniture };
+    return { id, look, metals, surface, material, outdoor, finishRoom, decorateFurniture };
   }
 
   window.LivingWorldIndoorStyles = {

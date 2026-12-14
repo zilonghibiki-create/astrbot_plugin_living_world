@@ -507,7 +507,7 @@ function normalizeCityBuildings(rawList, grid = { cols: 28, rows: 18 }) {
     const item = {
       id, name: nm, type: String(b.type || "其他场所").trim() || "其他场所",
       desc: String(b.desc || "").trim(), events: safeLineArr(b.events),
-      characters: [...new Set(safeStrArr(b.characters))], w: bw, h: bh
+      characters: [...new Set([...safeStrArr(b.characters), ...safeStrArr(b.usual_npcs)])], w: bw, h: bh
     };
     if (safeBool(b.is_ambient, false)) item.is_ambient = true;
     const sc = normalizeShapeCellsClient(b.shape_cells, bw, bh);
@@ -707,10 +707,11 @@ function deepNormalizePack(parsed) {
       const nm = String(r.name).trim();
       rosterMap.set(nm, {
         ...r, name: nm, group: String(r.group || "常驻"), weight: safeNum(r.weight, 2, 0.1),
-        only_cities: [...new Set(safeStrArr(r.only_cities))], tags: [...new Set(safeStrArr(r.tags))],
+        only_cities: [...new Set([...safeStrArr(r.only_cities), ...safeStrArr(r.limited_cities)])], tags: [...new Set(safeStrArr(r.tags))],
         track_away: safeBool(r.track_away, false),
         transport_preferences: [...new Set(safeStrArr(r.transport_preferences))]
       });
+      delete rosterMap.get(nm).limited_cities;
       if (!validAvatarRef(r.avatar_ref)) delete rosterMap.get(nm).avatar_ref;
     }
   });
@@ -1250,6 +1251,10 @@ async function refreshLiveOverview() {
         || !isPlainObj(payload.timeline_state) || !isPlainObj(payload.integration_status)
         || (payload.companion_context !== null && !isPlainObj(payload.companion_context))) return;
     applyOverviewSample(payload.clock, payload.timeline_state, payload.companion_context, payload.integration_status);
+    if (isPlainObj(payload.three_day_overview)) {
+      appliedThreeDayOverview = payload.three_day_overview;
+      renderOverviewDayCards();
+    }
     renderOverviewClockAndTimeline();
   } catch (_) {
     // Keep the last sample until its lease expires. The next tick retries.
@@ -1966,6 +1971,10 @@ function drawFloorPerson(svg, x, y, radius, person, onOpen) {
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpen(); }
   };
   add("title", {}).textContent = person.name;
+  const rim = Math.min(1.65, radius * .16);
+  add("circle", { cx: x, cy: y + rim, r: radius + rim * .55, fill: "#12243b", opacity: .28, "pointer-events": "none" });
+  if (person.lead) add("circle", { cx: x, cy: y, r: radius + rim, fill: "none",
+    stroke: "var(--primary)", "stroke-width": rim, "pointer-events": "none" });
   add("circle", { cx: x, cy: y, r: radius, fill: person.lead ? "#315f91" : "#43566b" });
   add("text", { x, y, "dominant-baseline": "central", "text-anchor": "middle",
     fill: "#fff", "font-size": radius * 1.05 }).textContent = Array.from(person.name || "TA")[0];
@@ -1977,7 +1986,7 @@ function drawFloorPerson(svg, x, y, radius, person, onOpen) {
     studioImageSrc(person.ref).then(src => { if (src) image.setAttribute("href", src); });
   }
   add("circle", { cx: x, cy: y, r: radius, fill: "none",
-    stroke: person.lead ? "#fbd278" : "#fff", "stroke-width": person.lead ? 1.6 : 1 });
+    stroke: "#fff", "stroke-width": rim });
   svg.appendChild(layer);
 }
 
@@ -2002,7 +2011,7 @@ function studioPeople(clock = currentOverviewClock()) {
     if (current) return { ...row, schedule, current,
       city: current.city || row.city, spot: current.location, activity: current.activity,
       zone_id: current.room_id, building_id: current.building_id || "",
-      location_type: current.room_name ? "indoor" : current.building_name ? "city" : "offstage" };
+      location_type: current.room_name ? "indoor" : current.building_name || current.building_id ? "city" : "offstage" };
     const zone = zones.find(item => item.id === live.bridge_rooms?.[`npc:${row.name}`]);
     return zone ? { ...row, zone_id: zone.id, spot: zone.name } : row;
   });
@@ -2034,8 +2043,48 @@ function studioPlace(rows, text, id) {
 }
 
 function studioPersonCity(row, presence) {
+  if (["in_transit", "offstage"].includes(row.location_type)) return "";
+  if (presence.cruising && presence.subject === "mobile_base" && ["indoor", "departing"].includes(row.location_type)) return "";
   if (presence.subject === "character_solo" && ["indoor", "departing"].includes(row.location_type)) return presence.home;
   return studioPlace(pack.world_config.cities, row.city)?.name || "";
+}
+
+function studioMapPeople() {
+  if (!showStudioPeople) return [];
+  const config = pack.world_config;
+  const excluded = new Set(safeStrArr(config.forbidden_characters));
+  excluded.add(getSubjectDisplayInfo().charName);
+  excluded.add(pack.pack_meta?.character_name);
+  const live = liveTimelineState || worldState || {};
+  const active = new Map();
+  for (const row of studioPeople()) {
+    const name = row.name.trim();
+    if (!excluded.has(name) && !active.has(name)) active.set(name, { ...row, name });
+  }
+  // 实时位置已投影外出轨迹；仅在缺失时补取同日快照，途中也占用姓名。
+  if (!(live.stale_day ?? isLiveStateStale())) {
+    const tracks = live.away_tracks ?? (!live.character_locations && live.date === worldState?.date ? worldState?.away_tracks : []);
+    for (const track of tracks || []) {
+      const name = track?.name?.trim();
+      if (!name || excluded.has(name) || track.status === "returned") continue;
+      const row = active.get(name);
+      if (row?.location_type === "in_transit") continue;
+      if (row?.city === track.current_city && track.status !== "in_transit" && row.location_type !== "offstage") continue;
+      active.set(name, { name, city: track.current_city, location_type: track.status, spot: track.reason });
+    }
+  }
+  const people = [...active.values()];
+  for (const profile of config.roster || []) {
+    const name = profile?.name?.trim();
+    if (!name || excluded.has(name) || active.has(name) || Number(profile.weight ?? 1) <= 0) continue;
+    const cities = new Set([...safeStrArr(profile.only_cities), ...safeStrArr(profile.limited_cities)]);
+    for (const city of cities) {
+      if (!config.cities.some(item => item.name === city)) continue;
+      people.push({ name, city, role: profile.role || "地区常驻", presence_tag: "地区常驻",
+        status: profile.identity || profile.faction || "地区常驻" });
+    }
+  }
+  return people;
 }
 
 function studioPersonRef(name) {
@@ -2273,7 +2322,7 @@ document.addEventListener("pointerdown", event => {
   }
 }, true);
 
-function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = []) {
+function drawStudioPeople(svg, radius, locate, scope = svg.id, people = null) {
   const spatial = window.LivingWorldStudioMapEngine?.getMapQuality() === "3d" && svg.id !== "feSvg";
   if (spatial) svg.studioAttendance = [];
   const day = liveTimelineState?.date || worldState?.date || "";
@@ -2285,12 +2334,7 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = [])
     groups.set(badge.dataset.studioLead || JSON.stringify([x, y]), { x, y, radius: size / 1.12 - 3, rows: [badge.studioPerson] });
     badge.remove();
   }
-  const activeRows = showStudioPeople
-    ? [
-        ...studioPeople().map(row => ({ ...row, presence_tag: row.presence_tag || (svg.id === "mapSvg" ? "巡航在场" : "") })),
-        ...(Array.isArray(extraPeople) ? extraPeople : [])
-      ]
-    : [];
+  const activeRows = showStudioPeople ? (people ?? studioPeople()) : [];
   for (const row of activeRows) {
     const point = locate(row);
     if (!point || !point.slice(0, 2).every(Number.isFinite)) continue;
@@ -2303,7 +2347,8 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = [])
     const weight = [row.weight ?? roster?.weight ?? 1, row.intimacy ?? roster?.intimacy,
       row.appearance_priority ?? roster?.appearance_priority, roster?.relation_weight]
       .reduce((sum, value) => sum + Math.max(0, Math.min(100, Number(value) || 0)), 0);
-    rows.push({ ...row, ref: row.ref || studioPersonRef(row.name), floor: row.floor || pack.world_config.indoor_zones?.find(zone => zone.id === row.zone_id)?.floor_id, weight: Math.max(0.1, weight) });
+    rows.push({ ...row, presence_tag: row.presence_tag || (svg.id === "mapSvg" ? "巡航在场" : ""),
+      ref: row.ref || studioPersonRef(row.name), floor: row.floor || pack.world_config.indoor_zones?.find(zone => zone.id === row.zone_id)?.floor_id, weight: Math.max(0.1, weight) });
   }
   const show = (id, rows) => {
     if (!panel) return;
@@ -2311,15 +2356,8 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = [])
     panel.hidden = !rows;
     panel.replaceChildren();
     if (!rows) return;
-    const heading = document.createElement("h3");
-    heading.textContent = `同点在场 · ${rows.length} 人`;
-    const close = document.createElement("button");
-    close.type = "button";
-    close.textContent = "×";
-    close.setAttribute("aria-label", "关闭同点在场名单");
-    close.onclick = () => closeStudioPeople(svg);
-    heading.append(close);
-    panel.append(heading);
+    const heading = panel.closest(".studio-edit-drawer")?.querySelector(".studio-edit-head strong");
+    if (heading && svg.id !== "feSvg") heading.textContent = `同点在场 · ${rows.length} 人`;
     for (const row of rows) {
       if (svg.id === "feSvg" || svg.id === "cityMapSvg") {
         appendStudioPersonDetail(panel, row);
@@ -2344,16 +2382,18 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = [])
     const { x, y, radius: size, rows } = group;
     const id = JSON.stringify([scope, place]);
     if (panel?.dataset.studioPlace === id) visibleRows = rows;
-    let head = rows.find(row => row.lead) || rows.find(row => row.name === studioPeopleDraws.get(id));
+    const npcs = svg.id === "cityMapSvg" ? rows.filter(row => !row.lead) : [];
+    const faces = npcs.length ? npcs : rows;
+    let head = faces.find(row => row.lead) || faces.find(row => row.name === studioPeopleDraws.get(id));
     if (!head) {
-      let draw = Math.random() * rows.reduce((sum, row) => sum + row.weight, 0);
-      head = rows.find(row => (draw -= row.weight) < 0) || rows[rows.length - 1];
-      if (rows.length > 1) studioPeopleDraws.set(id, head.name);
+      let draw = Math.random() * faces.reduce((sum, row) => sum + row.weight, 0);
+      head = faces.find(row => (draw -= row.weight) < 0) || faces[faces.length - 1];
+      if (faces.length > 1) studioPeopleDraws.set(id, head.name);
     }
     const badge = {
       label: `${studioPersonLabel(head)}${rows.length > 1 ? ` · 共 ${rows.length} 人` : ""}`,
       glyph: Array.from(head.name || "TA")[0], live: head.lead, person: !head.lead,
-      source: head.ref ? studioImageSrc(head.ref) : null, extra: rows.length - 1,
+      source: head.ref ? studioImageSrc(head.ref) : null, extra: faces.length - 1,
       onOpen: () => {
         if (svg.id === "mapSvg") {
           const travelCard = document.getElementById("studioTravelCard");
@@ -2363,7 +2403,7 @@ function drawStudioPeople(svg, radius, locate, scope = svg.id, extraPeople = [])
         if (!panel) return;
         if (svg.id === "cityMapSvg") { cityInspectorCollapsed = true; syncCityWorkspaceButtons(); }
         show(id, rows);
-        showStudioDrawer(svg.parentElement, [panel], svg.id === "feSvg" ? "人物互动详情" : "同点在场", () => {
+        showStudioDrawer(svg.parentElement, [panel], svg.id === "feSvg" ? "人物互动详情" : `同点在场 · ${rows.length} 人`, () => {
           panel.hidden = true;
           delete panel.dataset.studioPlace;
         });
@@ -2622,7 +2662,7 @@ async function loadDemoModern(skipConfirm = false) {
   switchSidebarState("world");
   pack = deepNormalizePack({
     pack_meta: {
-      name: "现代都市 · 晴窗日常", version: "1.1.2", author: "给TA的世界",
+      name: "现代都市 · 晴窗日常", version: "1.2.0", author: "给TA的世界",
       desc: "气候宜人、烟火气十足的现代滨海都市圈，日常可逛老街书店、湿地公园，也可乘渡轮或汽车出行。",
       travel_mode: "local_daily", travel_subject: "character_solo", base_name: "晴窗公寓",
       character_name: "", world_template: "modern", world_style: "modern", away_verb: "外出",
@@ -2725,6 +2765,7 @@ function switchTab(idx) {
   document.querySelectorAll(".studio-more[open]").forEach(menu => { menu.open = false; });
   document.querySelectorAll(".tab").forEach((el, i) => el.classList.toggle("active", i === idx));
   document.querySelectorAll(".panel").forEach((el, i) => el.classList.toggle("active", i === idx));
+  if (idx === 3) window.syncDietJournalCards?.();
   if (dictionary) window.scrollTo({ top: 0, behavior: "instant" });
   if (idx === 0) renderOverviewTimeline();
   if (idx === 2 && window.LivingWorldFloorEditor && typeof window.LivingWorldFloorEditor.openBaseEditor === "function") {
@@ -3702,6 +3743,7 @@ function renderAll() {
   document.getElementById("splitPriv").value = (pack.persona_splits || {}).private_general || "";
   document.getElementById("eggsArea").value = (pack.flavor_eggs || []).join("\n");
   renderRoutes(); renderMap(); renderZonesAndEvents(); renderFestivals(); renderTab3WeatherList(); renderRosterAndDict(); renderLore(); renderWorldviewSidebarInfo();
+  window.syncDietJournalCards?.();
   if (window.LivingWorldFloorEditor && typeof window.LivingWorldFloorEditor.refresh === "function") window.LivingWorldFloorEditor.refresh();
   if (window.LivingWorldStudioResidenceEnhanced && typeof window.LivingWorldStudioResidenceEnhanced.refreshVisualEnhancements === "function") window.LivingWorldStudioResidenceEnhanced.refreshVisualEnhancements();
   if (window.LivingWorldStudioResidenceEngine && typeof window.LivingWorldStudioResidenceEngine.refresh === "function") window.LivingWorldStudioResidenceEngine.refresh();
@@ -3814,12 +3856,10 @@ async function exportPack() {
 
 function applyTheme(theme) {
   const t = String(theme || "").toLowerCase();
-  const validThemes = ["parchment", "nightblue", "dark", "foggy", "forest", "dusk", "light"];
-  let mapped = t;
-  // Map legacy "dark" → "nightblue", "light" → "parchment"
-  if (t === "dark") mapped = "nightblue";
-  if (t === "light" || t === "") mapped = "parchment";
-  if (!validThemes.includes(mapped)) mapped = "parchment";
+  const aliases = { dark: "nightblue", light: "mint", forest: "mint", foggy: "azure", dusk: "indigo" };
+  const validThemes = ["mint", "azure", "indigo", "parchment", "nightblue"];
+  let mapped = aliases[t] || t || "mint";
+  if (!validThemes.includes(mapped)) mapped = "mint";
   document.documentElement.setAttribute("data-theme", mapped === "nightblue" ? "dark" : mapped);
   document.documentElement.style.colorScheme = mapped === "nightblue" ? "dark" : "light";
 }
@@ -4149,7 +4189,7 @@ function updateThemePickerActive() {
   const theme = document.documentElement.getAttribute("data-theme");
   const cur = !studioThemePreference || studioThemePreference === "host"
     ? "host"
-    : (theme === "dark" ? "nightblue" : (theme || "parchment"));
+    : ({ dark: "nightblue", light: "mint", forest: "mint", foggy: "azure", dusk: "indigo" }[theme] || theme || "mint");
   document.querySelectorAll(".lw-theme-opt").forEach((el) => {
     if (el.getAttribute("data-theme") === cur) {
       el.classList.add("active");

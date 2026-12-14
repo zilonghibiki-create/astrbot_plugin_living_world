@@ -294,8 +294,8 @@ class LivingWorldWebAPI:
         schedule = (projection or {}).get("schedule", {})
         diagnostic = self.plugin.companion_snapshot_status if projection is None else ""
         if projection is None:
-            diagnostic = diagnostic or "宿主未返回陪伴日程快照，也未提供失败原因"
-            mode = "使用世界包时钟与日程"
+            diagnostic = self.plugin.companion_v7_status or diagnostic or "宿主未返回陪伴日程快照，也未提供失败原因"
+            mode = "使用世界原生 AI 日程与自有群友档案" if self.plugin.companion_v7_detected() else "使用世界包时钟与日程"
         else:
             schedule_status = (
                 "陪伴日程可查看" if schedule_enabled and schedule.get("items")
@@ -313,6 +313,7 @@ class LivingWorldWebAPI:
             ),
             "companion_status": {
                 "name": "我会永远陪着你", "mode": mode, "diagnostic": diagnostic,
+                "generation": "7.x" if self.plugin.companion_v7_detected() else "legacy",
                 "snapshot_available": projection is not None,
             },
         }
@@ -353,6 +354,10 @@ class LivingWorldWebAPI:
         # The workshop reads these values and serializes them in this request.
         state = engine.get_schedule_ready_snapshot()
         self.plugin.schedule_ai.request(state, companion_active=self.plugin.companion_owns_schedule(projection))
+        three_day_overview = engine.build_three_day_overview(state)
+        ui_extras = engine.build_ui_runtime_extras(state)
+        if three_day_overview["today"]["is_stale_day"]:
+            ui_extras["clock"] = engine.build_clock_snapshot(three_day_overview["today"]["date"])
         with engine._lock:
             pack_version = engine.pack_version
             active_pack = engine.active_pack
@@ -384,12 +389,12 @@ class LivingWorldWebAPI:
             "imports_dir": str(engine.imports_dir),
             "imports_files": imports_files,
             "save_status": {"state_ok": state_ok, "seed_ok": seed_ok},
-            "three_day_overview": engine.build_three_day_overview(state),
+            "three_day_overview": three_day_overview,
             "lore_audit": engine.audit_lore_entries(),
             "world_templates": wt.list_world_templates(),
             "wizard_catalog": wt.get_wizard_catalog(),
             "away_verb": wt.get_away_verb_for_pack(engine.active_pack),
-            "ui_extras": engine.build_ui_runtime_extras(state),
+            "ui_extras": ui_extras,
             "diagnostics": engine.get_desensitized_diagnostics(),
             "daily_context": world,
             "companion_context": overview["companion_context"],
@@ -398,6 +403,7 @@ class LivingWorldWebAPI:
 
     async def handle_bootstrap(self) -> Any:
         try:
+            await self.plugin._run_daily_refresh_if_needed(stale_only=True)
             return await _ok(self._build_bootstrap_payload())
         except Exception as e:
             logger.exception(f"[living_world] WebAPI bootstrap 失败：{e}")
@@ -435,7 +441,10 @@ class LivingWorldWebAPI:
         plugin, engine = self.plugin, self.plugin.engine
         projection = plugin.refresh_companion_context()
         companion = self._build_companion_overview(projection)
-        companion_found = projection is not None or next(plugin._active_companion_apis(), None) is not None
+        companion_found = projection is not None or next(plugin._active_companion_apis(diagnostics=[]), None) is not None or plugin.companion_v7_detected()
+        companion_diagnostic = companion["companion_status"]["diagnostic"]
+        if plugin.companion_v7_detected():
+            companion_diagnostic = plugin.companion_v7_status
         memory = plugin.memory_suggestions_status()
         bridge = plugin.get_open_world_snapshot()
         state = engine.get_readonly_state_snapshot(copy_nested=False)
@@ -456,7 +465,8 @@ class LivingWorldWebAPI:
                           "enabled" if plugin.daily_context_bridge_enabled else "disabled",
                           "bridge": plugin.daily_context_bridge_enabled, "sync": plugin.today_sync_enabled,
                           "mode": companion["companion_status"]["mode"],
-                          "diagnostic": companion["companion_status"]["diagnostic"]},
+                          "diagnostic": companion_diagnostic,
+                          "generation": companion["companion_status"]["generation"]},
             "memory": memory,
             "open": {"state": "enabled" if bridge else "disabled",
                      "zones": len((bridge or {}).get("indoor_zones", [])),
@@ -467,6 +477,7 @@ class LivingWorldWebAPI:
 
     async def handle_live_overview(self) -> Any:
         try:
+            await self.plugin._run_daily_refresh_if_needed(stale_only=True)
             projection = self.plugin.refresh_companion_context()
             engine = self.plugin.engine
             state = engine.get_schedule_ready_snapshot()
@@ -485,10 +496,12 @@ class LivingWorldWebAPI:
                 if isinstance(leg, dict):
                     roster_routes.append({"name": track.get("name"), "from": leg.get("from"), "to": leg.get("to"),
                                           "day": track.get("leg_day"), "total_days": track.get("leg_total_days")})
-            clock = engine.build_clock_snapshot(str(state.get("date") or ""))
+            three_day_overview = engine.build_three_day_overview(state)
+            clock = engine.build_clock_snapshot(three_day_overview["today"]["date"])
             schedules = state.get("npc_schedules") or {}
             return await _ok({
                 "clock": clock,
+                "three_day_overview": three_day_overview,
                 "timeline_state": {
                     key: state[key] for key in (
                         "date", "daily_schedule", "schedule_source", "daily_beats", "history_days",
@@ -496,7 +509,7 @@ class LivingWorldWebAPI:
                         "temp_low", "temp_high", "weather_precursor", "tomorrow_forecast", "travel_subject",
                     ) if key in state
                 } | {
-                    "stale_day": state.get("date") != engine._effective_day_key(),
+                    "stale_day": three_day_overview["today"]["is_stale_day"],
                     "physio_state": {"energy": state["physio_state"].get("energy")}
                     if isinstance(state.get("physio_state"), dict) else {},
                     "npc_schedules": schedules,
