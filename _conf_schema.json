@@ -143,6 +143,11 @@
         "type": "bool",
         "default": true
       },
+      "yield_wardrobe_to_companion": {
+        "description": "外部陪伴同步时让位，避免重复注入身体状态",
+        "type": "bool",
+        "default": true
+      },
       "enable_daily_context_bridge": {
         "description": "启用版本化只读每日上下文桥接（默认关闭）",
         "type": "bool",
@@ -200,6 +205,12 @@
     "description": "航线决策、四季气候与动态随机生态",
     "type": "object",
     "items": {
+      "enable_physio_cycle": {
+        "description": "启用内置生理周期",
+        "type": "bool",
+        "default": true,
+        "hint": "不适用生理周期的角色可关闭此项，停止内置周期推进与阶段提示。"
+      },
       "enable_ai_daily_schedule": {
         "description": "启用原生 AI 细腻日程生成",
         "type": "bool",

@@ -1,6 +1,6 @@
 # 给TA的世界 · LivingWorld
 
-**作者：提督型子龙 · 版本：1.0.0**
+**作者：提督型子龙 · 版本：v1.2.1**
 
 给 AstrBot 角色一个会随日子变化的世界：TA 今天在哪里、和谁碰面、吃什么、天气如何，都能成为对话的背景。用可视化世界工坊搭建、编辑和保存，不用手写世界包，也不必安装陪伴插件才能使用。
 
@@ -53,9 +53,9 @@
 
 ## 素材与依赖致谢
 
-- **Kenney.nl**：随包分发的 Kenney 3D 模型，采用 **CC0 1.0 Universal（Public Domain Dedication）**。
+- **Kenney.nl**：随包分发的 Kenney 3D 模型和 2D 精灵素材，采用 **CC0 1.0 Universal（Public Domain Dedication）**。
 - **Three.js**：3D 渲染及相关加载、交互组件，采用 **MIT License**。
 
-## v1.0.0 更新日志
+## v1.2.1 更新日志
 
-完整记录见 [CHANGELOG.md](CHANGELOG.md)，涵盖向导、三层空间编辑、动态日常、三页管理手账及生态联动。
+本版改进群聊身份与称呼、同伴返程和住所编辑，新增 AI 动态随身物件。完整记录见 [CHANGELOG.md](CHANGELOG.md)。

@@ -77,9 +77,74 @@
 
   function syncDietJournalCards() {
     sources.forEach(renderSource);
+    renderDynamicCarryItems();
+  }
+
+  function renderDynamicCarryItems() {
+    const host = document.getElementById("dynamicCarryArea");
+    if (!host) return;
+    host.replaceChildren();
+    const items = Array.isArray(worldState?.dynamic_carry_items) ? worldState.dynamic_carry_items : [];
+    const heading = document.createElement("div");
+    heading.className = "dynamic-carry-heading";
+    heading.textContent = "近期获赠 / 购入（动态物件）";
+    host.append(heading);
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "dynamic-carry-empty";
+      empty.textContent = "暂无近期获赠或购入的物件";
+      host.append(empty);
+      return;
+    }
+    const today = String(worldState?.date || "");
+    items.forEach(item => {
+      const row = document.createElement("div");
+      row.className = "dynamic-carry-row";
+      const badge = document.createElement("span");
+      badge.className = "dynamic-carry-badge";
+      badge.textContent = item.source_type === "gift" ? "🎁 获赠" : "🛍️ 购入";
+      const detail = document.createElement("span");
+      detail.className = "dynamic-carry-detail";
+      const remaining = Math.max(0, Math.ceil((Date.parse(`${item.expires_on}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000));
+      const lifetime = Number.isFinite(remaining) ? `剩余 ${remaining} 天` : "有效期未知";
+      detail.textContent = `${item.name} · ${item.source_type === "gift" ? `${item.source_from}赠送` : `在${item.source_from}购入`} · ${lifetime}`;
+      const promote = document.createElement("button");
+      promote.type = "button";
+      promote.className = "diet-soft-button";
+      promote.textContent = "转入常备";
+      promote.addEventListener("click", () => mutateDynamicCarryItem(item.id, "promote", row));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "diet-remove";
+      remove.textContent = "移除";
+      remove.setAttribute("aria-label", `移除${item.name}`);
+      remove.addEventListener("click", () => mutateDynamicCarryItem(item.id, "remove", row));
+      row.append(badge, detail, promote, remove);
+      host.append(row);
+    });
+  }
+
+  async function mutateDynamicCarryItem(id, action, row) {
+    const buttons = row.querySelectorAll("button");
+    if (buttons[0]?.disabled) return;
+    buttons.forEach(button => { button.disabled = true; });
+    try {
+      const item = worldState?.dynamic_carry_items?.find(entry => entry.id === id);
+      if (!item) return;
+      const body = { id, action };
+      if (action === "promote") body.expected_pack_version = editorBasePackVersion;
+      const result = await apiCall("POST", "action/dynamic_carry", body);
+      applyDynamicCarryResult(extractPayload(result) || result, item?.name);
+      if (action === "remove") renderDynamicCarryItems();
+    } catch (error) {
+      showToast(error.message || "动态物件操作失败", "err");
+    } finally {
+      buttons.forEach(button => { button.disabled = false; });
+    }
   }
 
   window.syncDietJournalCards = syncDietJournalCards;
+  window.renderDynamicCarryItems = renderDynamicCarryItems;
 
   function mount() {
     sources.forEach(id => {

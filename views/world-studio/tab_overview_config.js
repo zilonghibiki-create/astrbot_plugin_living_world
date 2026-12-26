@@ -887,10 +887,20 @@ function renderOverview() {
         img.style.display = "";
         if (silSvg) silSvg.style.display = "none";
       };
-      img.onerror = () => { img.remove(); };
+      img.onerror = () => {
+        if (img.src && studioAssetResolved.get(ref) === img.src) {
+          studioAssetResolved.delete(ref);
+          studioAssetCache.delete(ref);
+          URL.revokeObjectURL(img.src);
+        }
+        img.remove();
+      };
       pStage.appendChild(img);
       img.dataset.assetRef = ref;
-      studioImageSrc(ref).then(src => { if (src && img.isConnected) img.src = src; });
+      studioImageSrc(ref).then(src => {
+        if (src && img.parentNode === pStage) img.src = src;
+        else img.remove();
+      }).catch(() => img.remove());
     } else if (!ref) {
       if (oldImg) oldImg.remove();
       if (silSvg) silSvg.style.display = "";

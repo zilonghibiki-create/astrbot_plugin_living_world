@@ -316,8 +316,10 @@ input[type="range"]::-webkit-slider-thumb {
   position: absolute;
   z-index: 30;
   top: calc(100% + 8px);
-  right: 0;
-  width: min(680px, calc(100vw - 40px));
+  left: 0;
+  right: auto;
+  box-sizing: border-box;
+  width: min(680px, 100%, calc(100vw - 16px));
   padding: 12px;
   border: 1px solid var(--studio-border);
   border-radius: 14px;
@@ -401,7 +403,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 @media (max-width: 860px) {
   .lw-canvas-header h3 { align-items: flex-start; flex-direction: column; }
-  .lw-canvas-fold[open] > .toolbar { position: static; width: auto; margin-top: 8px; }
+  .lw-canvas-fold[open] > .toolbar { position: static; margin-top: 8px; }
   .lw-map-toolbar > .toolbar { border-radius: 16px; }
 }
 
@@ -1473,6 +1475,8 @@ span[data-lw-icon] { display: inline-flex; width: 15px; height: 15px; align-item
 }
 .lw-tab-residence .lw-canvas-header {
   position: relative;
+  z-index: 2;
+  overflow: visible;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1492,7 +1496,8 @@ span[data-lw-icon] { display: inline-flex; width: 15px; height: 15px; align-item
 .lw-tab-residence .lw-canvas-header > .hint {
   display: none;
 }
-.lw-tab-residence .lw-canvas-fold { position: relative; }
+.lw-tab-residence .lw-canvas-fold { min-width: 0; width: 100%; overflow: visible; }
+.lw-tab-residence .lw-canvas-fold .toolbar :is(label, select, button) { min-width: 0; max-width: 100%; }
 .lw-tab-residence .lw-canvas-fold > summary {
   border-color: var(--lw-border);
   background: var(--lw-surface-soft);
@@ -1717,6 +1722,17 @@ span[data-lw-icon] { display: inline-flex; width: 15px; height: 15px; align-item
 .lw-tab-diet .diet-remove { flex: 0 0 auto; min-height: 22px; padding: 0 4px; border: 0; background: transparent; color: var(--studio-muted); font-size: 17px; line-height: 1; opacity: .55; }
 .lw-tab-diet .diet-chip .diet-remove { margin-inline-end: -5px; }
 .lw-tab-diet .diet-remove:hover { color: var(--studio-danger); opacity: 1; }
+.lw-tab-diet .dynamic-carry-area {
+  display: grid; gap: 5px; margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--studio-border);
+  max-height: 132px; overflow-y: auto; scrollbar-width: thin; flex-shrink: 0;
+}
+.lw-tab-diet .dynamic-carry-heading { color: var(--studio-text); font-size: 11px; font-weight: 650; }
+.lw-tab-diet .dynamic-carry-empty { color: var(--studio-muted); font-size: 11px; }
+.lw-tab-diet .dynamic-carry-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 4px 0; border-bottom: 1px solid var(--studio-border); }
+.lw-tab-diet .dynamic-carry-badge { flex: 0 0 auto; padding: 2px 6px; border-radius: 999px; background: var(--studio-accent-soft); color: var(--studio-accent); font-size: 10px; }
+.lw-tab-diet .dynamic-carry-detail { flex: 1; min-width: 0; color: var(--studio-muted); font-size: 11px; overflow-wrap: anywhere; }
+.lw-tab-diet .dynamic-carry-row .diet-soft-button { min-height: 24px; padding: 2px 7px; }
+.lw-tab-diet .dynamic-carry-row .diet-remove { font-size: 11px; }
 .lw-tab-diet .diet-inline-add { display: flex; gap: 7px; margin-top: auto; padding-top: 8px; border-top: 1px dashed var(--studio-border); }
 .lw-tab-diet .diet-inline-add input { flex: 1; min-width: 0; min-height: 32px; padding: 5px 9px; font-size: 12px; }
 .lw-tab-diet button.diet-soft-button { min-height: 32px; padding: 5px 10px; border: 1px solid color-mix(in srgb, var(--lw-accent) 28%, var(--lw-border)); border-radius: 10px; background: var(--lw-accent-soft); color: var(--lw-accent-ink); font-size: 12px; white-space: nowrap; }
@@ -1763,29 +1779,35 @@ span[data-lw-icon] { display: inline-flex; width: 15px; height: 15px; align-item
   .lw-tab-diet :is(.diet-outfit-row, .diet-chip, .diet-check-row):not(:hover, :focus-within) .diet-remove,
   .lw-tab-diet :is(#t3WeatherList, #festList) .list-item:not(:hover, :focus-within) button.danger { opacity: 0; }
 }
+.lw-tab-diet .diet-weather-card,
+.lw-tab-diet .diet-festival-card { display: flex; flex-direction: column; min-height: 0; }
 .lw-tab-diet .diet-stretch { flex: 1; min-height: 320px; }
-.lw-tab-diet .diet-festival-card { min-height: 500px; }
+.lw-tab-diet .diet-festival-card { flex: 1; }
 .lw-tab-diet .diet-weather-card .list-resize-bar,
 .lw-tab-diet .diet-festival-card .list-resize-bar { display: none; }
 .lw-tab-diet .diet-weather-card .resizable-list-wrap,
 .lw-tab-diet .diet-festival-card .resizable-list-wrap { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .lw-tab-diet #t3WeatherList,
 .lw-tab-diet #festList {
-  flex: 1; min-height: 0; overflow-y: auto; height: 0 !important; scrollbar-width: thin;
+  /* 拖拽脚本同时写入两种内联高度；这里由卡片分配滚动区。 */
+  flex: 1 1 0; min-height: 0; overflow-y: auto; scrollbar-width: thin;
+  height: auto !important; max-height: none !important;
   border: 0; padding: 0; background: var(--lw-surface); resize: none;
 }
 @media (min-width: 1180px) {
   .lw-tab-diet .diet-climate-grid { grid-template-columns: 1fr 1fr 1.05fr; align-items: stretch; grid-auto-rows: clamp(740px, 88vh, 960px); }
   .lw-tab-diet .diet-column { min-height: 0; }
   .lw-tab-diet .diet-column > :first-child { flex: 0 0 44%; min-height: 0; }
+  .lw-tab-diet .diet-column-middle > .diet-source-card { flex-basis: 42%; }
+  .lw-tab-diet .dynamic-carry-area { max-height: min(30%, 110px); }
   .lw-tab-diet .diet-entries { max-height: none; }
   .lw-tab-diet .diet-text-view { flex: 1; min-height: 0; overflow: auto; }
   .lw-tab-diet .diet-text-view textarea { height: calc(100% - 30px); min-height: 120px; }
   .lw-tab-diet .diet-festival-card { min-height: 0; }
 }
 @media (max-width: 1179px) {
-  .lw-tab-diet .diet-weather-card .resizable-list-wrap { flex-basis: 240px; }
-  .lw-tab-diet .diet-festival-card .resizable-list-wrap { flex-basis: 320px; }
+  .lw-tab-diet .diet-weather-card .resizable-list-wrap,
+  .lw-tab-diet .diet-festival-card .resizable-list-wrap { flex: 0 1 min(42vh, 360px); min-height: 220px; }
 }
 @media (min-width: 760px) and (max-width: 1179px) {
   .lw-tab-diet .diet-climate-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1796,6 +1818,7 @@ span[data-lw-icon] { display: inline-flex; width: 15px; height: 15px; align-item
   .lw-tab-diet .diet-head-actions { width: 100%; justify-content: space-between; flex-wrap: wrap; }
 }
 @media (max-width: 759px) {
+  .lw-tab-diet .dynamic-carry-row { flex-wrap: wrap; }
   .lw-tab-diet .diet-climate-grid { grid-template-columns: minmax(0, 1fr); }
   .lw-tab-diet .diet-head-main { align-items: flex-start; flex-direction: column; }
   .lw-tab-diet .diet-card { padding: 14px; }
@@ -2455,9 +2478,21 @@ span[data-lw-icon] { display: inline-flex; width: 15px; height: 15px; align-item
 #cityMapSvg .studio-image-badge > circle[fill="none"] { stroke: white; stroke-opacity: 1; stroke-width: 1.8; }
 #cityMapSvg .studio-people-count { fill: #244666; stroke-width: 1.25; }
 #cityMapSvg .studio-people-count-text { font-size: 9px; font-weight: 800; }
+#fePeopleMotion[hidden] { display: none !important; }
+#fePeopleMotion[aria-pressed="true"] { color: var(--primary); background: var(--primary-soft); }
+@keyframes fe-chibi-breathe {
+  to { transform: translateY(-.35px) scale(.993, 1.018); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #feSvg [data-floor-person] .fe-chibi {
+    transform-box: fill-box;
+    transform-origin: center bottom;
+    animation: fe-chibi-breathe 2s ease-in-out infinite alternate;
+  }
+  #feSvg [data-floor-person]:nth-child(even) .fe-chibi { animation-delay: -1.4s; }
+}
 #feSvg [data-floor-person] { transform-box: fill-box; transform-origin: center; }
 #feSvg [data-floor-person]:is(:hover, :focus-visible) { transform: scale(1.07); }
-#feSvg [data-floor-person]:is(:hover, :focus-visible) > circle:last-child { stroke: #ffebad; }
 @media (prefers-reduced-motion: no-preference) {
   #feSvg [data-floor-person] { transition: transform .13s ease-out; }
 }

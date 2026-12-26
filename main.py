@@ -29,6 +29,7 @@ for _mod in ("astrbot.api.star", "astrbot.core.star.star_tools"):
 from .companion_snapshot_store import CompanionSnapshotStore
 from .daily_context_contract import API_FAMILY, API_VERSION, SCHEMA_VERSION, _hash, persona_scope_hash, validate_companion_context
 from .engine import LivingWorldEngine, clean_ai_city_choice
+from .group_alias import MessageAuthors
 from .schedule_ai_service import ScheduleAIService
 from .service import OpenWorldBridge
 
@@ -78,6 +79,7 @@ class LivingWorldPlugin(Star):
         super().__init__(context)
         self.config = config
         self.data_dir = _resolve_data_dir()
+        self._message_authors = MessageAuthors()
         self.engine = LivingWorldEngine(
             config=config,
             data_dir=self.data_dir,
@@ -303,6 +305,9 @@ class LivingWorldPlugin(Star):
                     bound_user = old_targets[0]
                 if bound_user:
                     self._companion_primary_user_id = str(bound_user).strip()
+            companion_primary = getattr(self, "_companion_primary_user_id", "")
+            if not self.engine._cfg("general", "primary_user_id", "") and companion_primary:
+                self.engine._runtime_primary_user_id = companion_primary
             if api is None or any("unifiedcompanionextensionapi" in value.casefold() for value in api_names):
                 primary_user = install_settings.get("primary_user") if isinstance(install_settings, dict) else getattr(install_settings, "primary_user", None)
                 if any("unifiedcompanionextensionapi" in value.casefold() for value in (*instance_names, *api_names)) or primary_user is not None:
@@ -1062,9 +1067,36 @@ class LivingWorldPlugin(Star):
                 logger.debug(f"[astrbot_plugin_living_world] AI 自主选站第 {attempt + 1} 次尝试失败：{e}")
                 retry_note = ""
 
+    async def _observe_group_message(self, event: AstrMessageEvent):
+        try:
+            if not self.engine.enabled:
+                return
+            gid = await _event_str(event, "get_group_id")
+            if not gid:
+                return
+            uid = await _event_str(event, "get_sender_id")
+            incoming = getattr(event, "message_obj", None)
+            raw = getattr(incoming, "raw_message", None)
+            raw = raw if isinstance(raw, dict) else {}
+            mid = str(getattr(incoming, "message_id", None) or raw.get("message_id") or "").strip()
+            self._message_authors.remember(gid, mid, uid)
+            parts = getattr(incoming, "message", None) or raw.get("message")
+            if isinstance(parts, (list, tuple)):
+                bot = str(getattr(incoming, "self_id", None) or raw.get("self_id") or "").strip()
+                self.engine.observe_group_alias(gid, uid, bot, mid, self._message_authors.resolve(gid, parts))
+        except Exception:
+            logger.warning("[living_world] 被动群聊称呼观察失败，已跳过本条学习。")
+
+    if hasattr(filter, "event_message_type") and hasattr(filter, "EventMessageType"):
+        @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=205000)
+        async def on_group_message(self, event: AstrMessageEvent):
+            await self._observe_group_message(event)
+    else:
+        on_group_message = _observe_group_message
+
     # ================= 核心 LLM 请求钩子 =================
 
-    @filter.on_llm_request(desc="模型请求前刷新今日生态，并按会话范围注入动态世界背景、匹配的世界书和场景语气。")
+    @filter.on_llm_request(priority=-261000, desc="模型请求前刷新今日生态，并按会话范围注入动态世界背景、匹配的世界书和场景语气。")
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         try:
             if not self.engine.enabled:
@@ -1075,12 +1107,21 @@ class LivingWorldPlugin(Star):
                 self._last_umo = umo
             if msg:
                 self._last_recent_msg = msg[:120]
-            uid = str(event.get_sender_id() or "")
-            gid = str(event.get_group_id() or "")
+            uid = str(event.get_sender_id() or "").strip()
+            gid = str(event.get_group_id() or "").strip()
             is_group = bool(gid)
             incoming = getattr(event, "message_obj", None)
             raw = getattr(incoming, "raw_message", None)
             raw = raw if isinstance(raw, dict) else {}
+            if is_group:
+                parts = getattr(incoming, "message", None) or raw.get("message")
+                if isinstance(parts, (list, tuple)):
+                    bot = str(getattr(incoming, "self_id", None) or raw.get("self_id") or "").strip()
+                    mid = str(getattr(incoming, "message_id", None) or raw.get("message_id") or "").strip()
+                    try:
+                        self.engine.observe_group_alias(gid, uid, bot, mid, parts)
+                    except Exception:
+                        logger.warning("[living_world] 群聊称呼观察失败，已跳过本条学习。")
             sender = raw.get("sender")
             sender = sender if isinstance(sender, dict) else {}
             member = getattr(incoming, "sender", None)
@@ -1117,6 +1158,8 @@ class LivingWorldPlugin(Star):
             if not nickname and is_group:
                 peer = (self.companion_relationship_data(user_id=uid) or {}).get(uid, {})
                 nickname = peer.get("last_nickname", "")
+            preferred_address_locked = bool(getattr(req, "_private_companion_preferred_address_locked", False))
+            preferred_address = "" if is_group and not preferred_address_locked else str(getattr(req, "_private_companion_preferred_address", "") or "").strip()
             append_text = self.engine.process_llm_request(
                 session_id=umo,
                 user_id=uid,
@@ -1129,6 +1172,8 @@ class LivingWorldPlugin(Star):
                 nickname=nickname,
                 group_name=group_name,
                 companion_linked=self.companion_relationship_linked(),
+                preferred_address=preferred_address,
+                preferred_address_locked=preferred_address_locked,
             )
             if memory_suggestions:
                 suggestion_lines = "\n".join(

@@ -888,6 +888,19 @@ async function apiCall(method, endpoint, body = null) {
   return { ok: true, ...res };
 }
 
+function applyDynamicCarryResult(payload, promotedName) {
+  worldState.dynamic_carry_items = payload.dynamic_carry_items;
+  worldState.carry_item = payload.carry_item || "";
+  if (!Array.isArray(payload.carry_items)) return;
+  const pool = packDirty ? [...pack.world_config.carry_items] : [...payload.carry_items];
+  if (payload.carry_items.includes(promotedName) && !pool.includes(promotedName)) pool.push(promotedName);
+  pack.world_config.carry_items = pool;
+  editorBasePackVersion = payload.pack_version;
+  document.getElementById("carryArea").value = pool.join("\n");
+  window.syncDietJournalCards?.();
+  renderEcologyCounts();
+}
+
 function extractPayload(res) {
   if (!isPlainObj(res)) return null;
   if (isPlainObj(res.payload)) return res.payload;
@@ -939,6 +952,7 @@ function applyBootstrapPayload(payload, { syncPack = false, resetFormsOnSync = f
   if (!isPlainObj(payload)) return;
   if (applyLiveState) {
     worldState = isPlainObj(payload.world_state) ? payload.world_state : {};
+    window.renderDynamicCarryItems?.();
     if (isPlainObj(payload.dynamic_state)) dynamicState = payload.dynamic_state;
     if (isPlainObj(payload.wizard_catalog)) wizardCatalog = payload.wizard_catalog;
     if (typeof payload.away_verb === "string" && payload.away_verb) awayVerb = payload.away_verb;
@@ -1466,7 +1480,10 @@ function studioImageSrc(ref) {
       const url = URL.createObjectURL(new Blob([bytes], { type: media }));
       studioAssetResolved.set(ref, url);
       return url;
-    }).catch(() => "");
+    }).catch(() => "").then(src => {
+      if (!src) studioAssetCache.delete(ref);
+      return src;
+    });
     studioAssetCache.set(ref, pending);
   }
   return studioAssetCache.get(ref);
@@ -1828,7 +1845,7 @@ async function openStudioAssetDialog(residenceOnly) {
         } else {
           const blob = await prepareStudioImage(file, !online && index === 2 ? 320 : undefined);
           if (online) {
-            const kind = ["portrait", "avatar", "icon"][index];
+            const kind = ["portrait", "avatar", "icon", "chibi"][index];
             const ref = await uploadStudioImage(blob, kind, ({ phase, percent }) => {
               if (progressBar) {
                 progressBar.hidden = false;
@@ -1971,22 +1988,8 @@ function drawFloorPerson(svg, x, y, radius, person, onOpen) {
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpen(); }
   };
   add("title", {}).textContent = person.name;
-  const rim = Math.min(1.65, radius * .16);
-  add("circle", { cx: x, cy: y + rim, r: radius + rim * .55, fill: "#12243b", opacity: .28, "pointer-events": "none" });
-  if (person.lead) add("circle", { cx: x, cy: y, r: radius + rim, fill: "none",
-    stroke: "var(--primary)", "stroke-width": rim, "pointer-events": "none" });
-  add("circle", { cx: x, cy: y, r: radius, fill: person.lead ? "#315f91" : "#43566b" });
-  add("text", { x, y, "dominant-baseline": "central", "text-anchor": "middle",
-    fill: "#fff", "font-size": radius * 1.05 }).textContent = Array.from(person.name || "TA")[0];
-  if (person.ref) {
-    const image = add("image", { x: x - radius, y: y - radius,
-      width: radius * 2, height: radius * 2, preserveAspectRatio: "xMidYMid slice",
-      style: "clip-path:circle(50%)" });
-    image.onerror = () => image.remove();
-    studioImageSrc(person.ref).then(src => { if (src) image.setAttribute("href", src); });
-  }
-  add("circle", { cx: x, cy: y, r: radius, fill: "none",
-    stroke: "#fff", "stroke-width": rim });
+  add("rect", { x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius, fill: "transparent" });
+  drawIndoorPerson(layer, x, y, radius * .8, person, onOpen, 0, true);
   svg.appendChild(layer);
 }
 
@@ -2123,7 +2126,8 @@ function drawIndoorPerson(parent, x, y, radius, row, onOpen, extra = 0, compact 
     for (const [attr, value] of Object.entries(attrs)) node.setAttribute(attr, value);
     return node;
   };
-  const group = make("g", { class: "studio-people-button", transform: `translate(${x},${y})`, style: "pointer-events:auto;cursor:pointer", role: "button", tabindex: 0, "aria-label": row.name });
+  const group = make("g", compact ? { transform: `translate(${x},${y})`, "pointer-events": "none" } :
+    { class: "studio-people-button", transform: `translate(${x},${y})`, style: "pointer-events:auto;cursor:pointer", role: "button", tabindex: 0, "aria-label": row.name });
   parent.append(group);
   const tip = make("title", {}); tip.textContent = `${row.name} · ${row.status || ""}`; group.append(tip);
   const visual = make("g", {}); group.append(visual);
@@ -2131,14 +2135,45 @@ function drawIndoorPerson(parent, x, y, radius, row, onOpen, extra = 0, compact 
   const refs = [[profile.chibi_ref, "chibi"], [profile.portrait_ref, "portrait"], [avatarOnlyRef, "avatar"]].filter(([ref]) => ref);
   const render = async index => {
     visual.replaceChildren();
+    visual.removeAttribute("transform");
     if (index >= refs.length) {
       const badgeW = compact ? radius * 2.2 : Math.max(radius * 2.2, Math.min(radius * 3.8, (row.name || "?").length * 8 + 12));
       visual.append(make("rect", { x: -badgeW / 2, y: -radius * .68, width: badgeW, height: radius * 1.36, rx: radius * .68, fill: "#475569", stroke: "#e2e8f0", "stroke-width": 1.4 }));
-      const text = make("text", { y: 3.5, fill: "white", "text-anchor": "middle", "font-size": Math.max(9, radius * .72), "font-weight": 700 }); text.textContent = compact ? Array.from(row.name || "?")[0] : row.name || "?"; visual.append(text); return;
+      const text = make("text", { y: compact ? radius * .33 : 3.5, fill: "white", "text-anchor": "middle", "font-size": compact ? radius : Math.max(9, radius * .72), "font-weight": 700 }); text.textContent = compact ? Array.from(row.name || "?")[0] : row.name || "?"; visual.append(text); return;
     }
     const [ref, mode] = refs[index];
     const src = await studioImageSrc(ref).catch(() => "");
+    if (!group.isConnected) return;
     if (!src) return render(index + 1);
+    if (mode === "chibi") {
+      const foot = radius * (compact ? 1.05 : .7);
+      const base = make("g", { transform: `translate(0,${foot})`, "pointer-events": "none" });
+      const shadow = make("g", {});
+      for (const scale of [1, .78, .55]) shadow.append(make("ellipse", {
+        rx: radius * scale, ry: radius * .21 * scale, fill: "#132238", opacity: .13
+      }));
+      const image = make("image", { class: "fe-chibi", x: -radius, y: -2.2 * radius,
+        width: 2 * radius, height: 2.2 * radius, preserveAspectRatio: "xMidYMax meet" });
+      image.onerror = () => render(index + 1);
+      image.onload = () => {
+        if (!image.isConnected || compact) return;
+        const width = Math.min(96, Array.from(label.textContent).length * 10 + 10);
+        label.setAttribute("y", foot + 12);
+        label.setAttribute("fill", "white");
+        label.setAttribute("stroke", "none");
+        if (width === 96) {
+          label.setAttribute("textLength", 86);
+          label.setAttribute("lengthAdjust", "spacingAndGlyphs");
+        }
+        group.insertBefore(make("rect", { x: -width / 2, y: foot + 1, width, height: 14, rx: 7,
+          fill: "#17263e", "fill-opacity": .9, stroke: "#fff", "stroke-opacity": .85 }), label);
+        group.dispatchEvent(new CustomEvent("fe-chibi-ready", { detail: { image, shadow } }));
+      };
+      base.append(shadow, image);
+      visual.append(make("rect", { x: -radius, y: foot - 2.2 * radius, width: 2 * radius, height: 2.2 * radius, fill: "transparent" }), base);
+      image.setAttribute("href", src);
+      return;
+    }
     if (mode === "avatar") {
       const r = radius * 1.18;
       visual.append(make("circle", { r, fill: "#475569", stroke: "white", "stroke-width": 2 }));
@@ -2149,21 +2184,20 @@ function drawIndoorPerson(parent, x, y, radius, row, onOpen, extra = 0, compact 
       visual.append(image);
       return;
     }
-    visual.append(make("ellipse", { cy: radius * .72, rx: radius * (mode === "portrait" ? .82 : 1), ry: radius * .23, fill: "#334155", opacity: .28 }));
+    if (compact) visual.setAttribute("transform", `translate(0,${radius * .44}) scale(.94)`);
+    visual.append(make("ellipse", { cy: radius * .72, rx: radius * .82, ry: radius * .23, fill: "#334155", opacity: .28 }));
     if (mode === "portrait") {
       visual.append(make("rect", { x: -radius * .8, y: -radius * 1.68, width: radius * 1.6, height: radius * 2.38, rx: 4, fill: "#f8fafc", stroke: "#fff", "stroke-width": 2 }));
       visual.append(make("rect", { x: -radius * .5, y: radius * .64, width: radius * 1.0, height: radius * .14, rx: 2, fill: "#cbd5e1" }));
     }
     const image = make("image", {
-      x: -radius * (mode === "portrait" ? .74 : 1),
-      y: -radius * (mode === "portrait" ? 1.62 : 1.5),
-      width: radius * (mode === "portrait" ? 1.48 : 2),
-      height: radius * (mode === "portrait" ? 2.26 : 2.2),
-      preserveAspectRatio: mode === "portrait" ? "xMidYMid meet" : "xMidYMax meet"
+      x: -radius * .74, y: -radius * 1.62, width: radius * 1.48, height: radius * 2.26,
+      preserveAspectRatio: "xMidYMid meet"
     });
     image.onerror = () => render(index + 1); image.setAttribute("href", src); visual.append(image);
   };
   render(0);
+  if (compact) return group;
   const label = make("text", { y: radius + 9, "text-anchor": "middle", "font-size": 10, "font-weight": 700, fill: "#334155", stroke: "white", "stroke-width": 2.8, "paint-order": "stroke", "pointer-events": "none" });
   label.textContent = row.name + (extra ? ` +${extra}` : ""); if (!compact) group.append(label);
   group.onpointerdown = group.onmousedown = event => { if (event.button === 0) event.stopPropagation(); };
@@ -2195,9 +2229,7 @@ function appendStudioPersonDetail(panel, row) {
     [profile.chibi_ref, "chibi"],
     [avatarOnlyRef, "avatar"]
   ].filter(([ref]) => ref);
-  let activeKind = "";
   const applyStyle = (kind) => {
-    activeKind = kind;
     if (kind === "portrait") {
       image.style.cssText = "width:100%;max-height:440px;object-fit:contain;border-radius:10px;background:var(--card-soft);border:1px solid var(--border);";
       hintLine.hidden = true;
@@ -2215,10 +2247,8 @@ function appendStudioPersonDetail(panel, row) {
     const next = candidates.shift();
     if (!next) {
       image.remove();
-      if (!activeKind) {
-        hintLine.textContent = row.lead ? "暂未配置立绘或头像，可在主页上传" : "暂未配置立绘或头像，可在「人物与字典」上传";
-        hintLine.hidden = false;
-      }
+      hintLine.textContent = row.lead ? "暂无可用形象，可在主页上传" : "暂无可用形象，可在「人物与字典」上传";
+      hintLine.hidden = false;
       return;
     }
     const [ref, kind] = next;
@@ -2836,6 +2866,7 @@ function syncOverviewTone(field, value) {
 
 // 将原节点移入舞台，保留表单值、ID 和已注册的事件。
 function showStudioDrawer(stage, panels, title, onClose) {
+  panels = (panels || []).filter(Boolean);
   if (!stage || !panels[0]) return;
   let drawer = stage.querySelector(":scope > .studio-edit-drawer");
   if (!drawer) {

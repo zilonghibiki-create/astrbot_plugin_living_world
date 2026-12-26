@@ -1264,7 +1264,8 @@
     toolbar.querySelector("[data-studio-time]")?.addEventListener("input", event => setTimeOfDay(Number(event.target.value) / 60));
     toolbar.querySelector("[data-studio-live-time]")?.addEventListener("click", () => setTimeOfDay(null));
     toolbar.querySelectorAll("[data-studio-backdrop]").forEach((input) => {
-      const applyBackdropOption = () => {
+      let reliefDelay = 0;
+      const applyBackdropOption = (event) => {
         const key = input.dataset.studioBackdrop;
         const raw = input.value;
         if (input.tagName === "SELECT") {
@@ -1280,15 +1281,24 @@
         const val = key === "backdrop_relief_gain" ? clamp(Number(raw) || 0, 0, 2.5) : (raw === "planet" ? "planet" : "continent");
         if (window.pack?.pack_meta) {
           window.pack.pack_meta[key] = val;
-          window.markPackDirty?.();
-          window.saveOfflineWorldDraft?.();
+          if (event.type === "change") {
+            window.markPackDirty?.();
+            window.saveOfflineWorldDraft?.();
+          }
         }
         if (key === "backdrop_relief_gain") {
           const out = toolbar.querySelector("[data-studio-relief-label]");
           if (out) out.textContent = Number(val).toFixed(2);
         }
-        renderBackdropHeightPreview();
-        if (mapQuality === "3d" && typeof window.renderMap === "function") window.renderMap();
+        if (event.type === "change" && reliefDelay) return;
+        clearTimeout(reliefDelay);
+        const currentPack = window.pack;
+        reliefDelay = setTimeout(() => {
+          reliefDelay = 0;
+          if (window.pack !== currentPack) return;
+          renderBackdropHeightPreview();
+          window.renderMap?.();
+        }, 100);
       };
       input.addEventListener("input", applyBackdropOption);
       input.addEventListener("change", applyBackdropOption);

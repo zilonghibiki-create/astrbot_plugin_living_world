@@ -1137,6 +1137,7 @@
             <label for="carryArea"><span data-lw-icon="folder-open" aria-hidden="true"></span> 随身小物彩蛋 · 每行一条</label>
             <textarea id="carryArea" rows="5" oninput="syncLineList('carry_items', this.value); renderEcologyCounts()"></textarea>
           </div>
+          <div class="dynamic-carry-area" id="dynamicCarryArea" aria-live="polite"></div>
         </section>
         <section class="card diet-card diet-weather-card diet-stretch">
           <div class="diet-card-head"><h3><span data-lw-icon="cloud-sun" aria-hidden="true"></span>自定义天气管理器</h3><button type="button" class="diet-soft-button" onclick="toggleTab3WeatherAdd()">+ 新增天气</button></div>

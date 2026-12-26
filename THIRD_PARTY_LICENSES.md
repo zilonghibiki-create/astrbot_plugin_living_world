@@ -46,8 +46,10 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 
-## Kenney 3D 素材 — CC0 1.0 Universal
+## Kenney 3D 模型 — CC0 1.0 Universal
 
-`views/world-studio/vendor/models/` 随包分发的 3D 模型由 [Kenney](https://kenney.nl/) 提供，并以
+随包分发的 `views/world-studio/vendor/models/` 3D 模型由 [Kenney](https://kenney.nl/) 提供，并以
 [CC0 1.0 通用公共领域贡献声明](https://creativecommons.org/publicdomain/zero/1.0/)
 发布。CC0 不要求署名；本项目在此感谢 Kenney 分享这些素材。
+
+发布包不包含未使用的 2D 精灵素材。

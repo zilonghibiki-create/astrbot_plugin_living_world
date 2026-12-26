@@ -9,6 +9,7 @@ import heapq
 import math
 import random
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
@@ -29,7 +30,49 @@ _VALID_SERVICE_DIRS = frozenset({"both", "forward", "reverse"})
 _VALID_ROUTE_TYPES = frozenset({"land", "sea", "air"})
 _VALID_AWAY_POLICIES = frozenset({"by_character", "self_only", "all_ensemble"})
 
-# --- 在这里插入 ---
+
+def normalize_dynamic_carry_items(items: Any, today: str) -> list[dict[str, Any]]:
+    """清理动态随身物件并限制数量。
+
+    Args:
+        items: 持久化的候选物件列表。
+        today: 当前世界日期，格式为 YYYY-MM-DD。
+
+    Returns:
+        过期、重复或格式无效项已移除的最多十二件物件。
+    """
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        name = " ".join(str(item.get("name") or "").split())[:80]
+        source_type = str(item.get("source_type") or "")
+        expires_on = str(item.get("expires_on") or "")
+        if not name or source_type not in {"gift", "bought"} or not expires_on or today > expires_on:
+            continue
+        normalized = unicodedata.normalize("NFKC", name).casefold()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        try:
+            ttl_days = int(item.get("ttl_days", 7))
+        except (TypeError, ValueError):
+            ttl_days = 7
+        result.append({
+            "id": str(item.get("id") or hashlib.sha256(f"{name}|{item.get('obtained_date', '')}".encode()).hexdigest()[:16]),
+            "name": name, "source_type": source_type,
+            "source_from": " ".join(str(item.get("source_from") or "").split())[:80],
+            "location": " ".join(str(item.get("location") or "").split())[:80],
+            "obtained_date": str(item.get("obtained_date") or today),
+            "ttl_days": max(2, min(14, ttl_days)), "expires_on": expires_on,
+            "consumable": item.get("consumable") is True,
+            "note": " ".join(str(item.get("note") or "").split())[:160],
+        })
+    return result[-12:]
+
 _ROUTE_TYPE_LABELS = {
     "land": "陆路",
     "sea": "水运/海航",
@@ -636,11 +679,38 @@ def get_city_facility_status(city_obj: Mapping[str, Any] | None) -> dict[str, st
     return status
 
 
+def _city_aliases(city: Mapping[str, Any]) -> set[str]:
+    """返回城市 ID、完整名称及区域前缀归一化后的名称别名。"""
+    names = {str(city.get(field) or "").strip() for field in ("id", "city_id", "name", "short_name", "alias")}
+    names.update(name.rsplit("·", 1)[-1].strip() for name in tuple(names) if "·" in name)
+    names.discard("")
+    return names
+
+
+def _resolve_city_name(wc: Mapping[str, Any], name: str) -> str:
+    """将城市 ID、完整名或简称解析为世界配置中的规范城市名。"""
+    wanted = str(name or "").strip()
+    if not wanted:
+        return ""
+    wanted_short = wanted.rsplit("·", 1)[-1].strip()
+    cities = [c for c in wc.get("cities") or [] if isinstance(c, Mapping)]
+    exact = [c for c in cities if wanted in _city_aliases(c)]
+    matches = exact or [c for c in cities if wanted_short in _city_aliases(c)]
+    if len(matches) == 1:
+        return str(matches[0].get("name") or matches[0].get("id") or wanted).strip()
+    return wanted
+
+
 def _find_city(wc: Mapping[str, Any], name: str) -> Mapping[str, Any] | None:
-    for c in wc.get("cities") or []:
-        if isinstance(c, Mapping) and str(c.get("name") or "").strip() == name:
-            return c
-    return None
+    wanted = str(name or "").strip()
+    cities = [c for c in wc.get("cities") or [] if isinstance(c, Mapping)]
+    exact = [c for c in cities if wanted and wanted in {
+        str(c.get(field) or "").strip() for field in ("id", "city_id", "name")
+    }]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [c for c in cities if wanted and wanted in _city_aliases(c)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def find_active_disruption(wc: Mapping[str, Any], from_city: str, to_city: str) -> dict[str, Any] | None:
@@ -648,7 +718,9 @@ def find_active_disruption(wc: Mapping[str, Any], from_city: str, to_city: str) 
     for d in normalize_route_disruptions(wc.get("route_disruptions")):
         if not d.get("active") or d.get("remaining_days", 0) <= 0:
             continue
-        if (d["from"] == from_city and d["to"] == to_city) or (d["from"] == to_city and d["to"] == from_city):
+        df, dt = _resolve_city_name(wc, d["from"]), _resolve_city_name(wc, d["to"])
+        frm, dst = _resolve_city_name(wc, from_city), _resolve_city_name(wc, to_city)
+        if (df == frm and dt == dst) or (df == dst and dt == frm):
             return d
     return None
 
@@ -714,6 +786,8 @@ def evaluate_route_segment(
 ) -> dict[str, Any]:
     """统一判断 from_city -> to_city 的路线海陆空类型、沿途地形、封锁状态、两端设施与软偏好排序。"""
     subj = subject if subject in _VALID_SUBJECTS else "mobile_base"
+    from_city = _resolve_city_name(wc, from_city)
+    to_city = _resolve_city_name(wc, to_city)
     pref_set = {p.strip().lower() for p in (_safe_str_list(transport_preferences) + _safe_str_list(character_tags)) if p.strip()}
     orig_city = _find_city(wc, from_city)
     dest_city = _find_city(wc, to_city)
@@ -724,8 +798,8 @@ def evaluate_route_segment(
     for r in wc.get("routes") or []:
         if not isinstance(r, Mapping):
             continue
-        rf = str(r.get("from") or "").strip()
-        rt = str(r.get("to") or "").strip()
+        rf = _resolve_city_name(wc, str(r.get("from") or ""))
+        rt = _resolve_city_name(wc, str(r.get("to") or ""))
         if rf == from_city and rt == to_city:
             matched_routes.append((r, True))
         elif rf == to_city and rt == from_city:
@@ -788,13 +862,11 @@ def evaluate_route_segment(
             reasons.append("当前住所/主体类型不适用此交通方式")
         m_rt = normalize_route_type(m.get("route_type"), "land")
 
-# --- 替换下面 2 行 ---
         if not m.get("instant") and not m.get("is_default_legacy") and m_rt != r_type:
             r_lbl = _ROUTE_TYPE_LABELS.get(r_type, r_type)
             m_lbl = _ROUTE_TYPE_LABELS.get(m_rt, m_rt)
             reasons.append(f"{r_lbl}航线无法使用{m_lbl}交通方式")
 
-# --- 锚点（原文不变，紧接其后） ---
         for req_f in m.get("required_origin_facilities") or []:
             st = orig_facs.get(req_f)
             if st == "disabled":
@@ -896,7 +968,6 @@ def evaluate_route_segment(
     elif unavailable:
         summary = "不可通行：" + "；".join(dict.fromkeys(r for u in unavailable for r in u.get("reasons") or []))[:120]
 
-# --- 替换下面 2 行 ---
     else:
         summary = f"不可通行：当前没有匹配「{_ROUTE_TYPE_LABELS.get(route_type, route_type)}」的可用交通方式"
 
@@ -926,6 +997,7 @@ def find_adjacent_moves(
     transport_preferences: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """返回 from_city 所有合法且未封锁的相邻可达城市及全部可用交通方式。"""
+    from_city = _resolve_city_name(wc, from_city)
     if not from_city or not _find_city(wc, from_city):
         return []
     candidates: set[str] = set()
@@ -933,6 +1005,7 @@ def find_adjacent_moves(
         if not isinstance(r, Mapping):
             continue
         a, b = str(r.get("from") or "").strip(), str(r.get("to") or "").strip()
+        a, b = _resolve_city_name(wc, a), _resolve_city_name(wc, b)
         if a == from_city and b != from_city:
             candidates.add(b)
         elif b == from_city and a != from_city:
@@ -969,8 +1042,11 @@ def find_shortest_path(
     subject: str,
     character_tags: list[str] | None = None,
     transport_preferences: list[str] | None = None,
+    _check_disruptions: bool = True,
 ) -> dict[str, Any]:
     """按海陆空规则、软偏好与封锁自动绕行计算最短路径（Dijkstra）。"""
+    start_city = _resolve_city_name(wc, start_city)
+    target_city = _resolve_city_name(wc, target_city)
     if not start_city or not target_city:
         return {"reachable": False, "direct": False, "legs": [], "total_min_days": 0, "total_max_days": 0, "reason": "起止城市为空"}
     if start_city == target_city:
@@ -1014,11 +1090,22 @@ def find_shortest_path(
                 }
                 heapq.heappush(pq, (nc[0], nc[1], nxt, legs + [leg]))
 
-    direct_diag = evaluate_route_segment(
-        wc, start_city, target_city, subject=subject,
-        character_tags=character_tags, transport_preferences=transport_preferences,
-    )
-    reason = direct_diag["summary_reason"] if direct_diag["has_route"] else f"从【{start_city}】到【{target_city}】无合法连通路径或航线已临时封锁"
+    physical_path = {"reachable": False, "legs": []}
+    if _check_disruptions:
+        physical_wc = dict(wc)
+        physical_wc["route_disruptions"] = []
+        physical_path = find_shortest_path(
+            physical_wc, start_city, target_city, subject=subject,
+            character_tags=character_tags, transport_preferences=transport_preferences,
+            _check_disruptions=False,
+        )
+    disruptions = []
+    if physical_path["reachable"]:
+        for leg in physical_path["legs"]:
+            disruption = find_active_disruption(wc, leg["from"], leg["to"])
+            if disruption:
+                disruptions.append(str(disruption.get("reason") or "动态封锁"))
+    reason = f"可行航线均受真实封锁影响：{'；'.join(dict.fromkeys(disruptions))}" if disruptions else "地图未配置可用连通航线"
     return {"reachable": False, "direct": False, "legs": [], "total_min_days": 0, "total_max_days": 0, "reason": reason}
 
 
@@ -1196,18 +1283,20 @@ def advance_away_tracks(
     ]
     returned_today: list[str] = []
 
-    if not advance:
+    if not advance and not any(t.get("status") == "stranded" for t in tracks):
         for t in tracks:
             t["eta_date"] = _estimate_track_eta(today_date, t)
         return tracks, returned_today
 
     def _try_plan_return(tr: dict[str, Any], from_c: str) -> None:
+        from_c = _resolve_city_name(wc, from_c)
+        rendezvous = _resolve_city_name(wc, target_rendezvous)
         if not target_rendezvous:
             tr["status"] = "stranded"
             tr["transit_phase"] = "return"
             tr["reason"] = "当前未设定会合城市，原地暂歇"
             return
-        if from_c == target_rendezvous:
+        if from_c == rendezvous:
             if res_status == "docked":
                 tr["status"] = "returned"
                 tr["transit_phase"] = "return"
@@ -1223,14 +1312,41 @@ def advance_away_tracks(
                 tr["reason"] = f"已先抵达【{from_c}】，静候会合"
             return
         tags, prefs = prefs_map.get(tr["name"], ([], []))
-        path = find_shortest_path(wc, from_c, target_rendezvous, subject="character_solo", character_tags=tags, transport_preferences=prefs)
-        if not path["reachable"] or not path["legs"]:
-            tr["status"] = "stranded"
-            tr["transit_phase"] = "return"
+        path = find_shortest_path(wc, from_c, rendezvous, subject="character_solo", character_tags=tags, transport_preferences=prefs)
+        if path["reachable"] and not path["legs"]:
+            if res_status == "docked":
+                tr["status"] = "returned"
+                tr["transit_phase"] = "return"
+                tr["current_city"] = from_c
+                tr["rendezvous_city"] = rendezvous
+                tr["reason"] = f"已在【{from_c}】顺利会合回归"
+                returned_today.append(tr["name"])
+            else:
+                tr["status"] = "waiting_rendezvous"
+                tr["transit_phase"] = "return"
+                tr["current_city"] = from_c
+                tr["rendezvous_city"] = rendezvous
+                tr["reason"] = f"已先抵达【{from_c}】，静候会合"
+            return
+        if not path["reachable"]:
             tr["current_city"] = from_c
-            tr["rendezvous_city"] = target_rendezvous
-            tr["route_legs"] = []
-            tr["reason"] = f"暂留【{from_c}】：{path['reason']}"
+            tr["rendezvous_city"] = rendezvous
+            tr["transit_phase"] = "return"
+            if path["reason"].startswith("可行航线均受真实封锁影响"):
+                tr["status"] = "stranded"
+                tr["route_legs"] = []
+                tr["reason"] = f"暂留【{from_c}】：{path['reason']}"
+                return
+            tr["status"] = "in_transit"
+            tr["route_legs"] = [{"from": from_c, "to": rendezvous, "route_type": "land", "terrains": [], "speed_factor": 1.0, "days": [1, 2],
+                                 "mode_id": "independent_return", "mode_name": "自主返程",
+                                 "max_hops_per_day": 1}]
+            tr["current_leg_index"] = 0
+            tr["leg_day"] = 1
+            tr["leg_total_days"] = 1
+            tr["transport_mode_id"] = "independent_return"
+            tr["transport_mode_name"] = "自主返程"
+            tr["reason"] = f"自主返程前往【{rendezvous}】：当地无已配置航线，正在安排替代交通"
             return
         first_leg = path["legs"][0]
         d_rng = _safe_days_range(first_leg.get("days"), 1, 2)
@@ -1249,6 +1365,9 @@ def advance_away_tracks(
 
     for tr in tracks:
         st = str(tr.get("status") or "mission")
+        if not advance and st != "stranded":
+            tr["eta_date"] = _estimate_track_eta(today_date, tr)
+            continue
         cur_c = str(tr.get("current_city") or tr.get("target_city") or "")
         tr_verb = str(tr.get("away_verb") or verb)
 

@@ -425,6 +425,7 @@ function enterSelectedCityView() {
   if (!selectedCity) return showToast("请先选中一座城市。", "err");
   const cityObj = (pack.world_config.cities || []).find(c => c.name === selectedCity);
   if (!cityObj) return;
+  let guide = null, entered = false;
   try {
     syncCityGridSize(cityObj);
     selectCity(cityObj.name, true);

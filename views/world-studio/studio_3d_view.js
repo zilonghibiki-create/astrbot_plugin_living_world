@@ -621,7 +621,13 @@
     if (!terrain.polarRange) return;
     const band = Math.min(height / 2, Math.ceil(height * (terrain.polarRange * 40 + 15) / 180));
     for (const start of [0, height - band]) {
-      const image = brush.getImageData(0, start, width, band);
+      let image;
+      try {
+        image = brush.getImageData(0, start, width, band);
+      } catch (error) {
+        if (error.name === "SecurityError") return;
+        throw error;
+      }
       for (let y = 0; y < band; y++) {
         const v = (start + y + .5) / height;
         for (let x = 0; x < width; x++) {
@@ -678,8 +684,14 @@
 
   function blendAtlasSeam(brush, width, height) {
     const band = Math.max(2, Math.round(width * .024));
-    const west = brush.getImageData(0, 0, band, height);
-    const east = brush.getImageData(width - band, 0, band, height);
+    let west, east;
+    try {
+      west = brush.getImageData(0, 0, band, height);
+      east = brush.getImageData(width - band, 0, band, height);
+    } catch (error) {
+      if (error.name === "SecurityError") return;
+      throw error;
+    }
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < band; x++) {
         const alpha = (1 - smoothstep(x / (band - 1))) * .5;
@@ -1683,12 +1695,24 @@
     group.add(new T.Mesh(geometry, new T.MeshBasicMaterial({ color, side: T.DoubleSide, toneMapped: false })));
   }
 
-  function drawWorldTransport(view, { from, to, type, style, samples: routeSamples }, dims) {
+  function drawWorldTransport(view, { from, to, type, style, samples: routeSamples }, dims, wrap) {
     const group = new view.T.Group();
     (view.spin || view.stuff).add(group);
     const { color, edge } = style;
     if (type === "air" || type === "sea") {
       const samples = worldPathSamples(view, from, to, dims, type, 0, 0, routeSamples);
+      if (!view.globe && wrap && type === "sea" && Array.isArray(routeSamples)) {
+        let start = 0;
+        for (let i = 1; i < routeSamples.length; i++) {
+          const pt = routeSamples[i], prev = routeSamples[i - 1];
+          if (Math.abs(pt.x - prev.x) > dims.w / 2) {
+            worldMapLine(view, group, samples.slice(start, i), color, .15, .095);
+            start = i;
+          }
+        }
+        worldMapLine(view, group, samples.slice(start), color, .15, .095);
+        return;
+      }
       worldMapLine(view, group, samples, color, type === "sea" ? .15 : .075, type === "sea" ? .095 : .064);
       return;
     }
@@ -1750,6 +1774,16 @@
     const isPlanetCustom = Boolean(hasCustomArt && customBackdrop.mode === "full_planet");
     const customGain = customBackdrop?.reliefGain ?? 1.0;
     let flatArt = hasCustomArt ? customBackdrop.image : surface.canvas;
+    if (mode === "island" && flatArt?.width && flatArt?.height) {
+      const limit = Math.min(2048, view.renderer.capabilities.maxTextureSize);
+      const width = flatArt.naturalWidth || flatArt.width, height = flatArt.naturalHeight || flatArt.height;
+      const scale = limit / Math.max(width, height);
+      if (scale < 1) {
+        const reduced = artCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
+        reduced.getContext("2d").drawImage(flatArt, 0, 0, reduced.width, reduced.height);
+        flatArt = reduced;
+      }
+    }
     if (!globe && mode === "city" && (data.territory || hasCustomArt)) {
       const base = flatArt;
       flatArt = artCanvas(2048, Math.round(2048 * dims.h / dims.w));
@@ -1988,7 +2022,7 @@
       if (data.nodes.every(node => node.mobile)) white.dispose();
     }
     for (const route of data.routes) {
-      drawWorldTransport(view, route, dims);
+      drawWorldTransport(view, route, dims, isPlanetCustom);
     }
     for (const node of data.nodes) {
       if (node.track) drawWorldMobileTrack(view, node, dims);
@@ -2098,8 +2132,18 @@
         model.updateMatrixWorld(true);
         const replaced = new Set();
         for (const object of parcel.preview) {
-          object.visible = false;
+          group.remove(object);
           object.traverse(piece => replaced.add(piece));
+        }
+        for (const piece of replaced) {
+          for (const resource of [piece.geometry, ...[].concat(piece.material || [])]) {
+            const count = group.previewUses.get(resource);
+            if (count > 1) group.previewUses.set(resource, count - 1);
+            else if (count === 1) {
+              group.previewUses.delete(resource);
+              resource.dispose();
+            }
+          }
         }
         view.picks = view.picks.filter(object => !replaced.has(object)).concat(meshes);
         parcel.ready?.(parcel.point.y + size.y * scale);
@@ -2408,6 +2452,7 @@
     }
     const palette = [0xc6a188, 0xa2b9cd, 0xd7b879, 0xc98d88, 0xa89bca];
     data.buildings.forEach(({ b, cells, lay }, index) => {
+      if (!cells.length) return;
       const open = current => current.open(b.id);
       const label = `${b.name} ${b.type || ""}`;
       const sceneKind = /沙滩|beach/iu.test(label) ? "beach" : /栈道|boardwalk/iu.test(label) ? "walk"
@@ -2417,13 +2462,23 @@
       if (sceneKind) {
         const beforeScene = view.stuff.children.length;
         const deck = material(sceneKind === "beach" ? 0xdcc18a : /park|memorial/.test(sceneKind) ? 0x75925a : 0x9c714d);
-        const cloth = material(0xc15e49), ivory = material(0xe9dbba);
+        const cloth = ["beach", "stage", "stall", "light"].includes(sceneKind) ? material(0xc15e49) : null;
+        const ivory = ["stall", "memorial", "light"].includes(sceneKind) ? material(0xe9dbba) : null;
         for (const [x, y] of cells) {
           const p = at((x + .5) * step, (y + .5) * step, .04 * cell);
           box(cell * .98, cell * .08, cell * .98, p, deck, open);
           if (sceneKind === "walk") {
             for (const z of [-.42, .42]) box(cell, cell * .08, cell * .06, p.clone().add(new T.Vector3(0, cell * .24, z * cell)), bark, open);
-          } else if (sceneKind === "park" || sceneKind === "memorial") tree(p.clone().setY(.08 * cell), cell * .56, open);
+          } else if (sceneKind === "park" || sceneKind === "memorial") {
+            const beforeTree = view.stuff.children.length;
+            const planted = p.clone().setY(.08 * cell);
+            tree(planted, cell * .56, open);
+            if (sceneKind === "park") {
+              placeModel(view, "nature", /^tree_/u, index, { point: planted, width: cell * .68,
+                depth: cell * .68, height: cell * .74, rotation: index, name: b.name, open,
+                preview: view.stuff.children.slice(beforeTree) });
+            }
+          }
         }
         const [px, py] = cells[Math.floor(cells.length / 2)] || [lay.x, lay.y];
         const p = at((px + .5) * step, (py + .5) * step, 0);
@@ -2459,24 +2514,19 @@
         if (data.isLandmark?.(b) || sceneKind !== "walk") cityName(view, b.name, p.clone().setY(cell * (top + .16)));
         return;
       }
-      const landOnly = /公园|绿地|花园/u.test(label) && !/穹顶/u.test(label);
-      const landmark = data.isLandmark?.(b) || landOnly;
+      const landmark = data.isLandmark?.(b);
       const small = /摊|小店|书店|咖啡|诊所|公园|栈道|沙滩/u.test(label);
       const tall = !small && /市政厅|大厦|塔|中心|枢纽|服务区|广场/u.test(label);
       const commercial = !small && (tall || /商业|商店|办公|酒店|商场|餐厅|公司|市场|医院|学校|图书馆|博物馆/u.test(label));
       const before = view.stuff.children.length;
-      const height = cell * (landOnly ? 0.15 : small ? .8 : (b.is_ambient ? 0.88 : 1.7) + index % 4 * 0.24);
+      const height = cell * (small ? .8 : (b.is_ambient ? 0.88 : 1.7) + index % 4 * 0.24);
       heights.set(b.id, height);
-      const wall = material(landOnly ? 0x72a36a : profile === "glass" ? 0x4c7996 : fantasy ? [0xd6bd95, 0xb69470, 0xd9ceb6][index % 3] : palette[index % palette.length]);
+      const wall = material(profile === "glass" ? 0x4c7996 : fantasy ? [0xd6bd95, 0xb69470, 0xd9ceb6][index % 3] : palette[index % palette.length]);
       const roof = material(profile === "brick" ? 0xd64b4d : profile === "pixel" ? 0x567fad : fantasy ? 0x96583f : 0x795b68);
       const occupied = new Set(cells.map(([x, y]) => `${x},${y}`));
       for (const [x, y] of cells) {
         const p = at((x + 0.5) * step, (y + 0.5) * step, height / 2);
         box(cell * 0.97, height, cell * 0.97, p, wall, open);
-        if (landOnly) {
-          tree(p.clone().setY(height), cell * .68, open);
-          continue;
-        }
         const top = p.clone().setY(height);
         if (profile === "brick") {
           for (const a of [-0.23, 0.23]) for (const c of [-0.23, 0.23]) {
@@ -2561,13 +2611,20 @@
       }
       const ornament = fantasy && (/风车/u.test(label) ? /^windmill/u : /水车|磨坊/u.test(label) ? /^watermill/u : /喷泉/u.test(label) ? /^fountain-/u : null);
       const useShop = commercial || fantasy && !small && index % 4 === 0;
-      const category = landOnly ? "nature" : space ? "space" : ornament ? "fantasy" : useShop ? "commercial" : "suburban";
-      const pattern = landOnly ? /^tree_/u : space ? (/飞船|港|泊位/u.test(label) ? /^craft_/u
+      const category = space ? "space" : ornament ? "fantasy" : useShop ? "commercial" : "suburban";
+      const pattern = space ? (/飞船|港|泊位/u.test(label) ? /^craft_/u
         : /雷达|天线/u.test(label) ? /^satelliteDish/u : /停机坪|平台/u.test(label) ? /^platform_large/u : /^hangar_/u)
         : ornament || (useShop ? (!fantasy && tall ? /^building-skyscraper-/u : /^building-[a-n]\.glb$/u) : /^building-type-/u);
       if (pattern) placeModel(view, category, pattern, index, { point: center.clone().setY(0), width: lay.w * cell * .94,
         depth: lay.h * cell * .94, height: Math.max(cell * .9, roofPoint.y), rotation, preview, name: b.name, open, warm: fantasy && !ornament,
         ready: top => { roofPoint.y = top + cell * .16; heights.set(b.id, top); } });
+    });
+    // 在异步模型挂载前统计程序化场景的引用，共享资源仅在最后一次替换时释放。
+    const uses = view.stuff.previewUses = new WeakMap();
+    view.stuff.traverse(piece => {
+      for (const resource of [piece.geometry, ...[].concat(piece.material || [])]) {
+        if (resource) uses.set(resource, (uses.get(resource) || 0) + 1);
+      }
     });
     view.windows.push(lit, lamp);
     for (const paint of [floor, road, green, lit, marking, bark, door, lamp]) {
@@ -2682,7 +2739,7 @@
     const customBackdrop = data.scope === "world" ? getBackdropState(data) : null;
     const structure = data.scope === "world" ? [data.surface.revision, data.visual.season, data.nodes.map(({ x, y, name, capital }) => [x, y, name, capital]), data.routes, relief, data.territory?.revision, data.territory?.mode, data.territory?.regions.map(region => [region.name, region.color, region.anchor, region.labelScale]), data.backdrop?.url, data.backdrop?.mode, data.backdrop?.reliefGain, Boolean(customBackdrop?.image)]
       : [data.name, data.style, data.visual.cityEdges, data.buildings.map(({ b, lay, cells }) => [b.id, b.name, b.type, b.is_ambient, lay, cells]), data.features];
-    if (data.scope === "world") structure.push(window.pack?.pack_meta?.polar_ice_range ?? .4);
+    if (data.scope === "world") structure.push(Boolean(customBackdrop?.field), window.pack?.pack_meta?.polar_ice_range ?? .4);
     const identity = JSON.stringify([data.scope, data.name, data.mode, data.visual.theme, data.dims, data.scope === "world" && data.mode === "city" && relief]);
     const signature = JSON.stringify([identity, structure]);
     if (signature !== view.signature) {

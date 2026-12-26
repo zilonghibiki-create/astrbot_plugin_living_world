@@ -2546,6 +2546,7 @@
     gEn.appendChild(lbl);
 
     gEn.dataset.floorPortal = "entrance";
+    if (en.id) gEn.dataset.portalId = en.id;
     gEn.onpointerdown = (ev) => {
       if (ev.button !== 0 || state.relayoutPreview) return;
       ev.stopPropagation();
@@ -3035,7 +3036,11 @@
     renderAll();
   }
 
+  let peopleMotion = null;
+  let motionEnabled = !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
   function renderSvg() {
+    peopleMotion?.dispose();
     redrawFloorLabels = undefined;
     const svg = el("feSvg");
     if (!svg) return;
@@ -3746,6 +3751,128 @@
     );
   }
 
+  // 只在选点时检查路径。每段的扫掠矩形必须完全落在净空格中，斜线也不能切过墙角。
+  function roomMotion(svg, cells, blocked, furniture) {
+    const open = new Set();
+    for (const [x, y] of cells) {
+      const id = `${x},${y}`;
+      if (!blocked.has(id) && !furniture.some(f => x >= f.x && x < f.x + f.ew && y >= f.y && y < f.y + f.eh)) open.add(id);
+    }
+    const actors = [];
+    const events = new AbortController();
+    const options = { signal: events.signal };
+    let frame = null, last = null;
+    const idle = () => 3 + Math.random() * 4.5;
+
+    function clear(x, y, r, dx = 0, dy = 0) {
+      const left = Math.floor((x + Math.min(0, dx) - r - 2) / CELL);
+      const right = Math.floor((x + Math.max(0, dx) + r + 2) / CELL);
+      const top = Math.floor((y + Math.min(0, dy) - 1.5 * r - 12) / CELL);
+      const bottom = Math.floor((y + Math.max(0, dy) + .9 * r + 2) / CELL);
+      for (let i = left; i <= right; i++) for (let j = top; j <= bottom; j++) {
+        if (!open.has(`${i},${j}`)) return false;
+      }
+      return true;
+    }
+
+    function chooseWalk(a) {
+      a.wait = idle();
+      if (!clear(a.x, a.y, a.r)) return;
+      for (let attempt = 0; attempt < 28; attempt++) {
+        const angle = Math.random() * Math.PI * 2;
+        const distance = CELL * (.65 + Math.random() * 3.5);
+        const dx = distance * Math.cos(angle), dy = distance * Math.sin(angle);
+        const steps = Math.ceil(distance / (CELL / 5));
+        const sx = dx / steps, sy = dy / steps;
+        let safe = true;
+        for (let i = 0; i < steps && safe; i++) {
+          const x = a.x + sx * i, y = a.y + sy * i;
+          safe = clear(x, y, a.r, sx, sy) && !actors.some(b => b !== a &&
+            (Math.hypot(x + sx - b.x, y + sy - b.y) < a.r + b.r + 4 ||
+             Math.hypot(x + sx - b.tx, y + sy - b.ty) < a.r + b.r + 4));
+        }
+        if (!safe) continue;
+        a.tx = a.x + dx;
+        a.ty = a.y + dy;
+        a.face = dx < 0 ? -1 : 1;
+        return;
+      }
+    }
+
+    function tick(now) {
+      frame = null;
+      if (!svg.isConnected || !state.inRoomInterior || !svg.getClientRects().length) return dispose();
+      const dt = last === null ? 0 : Math.min(.05, (now - last) / 1000);
+      last = now;
+      if (!state.drag && !state.pan && !state.selectedFurnId && !state.selectedPortal && !state.drawCorridorMode) {
+        for (const a of actors) {
+          if (!a.image) continue;
+          const dx = a.tx - a.x, dy = a.ty - a.y;
+          const distance = Math.hypot(dx, dy);
+          if (distance) {
+            const step = dt * CELL * .58;
+            a.x = step >= distance ? a.tx : a.x + dx * step / distance;
+            a.y = step >= distance ? a.ty : a.y + dy * step / distance;
+            a.group.setAttribute("transform", `translate(${a.x},${a.y}) scale(${a.scale})`);
+          } else if (!a.group.matches(":hover") && (a.wait -= dt) <= 0) chooseWalk(a);
+          a.time += dt;
+          const breath = Math.sin(a.time * 2.15);
+          const stride = distance ? Math.sin(a.time * 10) : 0;
+          const jump = a.jump > 0 ? a.height * Math.sin(Math.PI * a.jump / .36) : 0;
+          a.jump = Math.max(0, a.jump - dt);
+          const lift = jump + (distance ? 2.6 * Math.abs(stride) : .8 * (1 + breath));
+          a.image.setAttribute("transform", `translate(0,${-lift}) rotate(${stride * 4}) scale(${a.face * (1 - breath * .009)},${1 + breath * .016})`);
+          a.shadow.setAttribute("transform", `scale(${1 - lift * .026})`);
+        }
+      }
+      frame = requestAnimationFrame(tick);
+    }
+
+    function sync() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = last = null;
+      if (motionEnabled && !document.hidden && actors.some(a => a.image)) frame = requestAnimationFrame(tick);
+    }
+    function dispose() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+      events.abort();
+      actors.length = 0;
+      peopleMotion = null;
+    }
+    document.addEventListener("visibilitychange", sync, options);
+    return { sync, dispose, track(group, x, y, r, homeX, homeY) {
+      const a = { group, x, y, tx: x, ty: y, r, face: 1, time: Math.random() * 3, wait: idle(), jump: 0 };
+      actors.push(a);
+      group.addEventListener("fe-chibi-ready", event => {
+        Object.assign(a, event.detail);
+        // 优先保留语义站位；空间不足时就近找净空，再缩小到单格内。
+        const candidates = [[homeX, homeY], ...cells.map(([i, j]) => [(i + .5) * CELL, (j + .5) * CELL])];
+        candidates.sort(([x1, y1], [x2, y2]) => Math.hypot(x1 - homeX, y1 - homeY) - Math.hypot(x2 - homeX, y2 - homeY));
+        a.scale = 1;
+        for (let size = Math.min(r, CELL); size >= Math.min(r, 9); size = Math.max(9, size * .8)) {
+          const place = candidates.find(([cx, cy]) => clear(cx, cy + size * .3, size) &&
+            !actors.some(b => b !== a && Math.hypot(cx - b.tx, cy + size * .3 - b.ty) < size + b.r + 2));
+          if (place) {
+            a.r = size;
+            a.scale = size / r;
+            a.tx = a.x = place[0];
+            a.ty = a.y = place[1] + size * .3;
+            break;
+          }
+          if (size <= 9) break;
+        }
+        group.setAttribute("transform", `translate(${a.x},${a.y}) scale(${a.scale})`);
+        const bounce = height => {
+          if (motionEnabled) { a.jump = .36; a.height = height; }
+        };
+        group.addEventListener("mouseenter", () => bounce(4), options);
+        group.addEventListener("click", () => bounce(9), options);
+        sync();
+      }, options);
+    } };
+  }
+
   function renderRoomInteriorSvg(svg, room) {
     if (!room) return;
     const { floor } = getFloorsAndRooms();
@@ -3924,14 +4051,16 @@
         }
         const positions = window.LivingWorldRooms.interiorPositions(paintedCells, blocked, furniture, presentPeople, pos?.placementStamp || "", room.name);
         const peopleLayer = svgEl("g", { class: "fe-interior-people", "pointer-events": "none" });
+        if (svg.getClientRects().length) peopleMotion = roomMotion(svg, paintedCells, blocked, furniture);
         positions.sort((a, b) => a.y + a.offsetY - b.y - b.offsetY);
         positions.forEach(({ x, y, offsetX, offsetY, divisions, person }) => {
           const radius = Math.min(state.roomVb.h * .20 / 2.2, rc * CELL / 5) / divisions;
           const px = Math.max(radius * 1.9, Math.min(rc * CELL - radius * 1.9, (x + offsetX) * CELL));
           const py = Math.max(radius * 1.7, Math.min(rr * CELL - radius - 12, (y + offsetY) * CELL));
-          window.drawIndoorPerson(peopleLayer, px, py, radius, person, () => {
+          const group = window.drawIndoorPerson(peopleLayer, px, py, radius, person, () => {
             window.showStudioPersonDetail(svg, { ...person, spot: room.name, floor: room.floor_id });
           });
+          peopleMotion?.track(group, px, py, radius, (x + offsetX) * CELL, (y + offsetY) * CELL);
         });
         svg.appendChild(peopleLayer);
       }
@@ -4481,7 +4610,7 @@
         return;
       }
       if (g.moved) { lastClick = null; return; }
-      if (g.openPerson) { lastClick = null; g.openPerson(); return; }
+      if (g.openPerson) { lastClick = null; suppressClick = true; g.openPerson(); return; }
       const doubleClick = g.roomId && lastClick?.id === g.roomId && ev.timeStamp - lastClick.time < 450
         && Math.hypot(ev.clientX - lastClick.x, ev.clientY - lastClick.y) < 8;
       state.selectedRoomId = g.roomId;
@@ -4498,6 +4627,7 @@
     };
     svg.addEventListener("pointerup", finish, true);
     svg.addEventListener("pointercancel", finish, true);
+    svg.addEventListener("lostpointercapture", finish, true);
     svg.addEventListener("click", ev => {
       if (suppressClick) { suppressClick = false; ev.stopImmediatePropagation(); }
     }, true);
@@ -4516,6 +4646,7 @@
   }
 
   function renderAll() {
+    peopleMotion?.dispose();
     const hostId = state.mode === "building" ? "buildingFloorEditorHost" : "baseFloorEditorHost";
     const host = el(hostId);
     if (!host) return;
@@ -4559,6 +4690,18 @@
     el("feViewportTools")?.classList.toggle("fe-interior-tools", state.inRoomInterior);
     const back = el("feRoomBack");
     if (back) back.hidden = !state.inRoomInterior;
+    const motion = el("fePeopleMotion");
+    motion.hidden = !state.inRoomInterior;
+    const updateMotion = () => {
+      motion.textContent = `小人走动：${motionEnabled ? "开" : "关"}`;
+      motion.setAttribute("aria-pressed", String(motionEnabled));
+    };
+    updateMotion();
+    motion.onclick = () => {
+      motionEnabled = !motionEnabled;
+      updateMotion();
+      peopleMotion?.sync();
+    };
     renderLayoutInspector(floor, rooms);
 
     const alertEl = el("feRuleAlerts");
@@ -4807,6 +4950,7 @@
             <label class="studio-people-toggle"><input type="checkbox" id="feShowPeople" data-studio-people checked onchange="setStudioPeople(this.checked)" /> 显示 NPC</label>
             <button type="button" id="feCloseBuildingBtn" class="primary" style="display:none;" onclick="window.LivingWorldFloorEditor._closeBuildingEditor()">← 返回城市街区</button>
             <button type="button" id="feRoomBack" class="fe-room-back" hidden onclick="window.LivingWorldFloorEditor._exitRoom()">← 返回楼层</button>
+            <button type="button" id="fePeopleMotion" hidden>小人走动</button>
             <details class="studio-more">
               <summary>⚙ 更多工具 ▾</summary>
               <div class="studio-more-panel">

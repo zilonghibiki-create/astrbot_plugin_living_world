@@ -1325,6 +1325,14 @@ def audit_lore_entries(
     }
 
 
+def lore_signature(entries: list[dict[str, Any]]) -> tuple:
+    """按条目顺序快照影响分桶的字段，识别原地修改。"""
+    return tuple(
+        (e.get("constant"), e.get("use_regex"), repr(e.get("keys")), repr(e.get("secondary_keys")))
+        for e in entries
+    )
+
+
 def run_lore_pipeline(
     *,
     lore_entries: list[dict[str, Any]],
@@ -1352,6 +1360,8 @@ def run_lore_pipeline(
     persist: bool = True,
     history_messages: list[str] | None = None,
     max_hits_per_turn: int | None = None,
+    lore_index: Mapping[str, Any] | None = None,
+    character_index: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """四阶段管线：先匹配 -> 先留真实世界预算并选入完整条目 -> 仅从已选入条目递归 -> 仅对最终注入条目提交粘性/冷却。"""
     now_ts = time.time()
@@ -1373,6 +1383,9 @@ def run_lore_pipeline(
     if docked_city_text:
         scan_segments.append(("current_city", docked_city_text))
     full_scan_text = "\n".join(txt for _, txt in scan_segments)[:4000]
+    character_scan_text = "\n".join(
+        part for part in (str(current_msg_text or "")[:600], str(history_text or "")[-200:]) if part
+    )
 
     def _get_pat(kw: str, cs: bool, ww: bool, rx: bool) -> re.Pattern[str] | None:
         ck = f"{int(rx)}:{int(cs)}:{int(ww)}:{kw}"
@@ -1380,19 +1393,44 @@ def run_lore_pipeline(
             compiled_cache[ck] = compile_keyword_pattern(kw, cs, ww, allow_regex=rx)
         return compiled_cache[ck]
 
-    char_hits: list[str] = []
+    char_hits: list[tuple[int, str, str]] = []
     char_hit_names: list[str] = []
-    for ch in characters_dict or []:
+    candidate_ids: set[int] = set()
+    if isinstance(character_index, Mapping):
+        for char in set(character_scan_text.casefold()):
+            candidate_ids.update(character_index.get(char, ()))
+        candidate_ids.update(character_index.get("__fallback__", ()))
+    else:
+        candidate_ids.update(range(len(characters_dict or [])))
+    for char_idx in candidate_ids:
         try:
+            ch = (characters_dict or [])[char_idx]
             if not isinstance(ch, dict) or not _safe_bool(ch.get("enabled"), True) or _safe_bool(ch.get("disabled")):
                 continue
             aliases = _safe_str_list(ch.get("aliases"))
             names = [str(ch.get("name") or "").strip()] + aliases
-            if any(kw and match_character_fn(kw, full_scan_text) for kw in names):
+            matched_names = []
+            for kw in names:
+                if not kw:
+                    continue
+                if len(kw) == 1:
+                    quoted = any(f"{left}{kw}{right}" in character_scan_text for left, right in (("「", "」"), ("『", "』"), ('"', '"'), ("'", "'"), ("《", "》")))
+                    if not quoted:
+                        continue
+                    matched_names.append(kw)
+                    continue
+                if match_character_fn(kw, character_scan_text):
+                    matched_names.append(kw)
+                elif kw in aliases and _REGEX_META_RE.search(kw) and _regex_mod is not None:
+                    pat = _get_pat(kw, False, False, True)
+                    if _safe_pattern_search(pat, character_scan_text, is_regex=True)[0]:
+                        matched_names.append(kw)
+            if matched_names:
                 literal_aliases = [a for a in aliases if not _REGEX_META_RE.search(a)]
                 alias_note = f"（常见外号：{'/'.join(literal_aliases)}）" if literal_aliases else ""
-                char_hits.append(f"- {ch.get('name')}{alias_note}：{ch.get('desc', '')}")
-                char_hit_names.append(str(ch.get("name") or ""))
+                desc = " ".join(str(ch.get("desc", "") or "").split())[:48]
+                char_hits.append((0 if str(ch.get("name") or "").strip() in matched_names else 1,
+                                  f"- {ch.get('name')}{alias_note}：{desc}", str(ch.get("name") or "")))
         except Exception as exc:
             logger.warning(f"[living_world] 人物快查词条异常已跳过：{exc}")
 
@@ -1537,6 +1575,43 @@ def run_lore_pipeline(
         return segs
 
     all_entries = [e for e in (lore_entries or []) if isinstance(e, dict)]
+    # 未传索引的只读诊断保留全量扫描，避免遗漏递归候选和未命中原因。
+    signature = lore_signature(all_entries) if lore_index is not None else None
+    if lore_index is not None and ("resident" not in lore_index or lore_index.get("signature") != signature):
+        rebuilt: dict[str, Any] = {"resident": [], "fallback": set(), "signature": signature}
+        for idx, entry in enumerate(all_entries):
+            if _safe_bool(entry.get("constant"), False):
+                rebuilt["resident"].append(idx)
+            elif _safe_bool(entry.get("use_regex"), False):
+                rebuilt["fallback"].add(idx)
+            else:
+                for field in ("keys", "secondary_keys"):
+                    for phrase in _safe_str_list(entry.get(field)):
+                        rebuilt.setdefault(phrase.casefold()[0], set()).add(idx)
+        if isinstance(lore_index, dict):
+            lore_index.clear()
+            lore_index.update(rebuilt)
+        lore_index = rebuilt
+    def _lookup(text: str) -> set[int]:
+        if lore_index is None:
+            return set(range(len(all_entries)))
+        hits = set(lore_index.get("fallback", ()))
+        hits.update(lore_index.get("__fallback__", ()))
+        for char in set(text.casefold()):
+            hits.update(lore_index.get(char, ()))
+        return hits
+
+    lore_candidates = _lookup(full_scan_text)
+    sticky_ids = {eid for eid, st in entry_states.items() if isinstance(st, dict) and (
+        cur_turn <= _safe_int(st.get("sticky_until_turn"), 0)
+        or now_ts <= _safe_float(st.get("sticky_until_ts"), 0.0))}
+    if lore_index is not None:
+        lore_candidates.update(lore_index["resident"])
+        if sticky_ids:
+            for idx, e in enumerate(all_entries):
+                eid = str(e.get("id") or "").strip() or f"idx:{idx}:{str(e.get('name') or '').strip()}"
+                if eid in sticky_ids:
+                    lore_candidates.add(idx)
     diag_injected: list[dict[str, Any]] = []
     diag_missed: dict[str, dict[str, Any]] = {}
 
@@ -1561,32 +1636,38 @@ def run_lore_pipeline(
     resident_cands: list[tuple[int, int, str, dict[str, Any]]] = []
     dynamic_pool: list[tuple[int, str, dict[str, Any]]] = []
 
-    for idx, e in enumerate(all_entries):
+    def _preflight(idx: int) -> str:
+        e = all_entries[idx]
         eid = str(e.get("id") or "").strip() or f"idx:{idx}:{str(e.get('name') or '').strip()}"
         is_const = _safe_bool(e.get("constant"), False)
         kind = "resident" if is_const else "dynamic"
         try:
             if not str(e.get("name") or "").strip() or not str(e.get("content") or "").strip():
                 _miss(e, eid, kind, "disabled", "缺少标题或正文")
-                continue
+                return ""
             if not (_safe_bool(e.get("enabled"), True) and not (_safe_bool(e.get("disabled"), False) or _safe_bool(e.get("disable"), False))):
                 _miss(e, eid, kind, "disabled", "导入降级为禁用草稿" if str(e.get("migration_status") or "") == "disabled_draft" else "条目已禁用")
-                continue
+                return ""
             ok_sc, sc_stage, sc_reason = _check_scope(e)
             if not ok_sc:
                 _miss(e, eid, kind, sc_stage, sc_reason)
-                continue
+                return ""
             if is_const:
                 prob = _safe_float(e.get("probability"), 1.0, 0.0, 1.0)
                 if prob <= 0.0 or (prob < 1.0 and random.random() >= prob):
                     _miss(e, eid, "resident", "probability", f"常驻条目概率未通过（设定 {int(round(prob * 100))}%）")
-                    continue
+                    return ""
                 resident_cands.append((_safe_int(e.get("priority"), 50), idx, eid, e))
             else:
-                dynamic_pool.append((idx, eid, e))
+                return eid
         except Exception as exc:
             logger.warning(f"[living_world] 世界书条目 {eid} 预检异常已跳过：{exc}")
             _miss(e, eid, kind, "error", f"条目求值异常已跳过：{exc}")
+        return ""
+
+    for idx in sorted(lore_candidates):
+        if eid := _preflight(idx):
+            dynamic_pool.append((idx, eid, all_entries[idx]))
 
     resident_cands.sort(key=lambda x: (x[0], x[1]))
     selected_res: list[str] = []
@@ -1623,21 +1704,22 @@ def run_lore_pipeline(
     selected_dyn_sections: list[str] = []
     used_dyn_chars = 0
     if char_hits:
-        char_block = "[人物资料快查]\n" + "\n".join(char_hits[:10])
+        char_hits.sort(key=lambda row: (row[0], -len(row[2]), row[2]))
+        char_hits = char_hits[:3 if is_group else 10]
+        char_hit_names = [row[2] for row in char_hits]
+        char_block = "[人物资料快查]\n" + "\n".join(row[1] for row in char_hits)
         if len(char_block) <= lore_dyn_budget:
             selected_dyn_sections.append(char_block)
             used_dyn_chars += len(char_block)
 
     round0_cands: list[dict[str, Any]] = []
-    rec_pool: list[tuple[int, str, dict[str, Any]]] = []
+    rec_pool: dict[int, str] = {}
     for idx, eid, e in dynamic_pool:
         try:
             entry_segs = _segments_for_entry(e)
             st = entry_states.get(eid)
             st = st if isinstance(st, dict) else {}
-            in_sticky = cur_turn <= _safe_int(st.get("sticky_until_turn"), 0)
-            in_duration = now_ts <= _safe_float(st.get("sticky_until_ts"), 0.0)
-            if in_sticky or in_duration:
+            if eid in sticky_ids:
                 _, mkws, _, mw = _match_kws(e, entry_segs)
                 round0_cands.append({
                     "idx": idx, "eid": eid, "entry": e, "priority": _safe_int(e.get("priority"), 50),
@@ -1652,7 +1734,7 @@ def run_lore_pipeline(
             matched, mkws, hit_src, mw = _match_kws(e, entry_segs)
             if not matched:
                 if not _safe_bool(e.get("exclude_recursion"), False):
-                    rec_pool.append((idx, eid, e))
+                    rec_pool[idx] = eid
                 sd_note = f"（受单条 scan_depth={e.get('scan_depth')} 限制）" if e.get("scan_depth") is not None else ""
                 miss_reason = (
                     f"主关键词命中但次级条件不符{sd_note}"
@@ -1716,8 +1798,18 @@ def run_lore_pipeline(
                 break
             pool_text = "\n".join(cur_rec_sources)[:2500]
             rec_cands: list[dict[str, Any]] = []
-            for idx, eid, e in rec_pool:
-                if eid in selected_ids or eid in rolled_rec:
+            for idx in sorted(_lookup(pool_text)):
+                e = all_entries[idx]
+                if idx not in lore_candidates:
+                    lore_candidates.add(idx)
+                    if _safe_bool(e.get("exclude_recursion"), False) or not (eid := _preflight(idx)):
+                        continue
+                    st = entry_states.get(eid)
+                    if isinstance(st, dict) and cur_turn < _safe_int(st.get("cooldown_until_turn"), 0):
+                        continue
+                    rec_pool[idx] = eid
+                eid = rec_pool.get(idx)
+                if not eid or eid in selected_ids or eid in rolled_rec:
                     continue
                 try:
                     matched, mkws, _, mw = _match_kws(e, [("recursion", pool_text)])

@@ -121,6 +121,7 @@ def _validate_schedule(raw: str, count: int, context: dict[str, Any]) -> list[di
     fenced = _FENCE.fullmatch(text)
     payload = json.loads(fenced[1] if fenced else text)
     rows = payload.get("schedule") if isinstance(payload, dict) else payload
+    acquired_item = payload.get("acquired_item") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or len(rows) != count:
         raise ValueError("日程条数不符")
     slots = []
@@ -215,6 +216,17 @@ def _validate_schedule(raw: str, count: int, context: dict[str, Any]) -> list[di
                       "room_name": room["name"] if room else ""})
     if not sleep_seen or slots[0]["start"] >= "10:00" or slots[-1]["end"] < "21:00":
         raise ValueError("日程需覆盖晨间、白天和晚间休息")
+    if isinstance(acquired_item, dict):
+        name = " ".join(str(acquired_item.get("name") or "").split())[:80]
+        source_type = str(acquired_item.get("source_type") or "")
+        source_from = " ".join(str(acquired_item.get("source_from") or "").split())[:80]
+        if name and source_type in {"gift", "bought"} and source_from:
+            slots[0]["acquired_item"] = {
+                "name": name, "source_type": source_type, "source_from": source_from,
+                "location": " ".join(str(acquired_item.get("location") or "").split())[:80],
+                "consumable": acquired_item.get("consumable") is True,
+                "note": " ".join(str(acquired_item.get("note") or "").split())[:160],
+            }
     return slots
 
 
@@ -261,7 +273,8 @@ class ScheduleAIService:
         engine = self.plugin.engine
         result = None
         try:
-            async with asyncio.timeout(self.timeout):
+            async def generate_once() -> bool | None:
+                nonlocal result
                 if self.plugin.companion_owns_schedule(self.plugin.refresh_companion_context()):
                     return
                 with engine._lock:
@@ -298,6 +311,7 @@ class ScheduleAIService:
                                 "写偶遇、交接或结伴时，从对应时段实际在同一地点的今日人物中选取，言行、话题和语气贴合性格、爱好与语风；"
                                 "跨时段时也必须全程同地；无合适对象就写独处。夜间段跨午夜至 06:00。"
                                 "三餐、天气、衣物与预算以资料为准，在途不要提前抵达。若有昨日未完成的小事，可自然接续。"
+                                "仅当当天日程确实出现同伴赠礼或外出购物/市集事件时，才可额外返回 acquired_item 对象（0~1 件），包含 name、source_type(gift/bought)、source_from、location、consumable、note；其余情况省略。"
                                 "硬约束：所有户外行程、偶遇与环境描写必须与今日真实天气分类、气象描述及昼夜严格一致；雨雪、雷雨、阴雾天和夜间严禁出现‘晒太阳、阳光明媚、晴空万里’等描写；雨雪天户外场景应自然体现打伞、避雨、屋檐、潮湿路面，或优先改为室内活动。晴天不得安排冒雨、撑伞走过雨幕、漫天大雪等冲突户外条目。"
                                  "每段用一至两句具体动作、可感知的细节或自然过渡，避免套话与重复，不编造重大事件。\n"
                                  + NAMED_COMPANION_GUIDANCE + "\n"
@@ -307,6 +321,10 @@ class ScheduleAIService:
                                                                     if {a, b} <= set(context["companions"])]}, ensure_ascii=False)),
                     )
                     result = _validate_schedule(getattr(response, "completion_text", response), count, context)
+                return True
+
+            if not await asyncio.wait_for(generate_once(), timeout=self.timeout):
+                return
         except Exception as exc:
             logger.debug(f"[living_world] 原生 AI 日程未生成，保留规则模板：{type(exc).__name__}")
         try:
